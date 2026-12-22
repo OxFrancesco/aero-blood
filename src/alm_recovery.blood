@@ -1,0 +1,99 @@
+namespace aero
+
+// Reads the outcome of an interrupted ALM cycle from its receipts. Nothing here signs or sends.
+
+pub struct ReceiptLog { pub address: Address, pub topics: Vec<str> }
+
+pub struct Receipt { pub ok: bool, pub from: Address, pub logs: Vec<ReceiptLog> }
+
+/// The receipt of `hash`, or `None` while there isn't one for exactly that transaction.
+pub fn find_receipt(url: str, hash: str) -> Option<Receipt> needs { Rpc } {
+    let text = call_once(url, "eth_getTransactionReceipt", "[\"$hash\"]").text()
+    let receipt: Option<Receipt> = try {
+        let doc = std.json.Value.parse(text)?
+        if std.text.lower(need_text(doc, "transactionHash")?) != std.text.lower(hash) { fail bad("the receipt is for another transaction") }
+        let list = need(doc, "logs")?
+        let logs: Vec<ReceiptLog> = []
+        for i in 0..list.len() {
+            let .Some(entry) = list.at_view(i) else { continue }
+            let found = need(entry, "topics")?
+            let topics: Vec<str> = []
+            for k in 0..found.len() { if found.at_view(k) is .Some(t) { topics.push(std.text.lower(t.as_str() ?? "")) } }
+            logs.push(ReceiptLog { address: Address.parse(need_text(entry, "address")?)?, topics })
+        }
+        Receipt { ok: need_text(doc, "status")? == "0x1", from: Address.parse(need_text(doc, "from")?)?, logs }
+    }
+    receipt
+}
+
+/// The one NFT that `manager` minted to `owner` in these receipts.
+pub fn minted_position_id(receipts: [Receipt], manager: Address, owner: Address) -> uint.U256 fails { Error } {
+    let transfer = hex(std.crypto.keccak256(std.bytes.of_str("Transfer(address,address,uint256)")))
+    let nobody = hex(ADDRESS_ZERO.word())
+    let to = hex(owner.word())
+    let ids: Vec<uint.U256> = []
+    for r in receipts {
+        if !r.ok || r.from != owner { fail bad("Deposit receipt does not belong to the managed wallet") }
+        for l in r.logs {
+            if l.address != manager || l.topics.len() != 4 { continue }
+            if l.topics[0] != transfer || l.topics[1] != nobody || l.topics[2] != to { continue }
+            let id: Option<uint.U256> = try { uint.U256.parse_hex(l.topics[3])? }
+            ids.push(id ?? U256_ZERO)
+        }
+    }
+    if ids.len() != 1 || ids[0].is_zero() { fail bad("Deposit receipts must identify exactly one minted position") }
+    ids[0]
+}
+
+priv fn cycle_execution(c: AlmCycle, id: str) -> Execution needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(e) = load_execution(id)? else { fail bad("Missing execution journal $id; inspect wallet activity before recovery") }
+    if e.chain_id != c.chain || e.sender != c.wallet { fail bad("ALM cycle and execution journal identities differ") }
+    e
+}
+
+/// Records what the chain says about one phase's submitted steps.
+priv fn reconcile_phase(c: AlmCycle, id: str, url: str) -> Execution needs { Rpc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let _ = cycle_execution(c, id)?
+    let lock = lock_wallet(c.chain, c.wallet)?
+    defer unlock_wallet(lock)
+    let e = cycle_execution(c, id)?
+    let confirmed: u64 = 0
+    for i in 0..e.steps.len() {
+        if e.steps[i].state is .Submitted {
+            if find_receipt(url, e.steps[i].hash) is .Some(r) { e.steps[i].state = if r.ok { .Confirmed } else { .Reverted } }
+        }
+        if e.steps[i].state is .Reverted { e.status = .Failed }
+        if e.steps[i].state is .Confirmed { confirmed += 1 }
+    }
+    if confirmed == e.steps.len() { e.status = .Complete }
+    save_execution(e)?
+    e
+}
+
+/// Checks every phase of a cycle against its receipts. The cycle itself stays unfinished.
+pub fn reconcile_cycle(c: AlmCycle, url: str) -> Vec<Execution> needs { Rpc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    if quantity(url, "eth_chainId", "[]")? != u(c.chain) { fail bad("Recovery RPC chain differs from the ALM cycle") }
+    let out: Vec<Execution> = []
+    for p in c.phases { out.push(reconcile_phase(c, p.text, url)?) }
+    out
+}
+
+/// Marks a cycle as repaired by hand and cancels the steps that were never sent.
+pub fn resolve_cycle(c: AlmCycle, note: str) -> AlmCycle needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    if !(c.status is .Active) { fail bad("ALM cycle is not active") }
+    let reason = note.trim().clone()
+    if reason.is_empty() { fail bad("A recovery note describing the manually verified outcome is required") }
+    let lock = lock_wallet(c.chain, c.wallet)?
+    defer unlock_wallet(lock)
+    let current: Vec<Execution> = []
+    for p in c.phases { current.push(cycle_execution(c, p.text)?) }
+    for e in current {
+        for s in e.steps { if s.state is .Submitted | .Submitting { fail bad("Cannot resolve an unknown or pending submission; inspect wallet activity and reconcile first") } }
+    }
+    for e in mut current {
+        if e.status is .Active { e.status = .Cancelled; save_execution(e)? }
+    }
+    let done = c.clone()
+    done.status = .Resolved(reason)
+    done
+}

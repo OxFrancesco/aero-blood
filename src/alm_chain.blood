@@ -1,0 +1,64 @@
+namespace aero
+
+// Direct pool reads for the ALM, and its guard against manipulated prices. One `slot0` call per
+// pass is enough to watch a pool, so the Sugar catalog isn't scanned.
+
+pub fn read_pool_tick(c: Client, pool: Address) -> i64 needs { Rpc, std.sys.Clock } fails { Error } {
+    i64_at(c.read("slot0", pool, "slot0()", [])?, 32)?
+}
+
+/// The average tick over the last `seconds`, or `None` when the pool's own history is too short.
+pub fn read_twap_tick(c: Client, pool: Address, seconds: i64) -> Option<i64> needs { Rpc, std.sys.Clock } {
+    let average: Option<i64> = try {
+        let data = c.read("observe", pool, "observe(uint32[])", [.Array([n(seconds.to_u64()), n(0)])])?
+        let totals = array_at(data, offset_at(data, 0, 0)?, 32)?
+        if totals.len() < 2 { fail bad("observe returned too few values") }
+        floor_div(i64_at(data, totals[1])? - i64_at(data, totals[0])?, seconds)
+    }
+    average
+}
+
+@derive(Copy, Eq)
+pub struct TickSample { pub at_ms: u64, pub tick: i64 }
+
+/// Adds a sample and drops those `window_ms` no longer needs. The newest one before the window
+/// stays, because it covers the window's start.
+pub fn push_tick_sample(mut samples: Vec<TickSample>, tick: i64, at_ms: u64, window_ms: u64) {
+    let count = samples.len()
+    if count > 0 {
+        let last = samples[count - 1].at_ms
+        if at_ms < last { samples.clear() } else if at_ms == last { samples.truncate(count - 1) }
+    }
+    samples.push(TickSample { at_ms, tick })
+    let old: u64 = 0
+    while old + 1 < samples.len() && samples[old + 1].at_ms + window_ms <= at_ms { old += 1 }
+    if old > 0 { samples = samples.slice(old, samples.len()) }
+}
+
+/// The time-weighted average of `samples` over `window_ms`, for pools without enough history. It
+/// needs samples across the whole window with no gap above `max_gap_ms`.
+pub fn average_tick(samples: [TickSample], window_ms: u64, now_ms: u64, max_gap_ms: f64) -> Option<i64> {
+    let count = samples.len()
+    if window_ms == 0 || count < 2 { return .None }
+    if samples[0].at_ms + window_ms > now_ms || samples[count - 1].at_ms != now_ms { return .None }
+    let from = now_ms - window_ms
+    let total: i64 = 0
+    for i in 0..count {
+        let start = samples[i].at_ms
+        let end = if i + 1 < count { samples[i + 1].at_ms } else { now_ms }
+        if start > now_ms || end < start || (end > from && (end - start).to_f64() > max_gap_ms) { return .None }
+        let counted = std.num.max(start, from)
+        if end > counted { total += samples[i].tick * (end - counted).to_i64() }
+    }
+    .Some(floor_div(total, window_ms.to_i64()))
+}
+
+/// Why the current price can't be trusted, or `None` when it's close enough to its average.
+pub fn twap_block(spot: i64, twap: Option<i64>, max_deviation: i64) -> Option<str> {
+    let .Some(average) = twap else {
+        return .Some("no TWAP available yet (pool oracle too young and local history too short); waiting")
+    }
+    let deviation = if spot > average { spot - average } else { average - spot }
+    if deviation <= max_deviation { return .None }
+    .Some("spot tick $spot deviates $deviation ticks from TWAP $average (max $max_deviation); possible manipulation or wick")
+}

@@ -1,0 +1,459 @@
+namespace aero
+
+// The self-hosted ALM behind `aero serve`. Each pass reads every configured pool's tick and
+// decides whether its position should move. When it should, and the cooldown, daily limit and
+// average price allow it, the move runs in phases, each built from fresh chain state and simulated
+// before it's signed:
+//
+//   claim emissions -> unstake -> withdraw and burn -> swap -> deposit -> stake
+//
+// A dry run, the default, only says what it would do.
+
+/// Everything a pass can touch.
+pub bundle AlmHost = { Rpc, Curve, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process }
+
+/// How long a dry run keeps a position before reading it again.
+const SNAPSHOT_TTL_MS: u64 = 900_000
+
+priv struct Snapshot { position: Position, read_ms: u64 }
+
+/// One configured pool and what the ALM knows about it.
+priv struct AlmSlot {
+    config: AlmPosition
+    samples: Vec<TickSample> = []
+    snapshot: Option<Snapshot> = .None
+    /// The plan last sent as a message, so a dry run doesn't repeat it.
+    reported: str = ""
+    last_error: str = ""
+}
+
+pub struct AlmEngine {
+    pub config: AlmConfig
+    /// The wallet that owns the positions, or the Safe in a Safe dry run.
+    pub wallet: Address
+    /// Set only when the ALM may sign.
+    pub key: Option<[u8; 32]>
+    /// Refuse to send what the RPC can't simulate.
+    pub require_simulation: bool
+    priv client: Client
+    priv slots: Vec<AlmSlot>
+    priv state: AlmState
+}
+
+/// Prints one timestamped line, without RPC addresses or control characters from chain data.
+pub fn alm_log(line: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let ms = now_ms()
+    let date = iso_date(ms / 1000)
+    say_line("${cut(date, 0, date.len() - 4)}${pad_left("${ms % 1000}", 3).replace(" ", "0")}Z ${terminal_text(hide_urls(line))}")
+}
+
+pub fn AlmEngine.new(move config: AlmConfig, wallet: Address, key: Option<[u8; 32]>, require_simulation: bool) -> AlmEngine
+    needs { Curve, std.sys.Env, std.sys.Fs } fails { Error }
+{
+    if key is .Some(k) {
+        if config.safe.is_some() { fail safe_disabled() }
+        if address_of_key(k)? != wallet { fail bad("ALM signer must match the managed wallet") }
+    }
+    let client = Client.new(config.chain, .Some(wallet))?
+    let slots: Vec<AlmSlot> = []
+    for p in config.positions { slots.push(AlmSlot { config: p }) }
+    AlmEngine { config, wallet, key, require_simulation, client, slots, state: load_alm_state()? }
+}
+
+pub fn safe_disabled() -> Error {
+    bad("Safe ALM execution and permission setup are disabled for 0.1 pending on-chain permission verification. Existing roles must be revoked by the Safe owners.")
+}
+
+priv fn AlmEngine.notify(e: AlmEngine, html: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    if !e.config.telegram { return }
+    if run_notification("buddytg", ["notify", "--html", html.clone()], 10_000) is .Some(reason) { alm_log("telegram notification failed: $reason") }
+}
+
+/// Looks at every position once. Failures are logged, and an ALM that signs stops at the first.
+pub fn AlmEngine.run_pass(mut e: AlmEngine) needs { AlmHost } {
+    let done: Result<(), Error> = try locked_pass(mut e)
+    if done is .Err(x) { alm_log("ALM pass blocked: ${x.message}") }
+}
+
+priv fn locked_pass(mut e: AlmEngine) needs { AlmHost } fails { Error } {
+    if e.key.is_none() { pass(mut e)?; return }
+    let lock = lock_alm_state()?
+    defer unlock_wallet(lock)
+    pass(mut e)?
+}
+
+priv fn pass(mut e: AlmEngine) needs { AlmHost } fails { Error } {
+    let url = e.client.settings.rpc_url.clone()
+    e.state = load_alm_state()?
+    if e.key.is_some() { if quantity(url, "eth_chainId", "[]")? != u(e.config.chain) { fail bad("ALM RPC chain differs from configured chain") } }
+    let pending = e.state.pending(e.config.chain, e.wallet)
+    for c in pending {
+        if e.key.is_some() { let _ = reconcile_cycle(c, url)? }
+        alm_log("ALM cycle ${c.id} requires manual recovery; run aero alm recover --id ${c.id}. No new cycle will start.")
+    }
+    if !pending.is_empty() { return }
+    for i in 0..e.slots.len() {
+        let done: Result<(), Error> = try position_pass(mut e, i)
+        let .Err(x) = done else { e.slots[i].last_error = ""; continue }
+        let pool = e.slots[i].config.pool.text()
+        alm_log("[$pool] pass failed: ${x.message}")
+        if e.slots[i].last_error != x.message {
+            e.slots[i].last_error = x.message.clone()
+            let symbol = if e.slots[i].snapshot is .Some(s) { s.position.pool.symbol.clone() } else { pool }
+            e.notify(error_html(symbol, "pass", x.message))
+        }
+        e.slots[i].snapshot = .None
+        if e.key.is_some() { return }
+    }
+}
+
+/// Remembers a tick, for pools whose own history is too short.
+priv fn sample(mut e: AlmEngine, i: u64, tick: i64, now: u64) {
+    push_tick_sample(mut e.slots[i].samples, tick, now, e.slots[i].config.twap_seconds.to_u64() * 2000)
+}
+
+/// Why the price at `tick` can't be trusted, from the pool's average or else from our own samples.
+priv fn price_block(e: AlmEngine, i: u64, tick: i64, now: u64) -> Option<str> needs { Rpc, std.sys.Clock } {
+    let p = e.slots[i].config
+    let average = read_twap_tick(e.client, p.pool, p.twap_seconds)
+    if average.is_none() { average = average_tick(e.slots[i].samples, p.twap_seconds.to_u64() * 1000, now, e.config.poll_seconds * 2000.0) }
+    twap_block(tick, average, p.max_twap_deviation)
+}
+
+/// Reads the tick again and fails when its price can't be trusted.
+priv fn guarded_tick(mut e: AlmEngine, i: u64) -> i64 needs { Rpc, std.sys.Clock } fails { Error } {
+    let tick = read_pool_tick(e.client, e.slots[i].config.pool)?
+    let now = now_ms()
+    sample(mut e, i, tick, now)
+    if price_block(e, i, tick, now) is .Some(reason) { fail bad(reason) }
+    tick
+}
+
+priv fn position_range(p: Position) -> TickRange { TickRange { lower: p.tick_lower, upper: p.tick_upper } }
+
+priv fn entry_of(e: AlmEngine, i: u64) -> AlmEntry { e.state.entry(e.config.chain, e.slots[i].config.pool, e.wallet) }
+
+priv fn read_snapshot(mut e: AlmEngine, i: u64) -> Option<Position> needs { Rpc, std.sys.Clock } fails { Error } {
+    let now = now_ms()
+    if e.key.is_none() { if e.slots[i].snapshot is .Some(s) { if now < s.read_ms + SNAPSHOT_TTL_MS { return .Some(s.position.clone()) } } }
+    e.slots[i].snapshot = .None
+    let p = e.slots[i].config
+    let id = managed_position_id(entry_of(e, i), p.position_id)
+    e.client.invalidate()
+    let found = if id is .Some(n) { e.client.get_position_by_id(n, .Some(e.wallet), .Some(p.pool))? } else { e.client.get_position_by_pool(p.pool, .Some(e.wallet))? }
+    let .Some(position) = found else { return .None }
+    if !position.pool.is_cl() { return .None }
+    if position.is_alm() { fail bad("position is managed by an on-chain ALM already; remove it from the config") }
+    e.slots[i].snapshot = .Some(Snapshot { position: position.clone(), read_ms: now })
+    .Some(position)
+}
+
+priv fn position_pass(mut e: AlmEngine, i: u64) needs { AlmHost } fails { Error } {
+    let p = e.slots[i].config
+    let now = now_ms()
+    let tick = read_pool_tick(e.client, p.pool)?
+    sample(mut e, i, tick, now)
+    let .Some(position) = read_snapshot(mut e, i)? else {
+        alm_log("[${p.pool.text()}] no CL position found for ${e.wallet.text()}; waiting")
+        return
+    }
+    let from = position_range(position)
+    let symbol = position.pool.symbol.clone()
+    let settings = strategy_settings_for(p, position.pool.kind, from.upper - from.lower)
+    match decide_range(tick, position.pool.kind, from, settings)? {
+        .Hold(_) => {
+            e.slots[i].reported = ""
+            maybe_compound(mut e, i, position)?
+        }
+        .Move { range, reason } => {
+            let to = range
+            let why = reason.clone()
+            let block = rebalance_block(entry_of(e, i), now, p.cooldown_minutes, p.max_rebalances_per_day)
+            if block.is_none() { block = price_block(e, i, tick, now) }
+            if block is .Some(b) { alm_log("[$symbol] rebalance wanted ($why) but $b"); return }
+            let note = RebalanceNote { dry_run: e.key.is_none(), symbol: symbol.clone(), chain_name: position.chain_name.clone(), strategy: settings.strategy, reason: why.clone(), from, to }
+            if note.dry_run { report_dry_run(mut e, i, position, note, tick)?; return }
+            alm_log("[$symbol] rebalancing: $why")
+            begin_cycle(mut e, i, .Rebalance, position, to)?
+            note.hashes = execute_rebalance(mut e, i, to)?
+            finish_cycle(mut e, i)?
+            e.notify(note.html())
+            alm_log("[$symbol] rebalanced: $symbol ${from.text()} -> ${to.text()} (${note.hashes.len()} txs)")
+        }
+    }
+}
+
+priv fn report_dry_run(mut e: AlmEngine, i: u64, position: Position, note: RebalanceNote, tick: i64) needs { AlmHost } fails { Error } {
+    let pool: view Pool = position.pool
+    let price = tick_to_price(tick, pool.token0.decimals, pool.token1.decimals)
+    let amount0 = units_to_f64(position.amount0.wrapping_add(position.staked0), pool.token0.decimals)
+    let amount1 = units_to_f64(position.amount1.wrapping_add(position.staked1), pool.token1.decimals)
+    let swap = match plan_range_swap(tick, note.to, price, amount0, amount1)? {
+        .None => "no swap needed"
+        .Sell0(amount) => "swap ~${std.text.fmt_f64_fixed(amount, 6)} ${pool.token0.symbol} -> ${pool.token1.symbol}"
+        .Sell1(amount) => "swap ~${std.text.fmt_f64_fixed(amount, 6)} ${pool.token1.symbol} -> ${pool.token0.symbol}"
+    }
+    alm_log("[${pool.symbol}] DRY-RUN would rebalance: ${note.reason}")
+    alm_log("[${pool.symbol}] DRY-RUN plan: ${if position.staked.is_zero() { "" } else { "unstake -> " }}withdraw+burn -> $swap -> deposit ${note.to.text()}${if pool.gauge_alive { " -> stake" } else { "" }}")
+    let intent = note.to.text()
+    if e.slots[i].reported == intent { return }
+    e.slots[i].reported = intent
+    e.notify(note.html())
+}
+
+// Cycles
+
+/// Stores an entry and saves the file before anything else happens.
+priv fn put_entry(mut e: AlmEngine, i: u64, move entry: AlmEntry) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    e.state.entries.insert(alm_key(e.config.chain, e.slots[i].config.pool, e.wallet), move entry)
+    save_alm_state(e.state)?
+}
+
+/// Records a new cycle. It counts toward the limits even if it fails later.
+priv fn begin_cycle(mut e: AlmEngine, i: u64, kind: CycleKind, position: Position, range: TickRange) needs { AlmHost } fails { Error } {
+    let entry = entry_of(e, i)
+    if entry.cycle is .Some(c) { if c.status is .Active { fail bad("ALM cycle requires recovery") } }
+    let id = try { std.Uuid.v4()? } catch { std.os.Errno { .. } => fail bad("no random bytes available") }
+    let now = now_ms()
+    entry.configured_id = e.slots[i].config.position_id
+    entry.managed_id = .Some(position.id)
+    entry.cycle = .Some(AlmCycle { id: id.text(), kind, chain: e.config.chain, wallet: e.wallet, pool: e.slots[i].config.pool, position_id: position.id, range, started_ms: now })
+    if kind is .Rebalance { entry.record_rebalance(now) } else { entry.last_compound_ms = .Some(now) }
+    put_entry(mut e, i, move entry)?
+}
+
+priv fn active_cycle(e: AlmEngine, i: u64) -> AlmCycle fails { Error } {
+    if entry_of(e, i).cycle is .Some(c) { if c.status is .Active { return c.clone() } }
+    fail bad("No active ALM cycle")
+}
+
+priv fn put_cycle(mut e: AlmEngine, i: u64, move cycle: AlmCycle) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    let entry = entry_of(e, i)
+    entry.cycle = .Some(move cycle)
+    put_entry(mut e, i, move entry)?
+}
+
+priv fn finish_cycle(mut e: AlmEngine, i: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    let cycle = active_cycle(e, i)?
+    let entry = entry_of(e, i)
+    entry.managed_id = .Some(cycle.result_id ?? cycle.position_id)
+    cycle.status = .Complete
+    entry.cycle = .Some(move cycle)
+    put_entry(mut e, i, move entry)?
+    e.slots[i].snapshot = .None
+}
+
+/// Simulates, journals, signs and sends one phase, and returns its hashes.
+priv fn send_phase(mut e: AlmEngine, i: u64, symbol: str, phase: str, txs: [Tx]) -> Vec<str> needs { AlmHost } fails { Error } {
+    let .Some(key) = e.key else { fail bad("this ALM can't sign") }
+    if txs.is_empty() { return [] }
+    let url = e.client.settings.rpc_url.clone()
+    let count = txs.len()
+    match simulate_plan(url, e.wallet, txs) {
+        .Passed => {}
+        .Reverted { step, reason } => fail bad("$phase simulation reverted at step ${step + 1}/$count (${if step + 1 < count { "approval" } else { "action" }}): $reason")
+        .Unsupported(reason) => {
+            if e.require_simulation { fail bad("$phase: $reason. Use an RPC with eth_simulateV1 (e.g. Alchemy) or pass --allow-unsimulated.") }
+            alm_log("[$symbol] WARNING: $phase not simulated ($reason)")
+        }
+    }
+    let _ = guarded_tick(mut e, i)?
+    let plan = Execution.new(e.config.chain, e.wallet, txs)?
+    let cycle = active_cycle(e, i)?
+    cycle.phases.push(NamedText { name: phase.clone(), text: plan.id.clone() })
+    put_cycle(mut e, i, move cycle)?
+    save_execution(plan)?
+    alm_log("[$symbol] $phase: sending $count tx(s)")
+    let hashes = send_guarded_plan(mut plan, url, key, { => (try guarded_tick(mut e, i)).err() }, { line => alm_log("[$symbol] $line") })?
+    // Everything read before this phase is out of date.
+    e.client.invalidate()
+    e.slots[i].snapshot = .None
+    hashes
+}
+
+priv fn cycle_position(mut e: AlmEngine, i: u64) -> Option<Position> needs { Rpc, std.sys.Clock } fails { Error } {
+    let id = active_cycle(e, i)?.position_id
+    e.client.invalidate()
+    e.client.get_position_by_id(id, .Some(e.wallet), .Some(e.slots[i].config.pool))?
+}
+
+/// Two token amounts.
+@derive(Copy)
+priv struct Pair { a0: uint.U256, a1: uint.U256 }
+
+priv fn balances(e: AlmEngine, pool: Pool) -> Pair needs { Rpc, std.sys.Clock } fails { Error } {
+    Pair { a0: e.client.balance_of(pool.token0.address, e.wallet)?, a1: e.client.balance_of(pool.token1.address, e.wallet)? }
+}
+
+priv fn gain(now: uint.U256, before: uint.U256) -> uint.U256 { if now.gt(before) { now.wrapping_sub(before) } else { U256_ZERO } }
+
+/// What arrived since `before`. The ALM never spends what the wallet already held.
+priv fn received(e: AlmEngine, pool: Pool, before: Pair) -> Pair needs { Rpc, std.sys.Clock } fails { Error } {
+    let now = balances(e, pool)?
+    Pair { a0: gain(now.a0, before.a0), a1: gain(now.a1, before.a1) }
+}
+
+/// Saves the balances a cycle starts from, for whoever has to repair it.
+priv fn record_balances(mut e: AlmEngine, i: u64, held: Pair, emissions: Option<uint.U256>) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    let cycle = active_cycle(e, i)?
+    cycle.balances = [NamedText { name: "token0", text: dec(held.a0) }, NamedText { name: "token1", text: dec(held.a1) }]
+    if emissions is .Some(x) { cycle.balances.push(NamedText { name: "emissions", text: dec(x) }) }
+    put_cycle(mut e, i, move cycle)?
+}
+
+priv fn execute_rebalance(mut e: AlmEngine, i: u64, range: TickRange) -> Vec<str> needs { AlmHost } fails { Error } {
+    let p = e.slots[i].config
+    let hashes: Vec<str> = []
+    let position = cycle_position(mut e, i)? ?? fail bad("position disappeared before rebalancing")
+    let pool = position.pool.clone()
+    let symbol = pool.symbol.clone()
+    if !position.staked.is_zero() {
+        // Emissions left on the gauge would be hard to find once the NFT is burned.
+        if !position.emissions_earned.is_zero() { hashes.append_move(send_phase(mut e, i, symbol, "claim emissions", e.client.claim_emissions(position)?)?) }
+        hashes.append_move(send_phase(mut e, i, symbol, "unstake", e.client.unstake(position, .None)?)?)
+        position = cycle_position(mut e, i)? ?? fail bad("position disappeared after unstaking")
+    }
+    if position.liquidity.is_zero() { fail bad("position has no liquidity to withdraw") }
+
+    let before = balances(e, pool)?
+    record_balances(mut e, i, before, .None)?
+    let withdrawal = withdrawal_from_position(position, "1", true)?
+    hashes.append_move(send_phase(mut e, i, symbol, "withdraw", e.client.withdraw(withdrawal, 30.0, p.slippage, true, false)?)?)
+
+    let tick = guarded_tick(mut e, i)?
+    let funds = received(e, pool, before)?
+    let price = tick_to_price(tick, pool.token0.decimals, pool.token1.decimals)
+    let swap = plan_range_swap(tick, range, price, units_to_f64(funds.a0, pool.token0.decimals), units_to_f64(funds.a1, pool.token1.decimals))?
+    let sale: Option<(bool, f64)> = match swap { .None => .None, .Sell0(amount) => .Some((true, amount)), .Sell1(amount) => .Some((false, amount)) }
+    if sale is .Some(s) {
+        let from = if s.0 { pool.token0.clone() } else { pool.token1.clone() }
+        let to = if s.0 { pool.token1.clone() } else { pool.token0.clone() }
+        let wanted = big_to_u256(parse_units(std.text.fmt_f64_fixed(s.1, std.num.min(from.decimals, 12)), from.decimals)?)?
+        let amount = wanted.min(if s.0 { funds.a0 } else { funds.a1 })
+        if !amount.is_zero() {
+            let txs = e.client.swap(from, to, amount, .Some(p.swap_slippage))?
+            hashes.append_move(send_phase(mut e, i, symbol, "swap ${from.symbol} -> ${to.symbol}", txs)?)
+        }
+    }
+
+    e.client.invalidate()
+    let fresh = e.client.get_pool_by_address(p.pool)? ?? fail bad("pool vanished from the catalog")
+    let quote = fit_deposit(e.client, fresh, range, received(e, pool, before)?, "deposit quote exceeds available funds on both sides; aborting", "deposit amounts are dust; aborting")?
+    let deposits = send_phase(mut e, i, symbol, "deposit", e.client.deposit(quote, 30.0, p.slippage)?)?
+    for h in deposits { hashes.push(h.clone()) }
+
+    let minted = find_minted(mut e, i, fresh, range, deposits)?
+    if fresh.gauge_alive && !fresh.gauge.is_zero() { hashes.append_move(send_phase(mut e, i, symbol, "stake", e.client.stake(minted)?)?) }
+    hashes
+}
+
+/// The position the deposit minted, checked against the chain before the ALM follows it.
+priv fn find_minted(mut e: AlmEngine, i: u64, pool: Pool, range: TickRange, deposits: [str]) -> Position needs { AlmHost } fails { Error } {
+    let url = e.client.settings.rpc_url.clone()
+    let receipts: Vec<Receipt> = []
+    for h in deposits { receipts.push(find_receipt(url, h) ?? fail bad("Deposit receipt $h is not available")) }
+    let id = minted_position_id(receipts, pool.nfpm, e.wallet)?
+    if e.client.read_address("ownerOf", pool.nfpm, "ownerOf(uint256)", [.U(id)])? != e.wallet { fail bad("Minted position is no longer owned by the managed wallet") }
+    let cycle = active_cycle(e, i)?
+    let mismatch = "Minted position does not match the confirmed deposit; inspect the cycle and recover manually"
+    let minted = e.client.get_position_by_id(id, .Some(e.wallet), .Some(pool.lp))? ?? fail bad(mismatch)
+    if id == cycle.position_id || position_range(minted) != range || !minted.staked.is_zero() || minted.liquidity.is_zero() { fail bad(mismatch) }
+    cycle.result_id = .Some(id)
+    put_cycle(mut e, i, move cycle)?
+    minted
+}
+
+/// The largest deposit into `range` that `funds` cover on both sides.
+priv fn fit_deposit(c: Client, pool: Pool, range: TickRange, funds: Pair, too_much: str, dust: str) -> DepositQuote needs { Rpc, std.sys.Clock } fails { Error } {
+    let by0 = token0_value_share(pool.tick, range)? > 0.0 && !funds.a0.is_zero()
+    let ask = ClDeposit { tick_lower: .Some(range.lower), tick_upper: .Some(range.upper) }
+    if by0 { ask.amount0 = .Some(funds.a0) } else { ask.amount1 = .Some(funds.a1) }
+    let quote = c.quote_concentrated_deposit(pool, ask)?
+    if quote.amount0.gt(funds.a0) || quote.amount1.gt(funds.a1) {
+        // The other token is the scarce one.
+        ask.amount0 = if by0 { .None } else { .Some(funds.a0) }
+        ask.amount1 = if by0 { .Some(funds.a1) } else { .None }
+        quote = c.quote_concentrated_deposit(pool, ask)?
+    }
+    if quote.amount0.gt(funds.a0) || quote.amount1.gt(funds.a1) { fail bad(too_much) }
+    if quote.amount0.is_zero() && quote.amount1.is_zero() { fail bad(dust) }
+    quote
+}
+
+// Compounding
+
+/// Adds earned emissions to a staked position, at most once a day.
+priv fn maybe_compound(mut e: AlmEngine, i: u64, position: Position) needs { AlmHost } fails { Error } {
+    let p = e.slots[i].config
+    if !p.compound || e.config.safe.is_some() || position.staked.is_zero() { return }
+    let .Some(token) = position.pool.emissions_token else { return }
+    let earned = units_to_f64(position.emissions_earned, token.decimals)
+    if earned < p.min_compound_emissions { return }
+    if entry_of(e, i).last_compound_ms is .Some(at) { if now_ms() < at + DAY_MS { return } }
+    let symbol = position.pool.symbol.clone()
+    let shown = std.text.fmt_f64_fixed(earned, 4)
+    let tick = read_pool_tick(e.client, p.pool)?
+    let now = now_ms()
+    sample(mut e, i, tick, now)
+    // A price that can't be trusted yet isn't a failure. The other positions still get their turn.
+    if price_block(e, i, tick, now) is .Some(reason) { alm_log("[$symbol] compound wanted but $reason"); return }
+    if e.key.is_none() {
+        alm_log("[$symbol] DRY-RUN would compound $shown ${token.symbol} into the position")
+        let intent = "compound:${dec(position.emissions_earned)}"
+        if e.slots[i].reported == intent { return }
+        e.slots[i].reported = intent
+        e.notify(compound_html(true, symbol, earned, token.symbol, []))
+        return
+    }
+    alm_log("[$symbol] compounding $shown ${token.symbol}")
+    begin_cycle(mut e, i, .Compound, position, position_range(position))?
+    let hashes = execute_compound(mut e, i)?
+    finish_cycle(mut e, i)?
+    e.notify(compound_html(false, symbol, earned, token.symbol, hashes))
+}
+
+priv fn execute_compound(mut e: AlmEngine, i: u64) -> Vec<str> needs { AlmHost } fails { Error } {
+    let p = e.slots[i].config
+    let hashes: Vec<str> = []
+    let gone = "staked position disappeared before compounding"
+    let position = cycle_position(mut e, i)? ?? fail bad(gone)
+    if position.staked.is_zero() { fail bad(gone) }
+    let pool = position.pool.clone()
+    let symbol = pool.symbol.clone()
+    let token = pool.emissions_token.clone() ?? fail bad("pool has no emissions token")
+    let before = balances(e, pool)?
+    let held = e.client.balance_of(token.address, e.wallet)?
+    record_balances(mut e, i, before, .Some(held))?
+
+    hashes.append_move(send_phase(mut e, i, symbol, "claim emissions", e.client.claim_emissions(position)?)?)
+    let claimed = gain(e.client.balance_of(token.address, e.wallet)?, held)
+    if claimed.is_zero() { fail bad("no emissions arrived after claiming") }
+
+    let share = token0_value_share(guarded_tick(mut e, i)?, position_range(position))?
+    let part0 = mul_div(claimed, u(std.f64.floor(share * 1_000_000_000.0).to_u64()), u(1_000_000_000))
+    for leg in [(part0, pool.token0.clone()), (claimed.wrapping_sub(part0), pool.token1.clone())] {
+        if leg.0.is_zero() || token.address == leg.1.address { continue }
+        let txs = e.client.swap(token, leg.1, leg.0, .Some(p.swap_slippage))?
+        hashes.append_move(send_phase(mut e, i, symbol, "swap ${token.symbol} -> ${leg.1.symbol}", txs)?)
+    }
+
+    position = cycle_position(mut e, i)? ?? fail bad("position disappeared while compounding")
+    hashes.append_move(send_phase(mut e, i, symbol, "unstake", e.client.unstake(position, .None)?)?)
+
+    let funds = received(e, pool, before)?
+    let fresh = e.client.get_pool_by_address(p.pool)? ?? fail bad("pool vanished from the catalog")
+    let quote = fit_deposit(e.client, fresh, position_range(position), funds, "increase-liquidity quote exceeds the claimed funds; aborting", "nothing to compound after swaps")?
+    let txs: Vec<Tx> = []
+    if !quote.amount0.is_zero() { approve_if_needed(e.client, fresh.token0.address, fresh.nfpm, quote.amount0, mut txs)? }
+    if !quote.amount1.is_zero() { approve_if_needed(e.client, fresh.token1.address, fresh.nfpm, quote.amount1, mut txs)? }
+    txs.push(call_tx(e.client, fresh.nfpm, "increaseLiquidity((uint256,uint256,uint256,uint256,uint256,uint256))", [.Tuple([
+        .U(position.id), .U(quote.amount0), .U(quote.amount1), .U(apply_slippage(quote.amount0, p.slippage)?), .U(apply_slippage(quote.amount1, p.slippage)?), n(future_timestamp(30.0)?),
+    ])])?)
+    hashes.append_move(send_phase(mut e, i, symbol, "increase liquidity", txs)?)
+
+    let lost_track = "Could not identify the position to restake; manual recovery required"
+    let restaked = cycle_position(mut e, i)? ?? fail bad(lost_track)
+    if !restaked.staked.is_zero() || restaked.liquidity.is_zero() { fail bad(lost_track) }
+    hashes.append_move(send_phase(mut e, i, symbol, "stake", e.client.stake(restaked)?)?)
+    hashes
+}

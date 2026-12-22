@@ -1,0 +1,77 @@
+namespace aero
+
+// Telegram messages through the local `buddytg` command. A failed message is logged and nothing
+// else, so it can't stop a rebalance.
+
+/// A value as safe Telegram HTML, without RPC addresses or control characters.
+priv fn html_text(value: str) -> str { terminal_text(hide_urls(value)).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+priv fn html_line(label: str, value: str) -> str { "<b>$label:</b> ${html_text(value)}" }
+priv fn html_code(value: str) -> str { "<code>${html_text(value)}</code>" }
+
+priv fn add_hashes(mut lines: Vec<str>, hashes: [str]) {
+    if hashes.is_empty() { return }
+    let codes: Vec<str> = []
+    for h in hashes { codes.push(html_code(h)) }
+    lines.push("<b>Txs:</b> ${join(codes, ", ")}")
+}
+
+/// What the ALM did, or would do, to a position.
+pub struct RebalanceNote {
+    pub dry_run: bool
+    pub symbol: str
+    pub chain_name: str
+    pub strategy: Strategy
+    pub reason: str
+    pub from: TickRange
+    pub to: TickRange
+    pub hashes: Vec<str> = []
+}
+
+pub fn RebalanceNote.html(n: RebalanceNote) -> str {
+    let lines: Vec<str> = [
+        "<b>${if n.dry_run { "🐝 aero serve would rebalance (dry-run)" } else { "🐝 aero serve rebalanced a position" }}</b>", "",
+        "<b>Pool:</b> ${html_code(n.symbol)} (${html_text(n.chain_name)})", html_line("Strategy", n.strategy.name()),
+        "<b>Range:</b> ${n.from.text()} → ${n.to.text()}", html_line("Why", n.reason),
+    ]
+    add_hashes(mut lines, n.hashes)
+    join(lines, "\n")
+}
+
+pub fn error_html(symbol: str, phase: str, message: str) -> str {
+    join(["<b>⚠️ aero serve needs attention</b>", "", "<b>Pool:</b> ${html_code(symbol)}", html_line("Phase", phase), html_line("Error", message)], "\n")
+}
+
+pub fn compound_html(dry_run: bool, symbol: str, amount: f64, token: str, hashes: [str]) -> str {
+    let lines: Vec<str> = [
+        "<b>${if dry_run { "🐝 aero serve would compound (dry-run)" } else { "🐝 aero serve compounded emissions" }}</b>", "",
+        "<b>Pool:</b> ${html_code(symbol)}", html_line("Emissions", "${js_num(amount)} $token"),
+    ]
+    add_hashes(mut lines, hashes)
+    join(lines, "\n")
+}
+
+/// Runs a notifier for at most `timeout_ms`. Returns why it failed, or `None`.
+pub fn run_notification(program: str, args: [str], timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for a in args { c.args.push(a.clone()) }
+    c.stdout = .Null
+    c.stderr = .Capture
+    c.timeout_ns = timeout_ms * 1_000_000
+    let result: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(c, 0)
+    match result {
+        .Ok(out) => {
+            if out.timed_out { return .Some("timed out") }
+            if out.status == std.sys.Exit.Code(0) { return .None }
+            let shown = std.num.min(out.stderr.len(), 4096)
+            let lines = std.text.from_utf8_lossy(out.stderr.view_of()[0..shown]).trim().lines()
+            let first = lines.get_cloned(0) ?? ""
+            .Some(if first.is_empty() { "$program exited non-zero" } else { first })
+        }
+        .Err(e) => match e.kind {
+            .TimedOut => .Some("timed out")
+            .NotFound => .Some("Executable not found in $$PATH: \"$program\"")
+            _ => .Some("$program could not run")
+        }
+    }
+}

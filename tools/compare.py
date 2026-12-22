@@ -6,7 +6,7 @@ usage: compare.py <corpus.json> [--jobs N] [--only TEXT] [--show N]
 Both see the same chain answers (tools/proxy.ts), the same clock (libfaketime) and an empty home.
 Every difference in stdout, stderr or exit code is reported.
 """
-import json, os, shutil, subprocess, sys, tempfile
+import json, os, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -26,8 +26,9 @@ def run(argv, case, home):
         env.update({'LD_PRELOAD': FAKETIME, 'FAKETIME': '@2026-12-23 02:00:00 x0.001', 'DONT_FAKE_MONOTONIC': '1'})
     out = []
     for step in case['steps']:
-        p = subprocess.run(argv + step, env=env, capture_output=True, text=True, timeout=110, stdin=subprocess.DEVNULL)
-        out.append((p.returncode, p.stdout, p.stderr))
+        p = subprocess.run(argv + [a.replace('HOME/', f'{home}/') for a in step], env=env, capture_output=True, text=True, timeout=110, stdin=subprocess.DEVNULL)
+        # Log lines carry milliseconds, which depend on how fast each version runs.
+        out.append((p.returncode, re.sub(r'(?m)^(\S+T[\d:]+)\.\d{3}Z ', r'\1Z ', p.stdout), p.stderr))
     return out
 
 def one(case):

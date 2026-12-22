@@ -1,0 +1,264 @@
+namespace aero
+
+// What the ALM remembers between runs, `alm-state.json`: when each position was last rebalanced
+// and compounded, and how far an unfinished cycle got. Cooldowns and daily limits depend on it, so
+// an unreadable file stops the ALM. The TypeScript CLI shares the file.
+
+const DAY_MS: u64 = 86_400_000
+
+@derive(Copy, Eq)
+pub enum CycleKind { Rebalance, Compound }
+
+pub fn CycleKind.name(k: CycleKind) -> str { match k { .Rebalance => "rebalance", .Compound => "compound" } }
+
+@derive(Eq)
+pub enum CycleStatus {
+    Active
+    Complete
+    /// Someone checked and repaired it by hand, and wrote this note.
+    Resolved { note: str }
+}
+
+pub fn CycleStatus.name(s: CycleStatus) -> str { match s { .Active => "active", .Complete => "complete", .Resolved(_) => "resolved" } }
+
+@derive(Eq)
+pub struct NamedText { pub name: str, pub text: str }
+
+/// One rebalance or compound, from its first transaction to its last.
+@derive(Eq)
+pub struct AlmCycle {
+    pub id: str
+    pub kind: CycleKind
+    pub chain: u64
+    pub wallet: Address
+    pub pool: Address
+    pub position_id: uint.U256
+    /// The position that replaced it.
+    pub result_id: Option<uint.U256> = .None
+    pub range: TickRange
+    pub started_ms: u64
+    /// Token balances before the first transaction that changes them.
+    pub balances: Vec<NamedText> = []
+    /// Each phase and the id of its saved execution.
+    pub phases: Vec<NamedText> = []
+    pub status: CycleStatus = .Active
+}
+
+@derive(Eq)
+pub struct AlmEntry {
+    pub configured_id: Option<uint.U256> = .None
+    pub managed_id: Option<uint.U256> = .None
+    /// Rebalances in the last 24 hours, oldest first.
+    pub rebalances: Vec<u64> = []
+    /// Kept apart from `rebalances`, because a cooldown can be longer than a day.
+    pub last_rebalance_ms: Option<u64> = .None
+    pub last_compound_ms: Option<u64> = .None
+    pub cycle: Option<AlmCycle> = .None
+}
+
+pub struct AlmState { pub entries: Map<str, AlmEntry> = Map.new() }
+
+pub fn alm_state_path() -> str needs { std.sys.Env } { wallet_file("alm-state.json") }
+
+pub fn alm_key(chain: u64, pool: Address, wallet: Address) -> str { "$chain:${wallet.lower()}:${pool.lower()}" }
+
+/// A position's entry. Older files kept them by pool alone.
+pub fn AlmState.entry(s: AlmState, chain: u64, pool: Address, wallet: Address) -> AlmEntry {
+    s.entries.lookup(alm_key(chain, pool, wallet)) ?? s.entries.lookup("$chain:${pool.lower()}") ?? AlmEntry {}
+}
+
+/// Unfinished cycles of a wallet.
+pub fn AlmState.pending(s: AlmState, chain: u64, wallet: Address) -> Vec<AlmCycle> {
+    let out: Vec<AlmCycle> = []
+    for key in s.entries.keys_view() {
+        let entry = s.entries.lookup(key) ?? AlmEntry {}
+        if entry.cycle is .Some(c) { if c.status is .Active && c.chain == chain && c.wallet == wallet { out.push(c.clone()) } }
+    }
+    out
+}
+
+/// The NFT to manage: the latest replacement of the configured one.
+pub fn managed_position_id(e: AlmEntry, configured: Option<uint.U256>) -> Option<uint.U256> {
+    if e.configured_id == configured && e.managed_id.is_some() { e.managed_id } else { configured }
+}
+
+// The file
+
+priv fn need(v: std.json.Value, key: str) -> std.json.Value fails { Error } {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    fail bad("missing $key")
+}
+
+priv fn need_text(v: std.json.Value, key: str) -> str fails { Error } { need(v, key)?.as_str() ?? fail bad("$key must be text") }
+priv fn need_int(v: std.json.Value, key: str) -> i64 fails { Error } { need(v, key)?.as_i64() ?? fail bad("$key must be a whole number") }
+priv fn as_time(v: std.json.Value) -> u64 fails { Error } { v.as_u64() ?? fail bad("a time must be a whole number") }
+
+priv fn quantity_of(text: str) -> uint.U256 fails { Error } {
+    if !is_digits(text) { fail bad("invalid quantity") }
+    big_to_u256(js_bigint(text)?)?
+}
+
+priv fn optional_id(v: std.json.Value, key: str) -> Option<uint.U256> fails { Error } {
+    if v.get_view(key).is_none() { .None } else { .Some(quantity_of(need_text(v, key)?)?) }
+}
+
+priv fn optional_time(v: std.json.Value, key: str) -> Option<u64> fails { Error } {
+    if v.get_view(key) is .Some(x) { .Some(as_time(x)?) } else { .None }
+}
+
+priv fn read_cycle(v: std.json.Value) -> AlmCycle fails { Error } {
+    let id = need_text(v, "id")?
+    if !is_execution_id(id) { fail bad("invalid cycle id") }
+    let kind = need_text(v, "kind")?
+    if kind != "rebalance" && kind != "compound" { fail bad("invalid cycle kind") }
+    let balances: Vec<NamedText> = []
+    let held = need(v, "balances")?
+    let .Object { keys, values } = held else { fail bad("balances must be an object") }
+    for i in 0..keys.len() {
+        let amount = values[i].as_str() ?? fail bad("a balance must be text")
+        let _ = quantity_of(amount)?
+        balances.push(NamedText { name: keys[i].clone(), text: amount })
+    }
+    let phases: Vec<NamedText> = []
+    let list = need(v, "phases")?
+    if !list.is_array() { fail bad("phases must be a list") }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(p) {
+            let execution = need_text(p, "executionId")?
+            if !is_execution_id(execution) { fail bad("invalid execution id") }
+            phases.push(NamedText { name: need_text(p, "name")?, text: execution })
+        }
+    }
+    let state = need(v, "status")?
+    let name = need_text(state, "kind")?
+    let status: CycleStatus = if name == "active" { .Active } else if name == "complete" { .Complete } else if name == "resolved" {
+        let note = need_text(state, "note")?
+        if note.is_empty() { fail bad("a resolved cycle needs a note") }
+        .Resolved(note)
+    } else { fail bad("invalid cycle status") }
+    let started: Option<u64> = optional_time(v, "startedAt")?
+    AlmCycle {
+        id, kind: if kind == "compound" { .Compound } else { .Rebalance }, chain: need(v, "chain")?.as_u64() ?? fail bad("invalid chain"),
+        wallet: Address.parse(need_text(v, "wallet")?)?, pool: Address.parse(need_text(v, "pool")?)?, position_id: quantity_of(need_text(v, "positionId")?)?,
+        result_id: optional_id(v, "resultPositionId")?, range: TickRange { lower: need_int(v, "tickLower")?, upper: need_int(v, "tickUpper")? },
+        started_ms: started ?? fail bad("missing startedAt"), balances, phases, status,
+    }
+}
+
+pub fn parse_alm_state(text: str) -> AlmState fails { Error } {
+    let raw: Option<std.json.Value> = try { std.json.Value.parse(text)? }
+    let .Some(file) = raw else { fail bad("not valid JSON") }
+    let .Object { keys, values } = file else { fail bad("not an object") }
+    let out = AlmState {}
+    for i in 0..keys.len() {
+        let v: view std.json.Value = values[i]
+        let list = need(v, "rebalances")?
+        if !list.is_array() { fail bad("rebalances must be a list") }
+        let rebalances: Vec<u64> = []
+        for k in 0..list.len() { if list.at_view(k) is .Some(at) { rebalances.push(as_time(at)?) } }
+        out.entries.insert(keys[i].clone(), AlmEntry {
+            configured_id: optional_id(v, "configuredPositionId")?, managed_id: optional_id(v, "managedPositionId")?, rebalances,
+            last_rebalance_ms: optional_time(v, "lastRebalanceAt")?, last_compound_ms: optional_time(v, "lastCompoundAt")?,
+            cycle: if v.get_view("cycle") is .Some(c) { .Some(read_cycle(c)?) } else { .None },
+        })
+    }
+    out
+}
+
+pub fn cycle_json(c: AlmCycle, mut j: Json) {
+    j.obj()
+    j.f_str("id", c.id)
+    j.f_str("kind", c.kind.name())
+    j.f_int("chain", c.chain.to_i64())
+    j.f_addr("wallet", c.wallet)
+    j.f_addr("pool", c.pool)
+    j.f_big("positionId", c.position_id)
+    if c.result_id is .Some(id) { j.f_big("resultPositionId", id) }
+    j.f_int("tickLower", c.range.lower)
+    j.f_int("tickUpper", c.range.upper)
+    j.f_int("startedAt", c.started_ms.to_i64())
+    j.key("balances")
+    j.obj()
+    for b in c.balances { j.f_str(b.name, b.text) }
+    j.end_obj()
+    j.key("phases")
+    j.arr()
+    for p in c.phases {
+        j.obj()
+        j.f_str("name", p.name)
+        j.f_str("executionId", p.text)
+        j.end_obj()
+    }
+    j.end_arr()
+    j.key("status")
+    j.obj()
+    j.f_str("kind", c.status.name())
+    if c.status is .Resolved(note) { j.f_str("note", note) }
+    j.end_obj()
+    j.end_obj()
+}
+
+pub fn AlmState.json(s: AlmState) -> str {
+    let j = Json.new()
+    j.obj()
+    for key in s.entries.keys_view() {
+        let e = s.entries.lookup(key) ?? AlmEntry {}
+        j.key(key)
+        j.obj()
+        j.key("rebalances")
+        j.arr()
+        for at in e.rebalances { j.int(at.to_i64()) }
+        j.end_arr()
+        if e.configured_id is .Some(id) { j.f_big("configuredPositionId", id) }
+        if e.managed_id is .Some(id) { j.f_big("managedPositionId", id) }
+        if e.last_rebalance_ms is .Some(at) { j.f_int("lastRebalanceAt", at.to_i64()) }
+        if e.last_compound_ms is .Some(at) { j.f_int("lastCompoundAt", at.to_i64()) }
+        if e.cycle is .Some(c) { j.key("cycle"); cycle_json(c, mut j) }
+        j.end_obj()
+    }
+    j.end_obj()
+    j.text()
+}
+
+pub fn load_alm_state() -> AlmState needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let path = alm_state_path()
+    if !(std.sys.Fs.exists(path) ?? false) { return AlmState {} }
+    try { parse_alm_state(read_file(path)?)? } catch { Error { .. } => fail bad("Invalid ALM safety state at $path; restore and review it before execution") }
+}
+
+pub fn save_alm_state(s: AlmState) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } { save_private(alm_state_path(), "${s.json()}\n")? }
+
+/// Takes the lock that keeps two ALMs from acting at once. Release it with `unlock_wallet`.
+pub fn lock_alm_state() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { Error } {
+    private_dir(wallet_dir())?
+    let path = "${alm_state_path()}.lock"
+    let done: Option<()> = try { write_private(path, "{\"pid\":${std.sys.Process.pid()},\"createdAt\":${now_ms()}}", false)? }
+    if done.is_none() { fail bad("ALM state is locked at $path; stop other daemons and inspect stale locks before recovery") }
+    path
+}
+
+// Limits
+
+/// Why a position can't be rebalanced yet, or `None` when it can.
+pub fn rebalance_block(e: AlmEntry, now: u64, cooldown_minutes: f64, max_per_day: i64) -> Option<str> {
+    if e.cycle is .Some(c) { if c.status is .Active { return .Some("interrupted ALM cycle ${c.id}; reconcile and resolve it before execution") } }
+    let recent: i64 = 0
+    let last = e.last_rebalance_ms
+    for at in e.rebalances {
+        if at + DAY_MS > now { recent += 1 }
+        if at > (last ?? 0) || last.is_none() { last = .Some(at) }
+    }
+    if recent >= max_per_day { return .Some("daily cap reached ($recent/$max_per_day rebalances in the last 24h)") }
+    let .Some(at) = last else { return .None }
+    let left = cooldown_minutes * 60_000.0 - (now.to_f64() - at.to_f64())
+    if left <= 0.0 { return .None }
+    .Some("cooldown active (${js_num(std.f64.ceil(left / 60_000.0))} min remaining of ${js_num(cooldown_minutes)})")
+}
+
+pub fn AlmEntry.record_rebalance(mut e: AlmEntry, now: u64) {
+    let kept: Vec<u64> = []
+    for at in e.rebalances { if at + DAY_MS > now { kept.push(at) } }
+    kept.push(now)
+    e.rebalances = kept
+    e.last_rebalance_ms = .Some(now)
+}

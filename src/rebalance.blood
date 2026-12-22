@@ -1,0 +1,34 @@
+namespace aero
+
+// Sizes the one swap that turns withdrawn liquidity into the mix a new range needs. Amounts are
+// human decimals: quotes, slippage limits and simulation use exact on-chain maths afterwards.
+
+/// Token0's share of a position's value, from 0 to 1.
+pub fn token0_value_share(tick: i64, range: TickRange) -> f64 fails { Error } {
+    if range.lower >= range.upper { fail bad("interval is empty") }
+    if tick <= range.lower { return 1.0 }
+    if tick >= range.upper { return 0.0 }
+    let price = js_pow(1.0001, tick.to_f64() / 2.0)
+    let low = js_pow(1.0001, range.lower.to_f64() / 2.0)
+    let high = js_pow(1.0001, range.upper.to_f64() / 2.0)
+    let value0 = (high - price) / (price * high) * price * price
+    value0 / (value0 + (price - low))
+}
+
+@derive(Copy, Eq)
+pub enum RangeSwap { None, Sell0 { amount: f64 }, Sell1 { amount: f64 } }
+
+/// Swaps below half a percent of the total aren't worth their cost.
+const MIN_SWAP_FRACTION: f64 = 0.005
+
+/// The swap that splits `amount0` and `amount1` as `range` needs. `price` is token1 per token0.
+pub fn plan_range_swap(tick: i64, range: TickRange, price: f64, amount0: f64, amount1: f64) -> RangeSwap fails { Error } {
+    if !price.is_finite() || price <= 0.0 { fail bad("price must be a positive number") }
+    if amount0 < 0.0 || amount1 < 0.0 { fail bad("amounts must be non-negative") }
+    let share = token0_value_share(tick, range)?
+    let total = amount0 * price + amount1
+    if total <= 0.0 { return .None }
+    let surplus = amount0 - share * total / price
+    if std.f64.abs(surplus) * price / total < MIN_SWAP_FRACTION { return .None }
+    if surplus > 0.0 { .Sell0(surplus) } else { .Sell1(0.0 - surplus * price) }
+}
