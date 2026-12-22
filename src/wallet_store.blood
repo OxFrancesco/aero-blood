@@ -16,6 +16,52 @@ pub fn wallet_dir() -> str needs { std.sys.Env } { std.sys.Env.var("SUGAR_WALLET
 
 pub fn wallet_file(name: str) -> str needs { std.sys.Env } { std.path.join(wallet_dir(), name) }
 
+/// Makes `dir` readable by its owner only, creating it first if needed.
+priv fn own_dir(dir: str) needs { std.sys.Fs } fails { Error } {
+    private_dir(dir)?
+    try {
+        if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail bad("$dir must be a real directory") }
+        let fd = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o700)?
+    } catch {
+        std.sys.IoError { kind, path } => fail file_error(std.sys.IoError { kind, path }, "chmod", dir)
+        _ => ?
+    }
+}
+
+/// Writes a file under the wallet directory. The directory becomes 0700 and the file 0600, also
+/// when they were there before with wider permissions.
+pub fn save_wallet_file(name: str, text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    let path = wallet_file(name)
+    own_dir(wallet_dir())?
+    let dir = std.path.parent(path) ?? wallet_dir()
+    if dir != wallet_dir() { own_dir(dir)? }
+    write_private(path, text, true)?
+}
+
+/// Whether a terminal would hide this character or act on it: control, format and private-use
+/// characters, and the line separators. Unassigned characters aren't recognised.
+priv fn is_hidden_char(c: u32) -> bool {
+    if c <= 0x1f || (c >= 0x7f && c <= 0x9f) || c == 0xad || c == 0x61c || c == 0x6dd || c == 0x70f || c == 0x8e2 || c == 0x180e || c == 0xfeff { return true }
+    let ranges: [(u32, u32); 12] = [(0x600, 0x605), (0x890, 0x891), (0x200b, 0x200f), (0x2028, 0x202e), (0x2060, 0x206f), (0xe000, 0xf8ff), (0xfff9, 0xfffb),
+        (0x13430, 0x1343f), (0x1bca0, 0x1bca3), (0x1d173, 0x1d17a), (0xe0000, 0xe0fff), (0xf0000, 0x10ffff)]
+    for r in ranges { if c >= r.0 && c <= r.1 { return true } }
+    c == 0x110bd || c == 0x110cd
+}
+
+/// A wallet's own name, which anyone can choose: without hidden characters, at most 120 long.
+pub fn clean_peer(name: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in name.chars() {
+        if count >= 120 { break }
+        if !is_hidden_char(c) { out.push_char(c); count += 1 }
+    }
+    let tidy = out.trim()
+    if tidy.is_empty() { "wallet" } else { tidy }
+}
+
 priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     let text: Option<str> = try { read_file(path)? }
@@ -45,7 +91,17 @@ priv fn load_browser() -> Option<ActiveWallet> needs { std.sys.Env, std.sys.Fs }
     }
     let .Some(record) = found else { return .None }
     let address: Option<Address> = try { Address.parse(record.0)? }
-    if address is .Some(a) { .Some(.Browser { address: a, peer: record.1.clone() }) } else { .None }
+    if address is .Some(a) { .Some(.Browser { address: a, peer: clean_peer(record.1) }) } else { .None }
+}
+
+pub fn save_browser_wallet(address: Address, peer: str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    let j = Json.compact()
+    j.obj()
+    j.f_int("version", 1)
+    j.f_addr("address", address)
+    j.f_str("peer", peer)
+    j.end_obj()
+    save_wallet_file("browser-wallet.json", j.text())?
 }
 
 priv fn load_wallet_connect() -> Option<ActiveWallet> needs { std.sys.Env, std.sys.Fs } {
@@ -59,7 +115,7 @@ priv fn load_wallet_connect() -> Option<ActiveWallet> needs { std.sys.Env, std.s
     }
     let .Some(record) = found else { return .None }
     let address: Option<Address> = try { Address.parse(record.0)? }
-    if address is .Some(a) { .Some(.WalletConnect { address: a, topic: record.1.clone(), chains, peer: record.2.clone() }) } else { .None }
+    if address is .Some(a) { .Some(.WalletConnect { address: a, topic: record.1.clone(), chains, peer: if record.2.is_empty() { "" } else { clean_peer(record.2) } }) } else { .None }
 }
 
 /// The wallet commands use. A connected external wallet comes before the local one.
@@ -86,12 +142,12 @@ pub fn wallet_status() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } 
         .WalletConnect { address, chains, peer, .. } => {
             let list: Vec<str> = []
             for c in chains { list.push("$c") }
-            let name = if peer.is_empty() { "unknown wallet" } else { terminal_text(peer) }
+            let name = if peer.is_empty() { "unknown wallet" } else { peer }
             let out = "Active wallet: ${address.text()} via WalletConnect ($name, chains: ${join(list, ", ")})"
             if local_wallet_address()? is .Some(local) { out.push("\nAlso stored: local wallet ${local.text()} (used when WalletConnect is disconnected)") }
             out
         }
-        .Browser { address, peer } => "Selected wallet: ${address.text()} via ${terminal_text(peer)} in browser. Signing requires an open browser connection."
+        .Browser { address, peer } => "Selected wallet: ${address.text()} via ${peer} in browser. Signing requires an open browser connection."
         .Local(address) => "Active wallet: ${address.text()} (local encrypted wallet)"
     }
 }

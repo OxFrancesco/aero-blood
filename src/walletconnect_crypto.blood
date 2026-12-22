@@ -1,0 +1,94 @@
+namespace aero
+
+// WalletConnect v2 keys, envelopes and relay login. Blood's X25519, Ed25519, HKDF and
+// ChaCha20-Poly1305 are UNAUDITED. A break here exposes or forges what this program and the wallet
+// say to each other. It can't move funds: the wallet holds the keys and shows every transaction.
+
+const BASE58: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+pub fn bytes_32(text: str) -> [u8; 32] fails { Error } {
+    let out = [0u8; 32]
+    if text.len() != 64 || (std.enc.hex_decode(text, mut out) ?? 0) != 32 { fail bad("expected 32 bytes of hex") }
+    out
+}
+
+pub fn random_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let raw = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail bad("no random bytes available") }
+    if raw.len() != 32 { fail bad("no random bytes available") }
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+/// The key both sides of a session derive from their own private key and the other's public key.
+pub fn session_key(private: [u8; 32], peer: [u8; 32]) -> [u8; 32] fails { Error } {
+    let shared = try { std.crypto.x25519_shared(private, peer)? } catch { _ => fail bad("the wallet sent an unusable key") }
+    let out = [0u8; 32]
+    try { std.crypto.hkdf_sha256_expand_into(std.crypto.hkdf_sha256_extract([0u8; 32], shared), [], mut out)? } catch { _ => fail bad("could not derive the session key") }
+    out
+}
+
+/// The relay topic for messages under `key`.
+pub fn topic_of(key: [u8; 32]) -> str { std.enc.hex_str(std.crypto.sha256(key)) }
+
+/// A type 0 envelope: the type, the nonce and the sealed text, in base64. Never use a nonce twice.
+pub fn seal_envelope(key: [u8; 32], nonce: [u8; 12], text: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_bytes(nonce)
+    try { std.crypto.chacha20_poly1305_seal(key, nonce, [], std.bytes.of_str(text), mut out)? } catch { _ => fail bad("could not seal the message") }
+    base64(out)
+}
+
+pub fn open_envelope(key: [u8; 32], envelope: str) -> str fails { Error } {
+    let unreadable = "the wallet message is not readable"
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(envelope), std.enc.Base64.Standard) ?? fail bad(unreadable)
+    if raw.len() < 29 || raw[0] != 0 { fail bad(unreadable) }
+    let nonce = [0u8; 12]
+    for i in 0..12 { nonce[i] = raw[1 + i] }
+    let plain = std.bytes.Bytes.new()
+    try { std.crypto.chacha20_poly1305_open(key, nonce, [], raw.view_of()[13..raw.len()], mut plain)? } catch { _ => fail bad(unreadable) }
+    plain.to_str() ?? fail bad(unreadable)
+}
+
+priv fn base58(data: [u8]) -> str {
+    let digits: Vec<u64> = []
+    for b in data {
+        let carry = b.to_u64()
+        for i in 0..digits.len() {
+            carry += digits[i] * 256
+            digits[i] = carry % 58
+            carry = carry / 58
+        }
+        while carry > 0 { digits.push(carry % 58); carry = carry / 58 }
+    }
+    let out = ""
+    for b in data { if b != 0 { break }; out.push("1") }
+    for i in 0..digits.len() {
+        let d = digits[digits.len() - 1 - i]
+        out.push(BASE58[d..(d + 1)])
+    }
+    out
+}
+
+/// The name the relay knows this program by, from its Ed25519 seed.
+pub fn client_id(seed: [u8; 32]) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes([0xedu8, 0x01u8])
+    raw.push_bytes(std.crypto.ed25519_public(seed))
+    "did:key:z${base58(raw)}"
+}
+
+/// The signed token that opens a relay connection. It lasts a day.
+pub fn relay_login(seed: [u8; 32], session: str, relay: str, now_s: u64) -> str {
+    let payload = "{\"iss\":\"${client_id(seed)}\",\"sub\":\"$session\",\"aud\":${json_quote(relay)},\"iat\":$now_s,\"exp\":${now_s + 86_400}}"
+    let text = "${base64_url(std.bytes.of_str("{\"alg\":\"EdDSA\",\"typ\":\"JWT\"}"))}.${base64_url(std.bytes.of_str(payload))}"
+    "$text.${base64_url(std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(text)))}"
+}
+
+priv fn base64_url(data: [u8]) -> str { std.enc.base64_str(data, std.enc.Base64.UrlNoPad) }
+
+/// The link a wallet scans or pastes. It holds the pairing key, so it is a secret until it expires.
+pub fn pairing_uri(topic: str, key: [u8; 32], expires_s: u64) -> str {
+    "wc:$topic@2?expiryTimestamp=$expires_s&relay-protocol=irn&symKey=${std.enc.hex_str(key)}"
+}

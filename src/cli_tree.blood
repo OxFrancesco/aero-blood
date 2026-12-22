@@ -125,7 +125,9 @@ pub fn command_tree(alm_config: str) -> Command {
     let id = Flag { name: "id", kind: .Text, required: true }
     commands.push(group("executions", "Inspect, reconcile, and cancel persisted transaction plans", [
         leaf("list", "List persisted executions and known transaction hashes", []),
-        leaf("resume", "Resume a saved plan without resending submitted transactions", [id.clone()]), leaf("cancel", "Cancel only steps that have not been submitted", [id]),
+        leaf("resume", "Resume a saved plan without resending submitted transactions", [id.clone()]), leaf("cancel", "Cancel only steps that have not been submitted", [id.clone()]),
+        leaf("reconcile", "Record what happened to a step whose outcome is unknown", [id, Flag { name: "step", kind: .Int, required: true, description: "Step number, starting at 1" },
+            text_flag("hash", "<0x hash>", "The transaction hash your wallet shows for this step", false), switch("not-sent", "The wallet never sent this step")]),
     ]))
     let topics: Vec<str> = []
     for t in GUIDE_TOPICS { topics.push(t.clone()) }

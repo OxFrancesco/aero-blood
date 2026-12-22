@@ -1,0 +1,459 @@
+namespace aero
+
+// The browser wallet: a page on 127.0.0.1 that hands reviewed transactions to an extension. Any
+// website and any program on this machine can reach the port, so every request is checked:
+//
+// - Host must be exactly 127.0.0.1 and the port, and WebSockets need that Origin. This stops other
+//   sites and DNS rebinding.
+// - The page's first message must carry a random 256-bit token. It appears only in the fragment of
+//   the link, which browsers don't send to servers.
+// - One tab at a time. Four others may wait to log in, for five seconds.
+// - The page gets one transaction at a time and each is sent once.
+
+const TAB_LIMIT: u64 = 16
+const WAITING_LIMIT: u64 = 4
+const LOGIN_NS: u64 = 5_000_000_000
+const PING_NS: u64 = 15_000_000_000
+const SILENCE_NS: u64 = 40_000_000_000
+const MESSAGE_LIMIT: u64 = 8192
+
+const PAGE_HEADERS: str = "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nCross-Origin-Resource-Policy: same-origin\r\n"
+
+@derive(Copy, Eq)
+priv enum TabState {
+    /// Reading an HTTP request.
+    Http
+    /// A WebSocket that hasn't logged in.
+    Waiting
+    /// The page that holds the token.
+    Page
+    /// Gets the rest of its output, then closes.
+    Closing
+}
+
+priv struct Tab {
+    fd: std.os.Fd
+    state: TabState = .Http
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    scanned: u64 = 0
+    /// When a tab that isn't the page is dropped.
+    deadline: u64
+    heard: u64 = 0
+    pinged: u64 = 0
+}
+
+pub struct Bridge {
+    priv listener: std.os.Fd
+    priv poller: std.sys.Poller
+    pub port: u16
+    pub token: str
+    priv chain_id: u64
+    priv expected: Option<Address>
+    priv tabs: Vec<Tab>
+    priv address: Option<Address> = .None
+    priv peer: str = ""
+    priv pending: str = ""
+    priv answer: Option<Answer> = .None
+    priv stopped: str = ""
+    /// The wallet itself ended the connection, so the saved selection no longer holds.
+    priv ended: bool = false
+    priv login_ns: u64 = LOGIN_NS
+}
+
+priv fn io_text(what: str, e: std.sys.IoError) -> Error { bad("$what: ${e.kind.message()}") }
+
+/// Starts the page for one chain. With `expected`, only that account may connect.
+pub fn Bridge.open(chain_id: u64, expected: Option<Address>) -> Bridge needs { Stop, WalletIo } fails { Error } {
+    if !is_supported_chain(chain_id) { fail bad("Unsupported browser wallet chain") }
+    let token = std.enc.hex_str(random_32()?)
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: false, backlog: 16 })?
+        errdefer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let poller = std.sys.Poll.open()?
+        errdefer close_poller(mut poller)
+        std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        Bridge { listener, poller, port, token, chain_id, expected, tabs: Vec.new_linear() }
+    } catch { std.sys.IoError { kind, path } => fail io_text("could not start the wallet page", std.sys.IoError { kind, path }) }
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } { let done: Option<()> = try { std.sys.Poll.close(mut p)? } }
+
+/// The link that opens the page. Whoever has it can offer an account to this program.
+pub fn Bridge.link(b: Bridge) -> str { "http://127.0.0.1:${b.port}/#${b.token}" }
+
+pub fn Bridge.account(b: Bridge) -> Option<Address> { if b.stopped.is_empty() { b.address } else { .None } }
+pub fn Bridge.wallet_name(b: Bridge) -> str { b.peer.clone() }
+pub fn Bridge.why_stopped(b: Bridge) -> str { b.stopped.clone() }
+
+/// Tells the page why, and closes everything.
+pub fn Bridge.close(move b: Bridge, why: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    bridge_stop(mut b, why)
+    let until = std.sys.Clock.now() + 500_000_000
+    while bridge_has_output(b) && std.sys.Clock.now() < until {
+        for i in 0..b.tabs.len() { tab_flush(mut b.tabs[i]) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let Bridge { listener, poller, tabs, .. } = move b
+    close_poller(mut poller)
+    std.sys.Net.close_quiet(move listener)
+    tabs.drain_with { move t =>
+        let Tab { fd, .. } = move t
+        let done: Option<()> = try { std.sys.Net.shutdown_write(fd)? }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn bridge_has_output(b: Bridge) -> bool {
+    for t in b.tabs { if !t.output.is_empty() { return true } }
+    false
+}
+
+priv fn bridge_stop(mut b: Bridge, why: str) {
+    if !b.stopped.is_empty() { return }
+    b.stopped = if b.pending.is_empty() { why.clone() } else { "$why A transaction may have been submitted. Check wallet activity before retrying." }
+    if !b.pending.is_empty() {
+        b.answer = .Some(.Unknown { why: b.stopped.clone() })
+        b.pending = ""
+    }
+    for t in mut b.tabs {
+        if t.state is .Page { tab_send(mut t, "{\"kind\":\"disconnect\",\"message\":${json_quote(b.stopped)}}") }
+        if t.state is .Page | .Waiting { tab_close(mut t, 1000, "Disconnected") }
+    }
+}
+
+// One connection
+
+priv fn tab_send(mut t: Tab, text: str) { http.ws_encode_frame_into(mut t.output, true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None) }
+
+priv fn tab_close(mut t: Tab, code: u16, why: str) {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(code)
+    body.push_str(why)
+    http.ws_encode_frame_into(mut t.output, true, http.WS_OPCODE_CLOSE, body, .None)
+    t.state = .Closing
+}
+
+/// Writes what the socket takes now. False when the peer is gone.
+priv fn tab_flush(mut t: Tab) -> bool needs { std.sys.Net } {
+    if t.output.is_empty() { return true }
+    let output = std.mem.take(mut t.output)
+    let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(t.fd, output, 0)
+    match move sent {
+        .Ok(n) => { output.consume(n); t.output = move output; true }
+        .Err(e) => { let again = e.kind is .WouldBlock; if again { t.output = move output }; again }
+    }
+}
+
+priv fn tab_reply(mut t: Tab, status: u16, content_type: str, body: str) needs { std.sys.Clock } {
+    let now = http.date_header(std.sys.Clock.wall())
+    let r = http.begin_response(mut t.output, status, now)
+    let typed = http.push_header(mut t.output, r, "Content-Type", content_type)
+    http.push_header_lines(mut t.output, r, PAGE_HEADERS)
+    http.push_header_lines(mut t.output, r, "Connection: close\r\n")
+    let out = http.begin_body_sized(mut t.output, move r, body.len())
+    t.output.push_str(body)
+    http.end_response(mut t.output, move out)
+    t.input.clear()
+    t.state = .Closing
+}
+
+priv fn tab_refuse(mut t: Tab, status: u16) needs { std.sys.Clock } { tab_reply(mut t, status, "text/plain; charset=utf-8", http.reason(status)) }
+
+priv fn header_text(rx: [u8], head: http.RequestHead, name: str) -> str {
+    let found: Option<std.bytes.Span> = try { http.header(rx, head, name)? }
+    let .Some(span) = found else { return "" }
+    http.text(rx, span.off.to_u64(), span.off.to_u64() + span.len.to_u64()) ?? ""
+}
+
+// Requests
+
+/// Answers the request head in tab `i` once it's complete.
+priv fn bridge_http(mut b: Bridge, i: u64) needs { std.sys.Clock } {
+    let rx = b.tabs[i].input.view_of().to_vec()
+    let scanned = b.tabs[i].scanned
+    let step = http.next_head(rx, mut scanned)
+    b.tabs[i].scanned = scanned
+    let head = match step {
+        .Whole { head, .. } => head
+        .More => return
+        _ => { tab_refuse(mut b.tabs[i], 400); return }
+    }
+    let host = "127.0.0.1:${b.port}"
+    let target = http.target(rx, head)
+    if header_text(rx, head, "Host") != host || !target.starts_with("/") || header_text(rx, head, "Sec-Fetch-Site") == "cross-site" { tab_refuse(mut b.tabs[i], 403); return }
+    if !(head.method is .Get) { tab_refuse(mut b.tabs[i], 405); return }
+    let path = http.path(rx, head)
+    if path == "/" { tab_reply(mut b.tabs[i], 200, "text/html; charset=utf-8", WALLET_PAGE_HTML); return }
+    if path == "/wallet.js" { tab_reply(mut b.tabs[i], 200, "text/javascript; charset=utf-8", WALLET_PAGE_SCRIPT); return }
+    if path != "/bridge" { tab_refuse(mut b.tabs[i], 404); return }
+    let waiting: u64 = 0
+    let taken = !b.stopped.is_empty()
+    for t in b.tabs {
+        if t.state is .Waiting { waiting += 1 }
+        if t.state is .Page { taken = true }
+    }
+    if header_text(rx, head, "Origin") != "http://$host" || taken || waiting >= WAITING_LIMIT { tab_refuse(mut b.tabs[i], 403); return }
+    let upgrade = std.text.lower(head.upgrade_protocol(rx) ?? "") == "websocket" && header_text(rx, head, "Sec-WebSocket-Version") == "13"
+    let now = http.date_header(std.sys.Clock.wall())
+    if !upgrade || !http.write_websocket_upgrade(mut b.tabs[i].output, header_text(rx, head, "Sec-WebSocket-Key"), "", now) { tab_refuse(mut b.tabs[i], 400); return }
+    // The page speaks only after the upgrade, so anything already here came from something else.
+    b.tabs[i].input.clear()
+    b.tabs[i].state = .Waiting
+    b.tabs[i].deadline = std.sys.Clock.now() + b.login_ns
+}
+
+/// Reads the frames in tab `i`. Browsers send these short messages whole and masked.
+priv fn bridge_frames(mut b: Bridge, i: u64) needs { std.sys.Clock } {
+    while b.tabs[i].state is .Waiting | .Page {
+        let step = http.ws_decode_frame(b.tabs[i].input, MESSAGE_LIMIT)
+        match step {
+            .Incomplete => return
+            .TooLarge { .. } => tab_close(mut b.tabs[i], 1009, "Message too large")
+            .Malformed => tab_close(mut b.tabs[i], 1002, "Invalid frame")
+            .Frame { frame, consumed } => {
+                b.tabs[i].input.consume(consumed)
+                if !frame.masked { tab_close(mut b.tabs[i], 1002, "Invalid frame") }
+                else if frame.opcode == http.WS_OPCODE_PING { http.ws_encode_frame_into(mut b.tabs[i].output, true, http.WS_OPCODE_PONG, frame.payload, .None) }
+                else if frame.opcode == http.WS_OPCODE_PONG {}
+                else if frame.opcode == http.WS_OPCODE_CLOSE { bridge_lost(mut b, i); tab_close(mut b.tabs[i], 1000, "") }
+                else if frame.opcode != http.WS_OPCODE_TEXT || !frame.fin { tab_close(mut b.tabs[i], 1003, "Unsupported message") }
+                else { bridge_message(mut b, i, std.text.from_utf8_lossy(frame.payload)) }
+            }
+        }
+    }
+}
+
+/// Ends the connection when the tab that is going away is the page.
+priv fn bridge_lost(mut b: Bridge, i: u64) {
+    if !(b.tabs[i].state is .Page) { return }
+    b.tabs[i].state = .Closing
+    bridge_stop(mut b, "The browser tab closed or lost its connection. Reconnect from Aero.")
+}
+
+priv struct PageMessage { kind: str, token: str, address: str, peer: str, id: str, hash: str, message: str, refused: bool }
+
+priv fn read_page_message(text: str) -> Option<PageMessage> {
+    try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text))
+        let kind = doc.field("kind")?.as_str()?
+        let refused = kind == "error" && doc.bool_or("notSubmitted", false)?
+        PageMessage {
+            kind, token: doc.str_or("token", "")?, address: doc.str_or("address", "")?, peer: doc.str_or("peer", "")?,
+            id: doc.str_or("id", "")?, hash: doc.str_or("hash", "")?, message: doc.str_or("message", "")?, refused,
+        }
+    }
+}
+
+priv fn bridge_message(mut b: Bridge, i: u64, text: str) {
+    let .Some(m) = read_page_message(text) else { bridge_reject(mut b, i, "Invalid message"); return }
+    if b.tabs[i].state is .Waiting {
+        let taken = for t in b.tabs { if t.state is .Page { break true } } else { false }
+        if m.kind != "authenticate" || taken || !std.crypto.ct_eq(std.bytes.of_str(m.token), std.bytes.of_str(b.token)) { tab_close(mut b.tabs[i], 1008, "Unauthorized"); return }
+        b.tabs[i].state = .Page
+        let only = if b.expected is .Some(a) { ",\"expectedAddress\":\"${a.text()}\"" } else { "" }
+        tab_send(mut b.tabs[i], "{\"kind\":\"ready\",\"chainId\":${b.chain_id}$only}")
+        return
+    }
+    if m.kind == "connected" {
+        if b.address.is_some() { bridge_reject(mut b, i, "Already connected"); return }
+        let hidden = for c in m.peer.chars() { if is_hidden_char(c) { break true } } else { false }
+        if !is_address(m.address) || m.peer.is_empty() || m.peer.len() > 480 || hidden { bridge_reject(mut b, i, "Invalid message"); return }
+        let address = Address.parse(m.address) ?? ADDRESS_ZERO
+        if b.expected is .Some(a) {
+            if a != address { bridge_stop(mut b, "The browser account differs from the reviewed sender. Reconnect the expected account."); return }
+        }
+        b.address = .Some(address)
+        b.peer = clean_peer(m.peer)
+    } else if m.kind == "disconnect" {
+        b.ended = true
+        bridge_stop(mut b, "Wallet disconnected. Reconnect from Aero to continue.")
+    } else if m.kind == "result" || m.kind == "error" {
+        if m.kind == "result" && !is_tx_hash(m.hash) { bridge_reject(mut b, i, "Invalid message"); return }
+        // An answer to anything but the open request is ignored, also when it comes a second time.
+        if b.pending.is_empty() || m.id != b.pending { return }
+        b.pending = ""
+        let why = terminal_text(cut(m.message, 0, m.message.floor_char_boundary(std.num.min(m.message.len(), 500u64))))
+        b.answer = .Some(if m.kind == "result" { .Sent { hash: std.text.lower(m.hash) } } else if m.refused { .Refused { why } } else { .Unknown { why } })
+    } else { bridge_reject(mut b, i, "Invalid message") }
+}
+
+/// Drops a tab that broke the protocol. For the page itself that ends the connection.
+priv fn bridge_reject(mut b: Bridge, i: u64, why: str) {
+    let page = b.tabs[i].state is .Page
+    tab_close(mut b.tabs[i], 1008, why)
+    if page { bridge_stop(mut b, "The browser tab closed or lost its connection. Reconnect from Aero.") }
+}
+
+// The event loop
+
+/// Handles what the browser sent, waiting up to `ms` for something. Returns whether anything came.
+pub fn Bridge.pump(mut b: Bridge, ms: u64) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    let got: u64 = std.sys.Poll.wait(mut b.poller, mut events, .Some(ms * 1_000_000)) ?? 0
+    for e in events {
+        if e.token.raw == 0 { bridge_accept(mut b); continue }
+        let at = for i in 0..b.tabs.len() { if b.tabs[i].fd.borrow().raw_fd().to_u64() == e.token.raw { break i } } else { b.tabs.len() }
+        if at < b.tabs.len() { bridge_read(mut b, at) }
+    }
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < b.tabs.len() {
+        if b.tabs[i].state is .Page {
+            if now > b.tabs[i].heard + SILENCE_NS { bridge_lost(mut b, i) }
+            else if now > b.tabs[i].pinged + PING_NS {
+                b.tabs[i].pinged = now
+                http.ws_encode_frame_into(mut b.tabs[i].output, true, http.WS_OPCODE_PING, [], .None)
+            }
+        } else if b.tabs[i].state is .Waiting && now > b.tabs[i].deadline {
+            tab_close(mut b.tabs[i], 1008, "Authentication required")
+            b.tabs[i].deadline = now + 1_000_000_000
+        }
+        let alive = tab_flush(mut b.tabs[i])
+        if !alive { bridge_lost(mut b, i) }
+        let done = b.tabs[i].state is .Closing && b.tabs[i].output.is_empty()
+        if !alive || done || (!(b.tabs[i].state is .Page) && now > b.tabs[i].deadline) { bridge_drop(mut b, i) } else { i += 1 }
+    }
+    got > 0
+}
+
+priv fn bridge_accept(mut b: Bridge) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    loop {
+        let fd = std.sys.Net.accept_nonblocking(b.listener) ?? return
+        let raw = fd.borrow().raw_fd()
+        let watched: Option<()> = try { std.sys.Poll.register(mut b.poller, raw, std.sys.Token { raw: raw.to_u64() }, std.sys.Interest.of(.Readable))? }
+        if b.tabs.len() >= TAB_LIMIT || watched.is_none() { std.sys.Net.close_quiet(move fd); continue }
+        let now = std.sys.Clock.now()
+        b.tabs.push_linear(Tab { fd, deadline: now + b.login_ns, heard: now, pinged: now })
+    }
+}
+
+priv fn bridge_drop(mut b: Bridge, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let gone = b.tabs.swap_remove(i) ?? return
+    let Tab { fd, .. } = move gone
+    let done: Option<()> = try {
+        std.sys.Poll.deregister(mut b.poller, fd.borrow().raw_fd())?
+        std.sys.Net.shutdown_write(fd)?
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn bridge_read(mut b: Bridge, i: u64) needs { std.sys.Clock, std.sys.Net } {
+    let input = std.mem.take(mut b.tabs[i].input)
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(b.tabs[i].fd, mut input, 16_384)
+    b.tabs[i].input = move input
+    let count: u64 = match move got {
+        .Ok(n) => n
+        .Err(e) => { if e.kind is .WouldBlock { return }; 0 }
+    }
+    if count == 0 {
+        bridge_lost(mut b, i)
+        b.tabs[i].output.clear()
+        b.tabs[i].state = .Closing
+        return
+    }
+    b.tabs[i].heard = std.sys.Clock.now()
+    if b.tabs[i].state is .Http { bridge_http(mut b, i) }
+    if b.tabs[i].state is .Waiting | .Page { bridge_frames(mut b, i) }
+    if b.tabs[i].state is .Closing { b.tabs[i].input.clear() }
+}
+
+// Connecting and sending
+
+/// Waits for a wallet to connect on the page.
+pub fn Bridge.connected(mut b: Bridge, wait_ms: u64) -> Address needs { Stop, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        let _ = b.pump(100)
+        if !b.stopped.is_empty() { fail bad(b.stopped) }
+        if b.address is .Some(a) { return a }
+        if Stop.requested() { fail bad("Browser wallet connection cancelled.") }
+        if std.sys.Clock.now() >= until { fail bad("Browser wallet connection timed out. Connect again from Aero.") }
+    }
+}
+
+/// Keeps the connection alive for `ms` milliseconds.
+pub fn Bridge.wait(mut b: Bridge, ms: u64) needs { Stop, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    bridge_wake(mut b)
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while !Stop.requested() {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        let _ = b.pump(std.num.min((until - now) / 1_000_000 + 1, 100u64))
+    }
+}
+
+/// Time this program spent elsewhere doesn't count as silence from the page.
+priv fn bridge_wake(mut b: Bridge) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for t in mut b.tabs { t.heard = now }
+}
+
+/// Sends one transaction to the page and waits for the wallet's answer.
+pub fn Bridge.ask(mut b: Bridge, tx: Tx, chain_id: u64, wait_ms: u64) -> Answer needs { Stop, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    bridge_wake(mut b)
+    // An account change may be waiting. It has to count before this transaction goes out.
+    while b.pump(0) {}
+    let account = b.account() ?? return .Refused { why: "Browser wallet disconnected; reconnect from Aero. ${b.stopped}" }
+    if check_request(tx, account, chain_id) is .Some(refused) { return refused }
+    let uuid = std.Uuid.v4() ?? return .Refused { why: "no random bytes available" }
+    let id = uuid.text()
+    b.pending = id.clone()
+    b.answer = .None
+    for t in mut b.tabs { if t.state is .Page { tab_send(mut t, "{\"kind\":\"transaction\",\"id\":\"$id\",\"chainId\":$chain_id,\"transaction\":${wallet_tx_json(tx)}}") } }
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        let _ = b.pump(100)
+        if std.mem.replace(mut b.answer, .None) is .Some(answer) { return answer }
+        if Stop.requested() { bridge_stop(mut b, "Aero was stopped.") }
+        else if std.sys.Clock.now() >= until { bridge_stop(mut b, "Wallet approval timed out.") }
+    }
+}
+
+/// Asks the desktop to open `link`. The link is printed too, so a failure isn't an error.
+priv fn open_link(link: str) needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    let opener = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    // The shell returns at once: some openers run until the browser closes.
+    command.args = ["-c", "$opener \"$$1\" >/dev/null 2>&1 &", "sh", link.clone()]
+    command.stdout = .Null
+    command.stderr = .Null
+    let done: Option<std.sys.Output> = try { std.sys.Process.run_status(command)? }
+}
+
+/// Opens the page and waits up to two minutes for a wallet. Close the result.
+pub fn open_browser_wallet(chain_id: u64, expected: Option<Address>) -> Bridge needs { Stop, WalletIo } fails { Error } {
+    let b = Bridge.open(chain_id, expected)?
+    say_err("Opening the browser. Select Rabby and approve the connection.\nIf your wallet is in another browser, open this link there:\n${b.link()}")
+    open_link(b.link())
+    let found: Result<Address, Error> = try b.connected(120_000)
+    match move found {
+        .Ok(_) => b
+        .Err(e) => { let why = e.message.clone(); b.close(why); fail bad(why) }
+    }
+}
+
+/// Connects a browser wallet and selects it. Any WalletConnect session is ended.
+pub fn connect_browser_wallet(chain_id: u64) -> (Address, str) needs { Stop, WalletIo } fails { Error } {
+    let b = open_browser_wallet(chain_id, .None)?
+    defer b.close("Aero closed the connection. You can close this tab.")
+    let address = b.address ?? fail bad("Browser wallet disconnected")
+    let _ = disconnect_wallet_connect()?
+    while b.pump(0) {}
+    if b.account().is_none() { fail bad("Browser wallet disconnected before the connection completed") }
+    save_browser_wallet(address, b.peer)?
+    (address, b.peer.clone())
+}
+
+/// Asks the page to send, if the wallet it belongs to is still the selected one.
+priv fn ask_browser(mut b: Bridge, tx: Tx, chain_id: u64, address: Address) -> Answer needs { Stop, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    let same = if load_browser() is .Some(w) { w.address() == address } else { false }
+    if !same { return .Refused { why: "The selected wallet changed in Aero. Reconnect to continue." } }
+    say_err("Approve the transaction in ${b.peer}.")
+    let answer = b.ask(tx, chain_id, 300_000)
+    // A wallet that disconnects or switches accounts has to be selected again.
+    if b.ended { let gone: Option<bool> = try { remove_wallet_file("browser-wallet.json")? } }
+    answer
+}

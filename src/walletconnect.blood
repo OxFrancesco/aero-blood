@@ -1,0 +1,642 @@
+namespace aero
+
+// WalletConnect v2 as an app that asks a wallet to sign: pairing by link or QR code, one session,
+// and eth_sendTransaction. Both sides talk through a relay that carries sealed messages and can
+// drop, delay or repeat them, but not read or change them. The wallet signs and broadcasts; this
+// program never sees a private key. TLS and the cryptography here are UNAUDITED.
+
+const WC_RELAY: str = "wss://relay.walletconnect.org"
+/// Project ids are public by design. The environment overrides this one.
+const WC_PROJECT: str = "cebb813303780775ef7c4a93f1daadee"
+const WC_METADATA: str = "{\"name\":\"BeeGreat aero CLI (unofficial)\",\"description\":\"Independent CLI. Not affiliated with or endorsed by Aerodrome Finance, Velodrome Finance, or Dromos Labs.\",\"url\":\"https://github.com/OxFrancesco/UNOFFICIAL-Aero-SDK\",\"icons\":[]}"
+const WC_RECORD: str = "walletconnect-session.json"
+const WC_KEYS: str = "walletconnect-keys.json"
+const WC_PAIRING_S: u64 = 300
+const WC_REQUEST_S: u64 = 900
+const WC_SESSION_S: u64 = 604_800
+const WC_CALL_MS: u64 = 15_000
+/// The relay pings every 30 seconds, so a longer silence means the connection is dead.
+const WC_SILENCE_NS: u64 = 40_000_000_000
+
+priv fn now_s() -> u64 needs { std.sys.Clock } { now_ms() / 1000 }
+
+// The session and what it allows
+
+/// What this program keeps to use a session again. The file holds keys, unlike the record that
+/// both CLIs read.
+pub struct Session {
+    pub seed: [u8; 32]
+    pub topic: str
+    pub key: [u8; 32]
+    pub expires_s: u64
+    /// The accounts, chains and methods the wallet allowed, as it sent them.
+    pub namespaces: str
+    pub peer: str
+    /// The id of the last change the wallet made, so an older one can't undo it.
+    pub updated: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct ChainAccount { pub chain_id: u64, pub address: Address }
+
+/// The account a session signs with, in the format of the TypeScript CLI.
+pub struct SessionRecord {
+    pub topic: str
+    pub address: Address
+    pub accounts: Vec<ChainAccount>
+    pub peer: str
+}
+
+/// The chains on which the selected account may send.
+pub fn SessionRecord.chains(r: SessionRecord) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in r.accounts { if a.address == r.address && !out.contains(a.chain_id) { out.push(a.chain_id) } }
+    out
+}
+
+pub fn SessionRecord.json(r: SessionRecord) -> str {
+    let j = Json.new()
+    j.obj()
+    j.f_int("version", 2)
+    j.f_str("topic", r.topic)
+    j.f_addr("address", r.address)
+    j.key("chains")
+    j.arr()
+    for c in r.chains() { j.int(c.to_i64()) }
+    j.end_arr()
+    j.key("accounts")
+    j.arr()
+    for a in r.accounts {
+        j.obj()
+        j.f_int("chainId", a.chain_id.to_i64())
+        j.f_addr("address", a.address)
+        j.end_obj()
+    }
+    j.end_arr()
+    j.f_str("peer", r.peer)
+    j.end_obj()
+    j.text()
+}
+
+priv fn has_text(list: std.json.Cursor, wanted: str) -> bool fails { std.json.Bad } {
+    let items = list
+    while items.next_elem()? is .Some(x) { if x.as_str()? == wanted { return true } }
+    false
+}
+
+/// `eip155:8453:0x...` as a chain and an account.
+priv fn parse_chain_account(text: str) -> Option<ChainAccount> {
+    let parts = text.split(":")
+    if parts.len() != 3 || parts[0] != "eip155" || !parts[2].starts_with("0x") || !is_address(parts[2]) { return .None }
+    if parts[1].is_empty() || parts[1].starts_with("0") { return .None }
+    for i in 0..parts[1].len() { if parts[1].byte(i) < '0' || parts[1].byte(i) > '9' { return .None } }
+    // A chain number too large to read is a chain this program doesn't support.
+    .Some(ChainAccount { chain_id: std.num.parse_u64(parts[1]) ?? 0, address: Address.parse(parts[2]) ?? return .None })
+}
+
+/// The accounts that may send transactions. An account counts only on the chain it's listed for.
+priv fn allowed_accounts(namespaces: str) -> Vec<ChainAccount> fails { Error } {
+    let out: Vec<ChainAccount> = []
+    let invalid = false
+    let read: Option<()> = try {
+        let spaces = std.json.Cursor.new(std.bytes.of_str(namespaces))
+        while spaces.next_field()? is .Some(space) {
+            let name = std.bytes.to_str(space.key_raw)?
+            if name != "eip155" && !name.starts_with("eip155:") { continue }
+            if !has_text(space.value.field("methods")?, "eth_sendTransaction")? { continue }
+            let chains = space.value.opt_field("chains")?
+            let accounts = space.value.field("accounts")?
+            while accounts.next_elem()? is .Some(item) {
+                let account = parse_chain_account(item.as_str()?) ?? { invalid = true; break }
+                if !is_supported_chain(account.chain_id) { continue }
+                let chain = "eip155:${account.chain_id}"
+                if name != "eip155" && name != chain { continue }
+                if chains is .Some(list) { if !has_text(list, chain)? { continue } }
+                out.push(account)
+            }
+        }
+    }
+    if invalid { fail bad("WalletConnect returned an invalid account") }
+    if read.is_none() { fail bad("WalletConnect returned unreadable permissions") }
+    out
+}
+
+/// The record for a session, if it still allows this chain and account to send.
+pub fn session_record(s: Session, chain_id: Option<u64>, address: Option<Address>, at_s: u64) -> SessionRecord fails { Error } {
+    if s.expires_s <= at_s { fail bad("WalletConnect session expired; reconnect the wallet") }
+    let accounts = allowed_accounts(s.namespaces)?
+    for a in accounts {
+        let right_chain = if chain_id is .Some(c) { a.chain_id == c } else { true }
+        let right_account = if address is .Some(x) { a.address == x } else { true }
+        if right_chain && right_account { return SessionRecord { topic: s.topic.clone(), address: a.address, accounts: accounts.clone(), peer: clean_peer(s.peer) } }
+    }
+    fail bad("WalletConnect does not authorize this account and chain to send transactions; reconnect the wallet")
+}
+
+priv fn save_session(s: Session, r: SessionRecord) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    let j = Json.compact()
+    j.obj()
+    j.f_int("version", 1)
+    j.f_str("seed", std.enc.hex_str(s.seed))
+    j.f_str("topic", s.topic)
+    j.f_str("symKey", std.enc.hex_str(s.key))
+    j.f_int("expiry", s.expires_s.to_i64())
+    j.f_str("namespaces", s.namespaces)
+    j.f_str("peer", s.peer)
+    j.f_int("updated", s.updated.to_i64())
+    j.end_obj()
+    save_wallet_file(WC_KEYS, j.text())?
+    save_wallet_file(WC_RECORD, r.json())?
+}
+
+priv fn load_session() -> Option<Session> needs { std.sys.Env, std.sys.Fs } {
+    let text = read_optional(wallet_file(WC_KEYS)) ?? return .None
+    try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text))
+        Session {
+            seed: bytes_32(doc.field("seed")?.as_str()?)?, topic: doc.field("topic")?.as_str()?, key: bytes_32(doc.field("symKey")?.as_str()?)?,
+            expires_s: doc.field("expiry")?.as_u64()?, namespaces: doc.field("namespaces")?.as_str()?, peer: doc.field("peer")?.as_str()?, updated: doc.u64_or("updated", 0)?,
+        }
+    }
+}
+
+priv fn forget_session() needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let _ = remove_wallet_file(WC_RECORD)?
+    let _ = remove_wallet_file(WC_KEYS)?
+}
+
+// The relay
+
+priv struct Topic { name: str, key: [u8; 32] }
+
+/// A message from the wallet, opened.
+priv struct Note { topic: str, text: str }
+
+pub struct Relay {
+    priv url: str
+    priv seed: [u8; 32]
+    priv conn: http.WsConn
+    priv topics: Vec<Topic> = []
+    /// Digests of messages already handled. The relay repeats what wasn't acknowledged in time.
+    priv seen: Vec<[u8; 32]> = []
+    priv inbox: Vec<Note> = []
+    /// Answers of the relay itself, as (request id, result, error).
+    priv replies: Vec<(str, str, str)> = []
+    priv heard: u64
+    priv last_id: u64 = 0
+}
+
+priv fn relay_url() -> str needs { std.sys.Env } { std.sys.Env.var("WALLETCONNECT_RELAY_URL") ?? WC_RELAY }
+
+priv fn query_text(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, std.enc.PercentSet.Component)
+    out
+}
+
+priv fn relay_dial(url: str, seed: [u8; 32]) -> http.WsConn needs { Stop, WalletIo } fails { Error } {
+    let project = std.sys.Env.var("WALLETCONNECT_PROJECT_ID") ?? std.sys.Env.var("REOWN_PROJECT_ID") ?? WC_PROJECT
+    let login = relay_login(seed, std.enc.hex_str(random_32()?), url, now_s())
+    let link = "$url/?auth=$login&projectId=${query_text(project)}&ua=${query_text("wc-2/blood-$VERSION")}&useOnCloseEvent=true"
+    // Unencrypted connections are for a relay on this machine.
+    let local = url.starts_with("ws://127.0.0.1:")
+    let config = http.WsDialConfig { allow_insecure: local, allow_private_ips: local, connect_timeout_ms: WC_CALL_MS }
+    try { http.WsConn.connect(link, [], .None, config)? } catch { e => fail bad("could not reach the WalletConnect relay: ${terminal_text(std.text.show(e).replace(login, "[login]"))}") }
+}
+
+priv fn relay_open(seed: [u8; 32]) -> Relay needs { Stop, WalletIo } fails { Error } {
+    let url = relay_url()
+    Relay { url, seed, conn: relay_dial(url, seed)?, heard: std.sys.Clock.now() }
+}
+
+priv fn relay_close(move r: Relay) needs { Stop, WalletIo } {
+    let Relay { conn, .. } = move r
+    conn.close(http.WsClose.normal(), 1000)
+}
+
+/// A new request id: the time in milliseconds and `digits` more.
+priv fn relay_id(mut r: Relay, digits: u64) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(4) ?? [0u8, 0u8, 0u8, 0u8]
+    let noise = (raw[0].to_u64() << 16) | (raw[1].to_u64() << 8) | raw[2].to_u64()
+    let scale: u64 = 1
+    for _ in 0..digits { scale = scale * 10 }
+    let id = now_ms() * scale + noise % scale
+    if digits == 3 {
+        if id <= r.last_id { id = r.last_id + 1 }
+        r.last_id = id
+    }
+    id
+}
+
+priv fn relay_write(mut r: Relay, text: str) needs { Stop, WalletIo } fails { Error } {
+    try { r.conn.send_text(text, std.sys.Clock.now() + WC_CALL_MS * 1_000_000)? } catch { _ => fail bad("lost the WalletConnect relay") }
+}
+
+/// The next text from the relay, or `None` at `until`.
+priv fn relay_read(mut r: Relay, until: u64) -> Option<str> needs { Stop, WalletIo } fails { Error } {
+    loop {
+        if Stop.requested() { fail bad("stopped") }
+        let now = std.sys.Clock.now()
+        let event: Result<Option<http.WsEvent>, http.WsConnError> = try r.conn.next_event(std.num.min(until, now + 200_000_000))
+        match move event {
+            .Ok(.Some(.Message(.Text(text)))) => { r.heard = std.sys.Clock.now(); return .Some(text) }
+            .Ok(.Some(.Closed(_))) | .Ok(.None) => fail bad("lost the WalletConnect relay")
+            .Ok(.Some(_)) => { r.heard = std.sys.Clock.now() }
+            .Err(e) => { if !(e is .Transport(.Timeout {})) { fail bad("lost the WalletConnect relay") } }
+        }
+        let after = std.sys.Clock.now()
+        if after > r.heard + WC_SILENCE_NS { fail bad("lost the WalletConnect relay") }
+        if after >= until { return .None }
+    }
+}
+
+/// Takes in a sealed message, unless it's a repeat or not for a topic this program reads.
+priv fn relay_receive(mut r: Relay, topic: str, sealed: str) {
+    let digest = std.crypto.sha256(std.bytes.of_str(sealed))
+    for d in r.seen { if d == digest { return } }
+    for t in r.topics {
+        if t.name != topic { continue }
+        let text = open_envelope(t.key, sealed) ?? return
+        r.seen.push(digest)
+        r.inbox.push(Note { topic: topic.clone(), text })
+        return
+    }
+}
+
+/// Files one text from the relay: an answer to a request, or a message to acknowledge.
+priv fn relay_file(mut r: Relay, text: str) needs { Stop, WalletIo } fails { Error } {
+    let ack = ""
+    let read: Option<()> = try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text))
+        let id = std.text.from_utf8_slice(doc.field("id")?.raw()?)?
+        if doc.str_or("method", "")? == "irn_subscription" {
+            let data = doc.field("params")?.field("data")?
+            relay_receive(mut r, data.field("topic")?.as_str()?, data.field("message")?.as_str()?)
+            ack = id
+        } else if doc.opt_field("method")?.is_none() {
+            let raw = if doc.get_field("result")? is .Some(x) { std.text.from_utf8_slice(x.raw()?)? } else { "" }
+            let error = if doc.opt_field("error")? is .Some(x) { x.str_or("message", "refused")? } else { "" }
+            r.replies.push((id.replace("\"", ""), raw, error))
+        }
+    }
+    if !ack.is_empty() { relay_write(mut r, "{\"id\":$ack,\"jsonrpc\":\"2.0\",\"result\":true}")? }
+}
+
+/// Calls the relay and returns its result as JSON.
+priv fn relay_call(mut r: Relay, method: str, params: str) -> str needs { Stop, WalletIo } fails { Error } {
+    let id = "${relay_id(mut r, 6)}"
+    r.replies.clear()
+    relay_write(mut r, "{\"id\":\"$id\",\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}")?
+    let until = std.sys.Clock.now() + WC_CALL_MS * 1_000_000
+    loop {
+        let text = relay_read(mut r, until)? ?? fail bad("the WalletConnect relay did not answer")
+        relay_file(mut r, text)?
+        for reply in r.replies {
+            if reply.0 != id { continue }
+            if !reply.2.is_empty() { fail bad("the WalletConnect relay refused a request: ${terminal_text(reply.2)}") }
+            return reply.1.clone()
+        }
+    }
+}
+
+priv fn relay_subscribe(mut r: Relay, key: [u8; 32]) -> str needs { Stop, WalletIo } fails { Error } {
+    let topic = topic_of(key)
+    r.topics.push(Topic { name: topic.clone(), key })
+    let _ = relay_call(mut r, "irn_subscribe", "{\"topic\":\"$topic\"}")?
+    topic
+}
+
+/// Connects again after a lost connection and reads the same topics.
+priv fn relay_renew(mut r: Relay) needs { Stop, WalletIo } fails { Error } {
+    let names: Vec<str> = []
+    for t in r.topics { names.push("\"${t.name}\"") }
+    let topics = join(names, ",")
+    let last = ""
+    for attempt in 0u64..5 {
+        pause(attempt * 1500)
+        if Stop.requested() { fail bad("stopped") }
+        let url = r.url.clone()
+        let dialed: Result<http.WsConn, Error> = try relay_dial(url, r.seed)
+        match move dialed {
+            .Ok(conn) => {
+                std.mem.replace(mut r.conn, move conn).abort()
+                r.heard = std.sys.Clock.now()
+                let back: Result<str, Error> = try relay_call(mut r, "irn_batchSubscribe", "{\"topics\":[$topics]}")
+                match move back { .Ok(_) => return, .Err(e) => { last = e.message.clone() } }
+            }
+            .Err(e) => { last = e.message.clone() }
+        }
+    }
+    fail bad(last)
+}
+
+/// The next message from the wallet, or `None` at `until`. A lost connection is renewed.
+priv fn relay_next(mut r: Relay, until: u64) -> Option<Note> needs { Stop, WalletIo } fails { Error } {
+    loop {
+        if !r.inbox.is_empty() { return .Some(r.inbox.remove(0) ?? return .None) }
+        let step: Result<Option<str>, Error> = try relay_read(mut r, until)
+        match move step {
+            .Ok(.Some(text)) => { let filed: Option<()> = try { relay_file(mut r, text)? } }
+            .Ok(.None) => return .None
+            .Err(e) => {
+                if Stop.requested() { fail bad(e.message) }
+                relay_renew(mut r)?
+            }
+        }
+    }
+}
+
+priv fn relay_seal(r: Relay, topic: str, text: str) -> str needs { std.sys.Random } fails { Error } {
+    for t in r.topics {
+        if t.name != topic { continue }
+        let raw = try { std.sys.Random.bytes(12)? } catch { std.os.Errno { .. } => fail bad("no random bytes available") }
+        let nonce = [0u8; 12]
+        for i in 0..12 { nonce[i] = raw[i] }
+        return seal_envelope(t.key, nonce, text)?
+    }
+    fail bad("no key for this WalletConnect topic")
+}
+
+/// Sends a sealed message. `tag` tells the relay its kind, and `ttl_s` how long to keep it.
+priv fn relay_publish(mut r: Relay, topic: str, text: str, tag: u64, ttl_s: u64, prompt: bool, about: u64) needs { Stop, WalletIo } fails { Error } {
+    let sealed = relay_seal(r, topic, text)?
+    let _ = relay_call(mut r, "irn_publish", "{\"topic\":\"$topic\",\"message\":\"$sealed\",\"ttl\":$ttl_s,\"prompt\":$prompt,\"tag\":$tag,\"correlationId\":$about}")?
+}
+
+// Messages
+
+/// The parts of a message between the two sides that this program uses.
+priv struct WalletMessage { id: u64, method: str, params: str, result: str, code: i64, error: str }
+
+priv fn raw_field(doc: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
+    let found = doc.get_field(name)? ?? return ""
+    std.text.from_utf8_lossy(found.raw()?)
+}
+
+priv fn read_wallet_message(text: str) -> Option<WalletMessage> {
+    try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text))
+        let error = raw_field(doc, "error")?
+        let code: i64 = 0
+        let message = ""
+        if !error.is_empty() {
+            let e = std.json.Cursor.new(std.bytes.of_str(error))
+            code = e.i64_or("code", 0) ?? 0
+            message = e.str_or("message", "the wallet returned an error") ?? "the wallet returned an error"
+        }
+        WalletMessage { id: doc.field("id")?.as_u64()?, method: doc.str_or("method", "")?, params: raw_field(doc, "params")?, result: raw_field(doc, "result")?, code, error: terminal_text(message) }
+    }
+}
+
+priv fn request_text(id: u64, method: str, params: str) -> str { "{\"id\":$id,\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}" }
+
+// Pairing
+
+priv fn proposal_text(id: u64, topic: str, public: str, chain_id: u64, expires_s: u64) -> str {
+    let chains: Vec<str> = ["\"eip155:$chain_id\""]
+    for c in SUPPORTED_CHAIN_IDS { if c != chain_id { chains.push("\"eip155:$c\"") } }
+    // Required namespaces are deprecated, and wallets treat these optional ones the same.
+    let wanted = "{\"eip155\":{\"methods\":[\"eth_sendTransaction\"],\"chains\":[${join(chains, ",")}],\"events\":[\"accountsChanged\",\"chainChanged\"]}}"
+    request_text(id, "wc_sessionPropose", "{\"requiredNamespaces\":{},\"optionalNamespaces\":$wanted,\"relays\":[{\"protocol\":\"irn\"}],\"proposer\":{\"publicKey\":\"$public\",\"metadata\":$WC_METADATA},\"expiryTimestamp\":$expires_s,\"pairingTopic\":\"$topic\",\"id\":$id}")
+}
+
+/// Proposes a session, hands the pairing link to `show`, and waits for the wallet to accept.
+priv fn pair(mut r: Relay, chain_id: u64, show: str -> () from { show }) -> Session needs { Stop, WalletIo } fails { Error } {
+    let private = random_32()?
+    let public = std.enc.hex_str(std.crypto.x25519_public(private))
+    let pairing_key = random_32()?
+    let topic = relay_subscribe(mut r, pairing_key)?
+    let expires_s = now_s() + WC_PAIRING_S
+    let id = relay_id(mut r, 3)
+    let sealed = relay_seal(r, topic, proposal_text(id, topic, public, chain_id, expires_s))?
+    let _ = relay_call(mut r, "wc_proposeSession", "{\"pairingTopic\":\"$topic\",\"sessionProposal\":\"$sealed\",\"ttl\":$WC_PAIRING_S,\"correlationId\":$id}")?
+    show(pairing_uri(topic, pairing_key, expires_s))
+    let until = std.sys.Clock.now() + WC_PAIRING_S * 1_000_000_000
+    let key: Option<[u8; 32]> = .None
+    let session_topic = ""
+    let responder = ""
+    loop {
+        let note = relay_next(mut r, until)? ?? fail bad("Proposal expired")
+        let m = read_wallet_message(note.text) ?? continue
+        if note.topic == topic && m.method.is_empty() && m.id == id && key.is_none() {
+            if m.result.is_empty() { fail bad("${m.error} (code ${m.code})") }
+            let answer: Option<str> = try { std.json.Cursor.new(std.bytes.of_str(m.result)).field("responderPublicKey")?.as_str()? }
+            responder = answer ?? fail bad("the wallet sent an unreadable approval")
+            let shared = session_key(private, bytes_32(responder)?)?
+            key = .Some(shared)
+            session_topic = relay_subscribe(mut r, shared)?
+        } else if note.topic == session_topic && m.method == "wc_sessionSettle" {
+            let shared = key ?? continue
+            let session = settled_session(r.seed, session_topic, shared, responder, m.params)?
+            relay_publish(mut r, session_topic, "{\"id\":${m.id},\"jsonrpc\":\"2.0\",\"result\":true}", 1103, 300, false, m.id)?
+            return session
+        }
+    }
+}
+
+/// Reads the terms of a new session. They must come from the wallet that answered the proposal.
+priv fn settled_session(seed: [u8; 32], topic: str, key: [u8; 32], responder: str, params: str) -> Session fails { Error } {
+    let found: Option<(str, Session)> = try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(params))
+        let controller = doc.field("controller")?
+        let peer = controller.field("metadata")?.str_or("name", "")?
+        (controller.field("publicKey")?.as_str()?, Session { seed, topic: topic.clone(), key, expires_s: doc.field("expiry")?.as_u64()?, namespaces: raw_field(doc, "namespaces")?, peer: clean_peer(peer) })
+    }
+    let .Some(session) = found else { fail bad("the wallet sent unreadable session terms") }
+    if std.text.lower(session.0) != std.text.lower(responder) { fail bad("the session terms come from a different wallet") }
+    session.1.clone()
+}
+
+/// Prints the pairing link as text and as a QR code.
+pub fn show_pairing_link(link: str) needs { std.sys.Stdio } {
+    let code = qr_text(link) ?? ""
+    say_line("Scan with your wallet app, or paste the URI into a WalletConnect-capable extension:\n\n$code\n\n$link\n\nWaiting for wallet approval...")
+}
+
+/// Pairs a wallet and selects it. Any earlier external wallet is disconnected.
+pub fn connect_wallet_connect(chain_id: u64, show: str -> () from { show }) -> SessionRecord needs { Stop, WalletIo } fails { Error } {
+    if !is_supported_chain(chain_id) { fail bad("Unsupported chain ID: $chain_id") }
+    let _ = disconnect_wallet_connect()?
+    let r = relay_open(random_32()?)?
+    defer relay_close(move r)
+    let session = pair(mut r, chain_id, show)?
+    let record = try { session_record(session, .Some(chain_id), .None, now_s())? } catch {
+        Error { message, .. } => { let told: Option<()> = try { say_goodbye(mut r, session.topic)? }; fail bad(message) }
+    }
+    let _ = remove_wallet_file("browser-wallet.json")?
+    save_session(session, record)?
+    record
+}
+
+priv fn say_goodbye(mut r: Relay, topic: str) needs { Stop, WalletIo } fails { Error } {
+    let id = relay_id(mut r, 3)
+    relay_publish(mut r, topic, request_text(id, "wc_sessionDelete", "{\"code\":6000,\"message\":\"User disconnected.\"}"), 1112, 86_400, false, id)?
+}
+
+/// Ends the session on both sides. The wallet hears it only if the relay can be reached.
+pub fn disconnect_wallet_connect() -> bool needs { Stop, WalletIo } fails { Error } {
+    if load_session() is .Some(s) {
+        let told: Option<()> = try {
+            let r = relay_open(s.seed)?
+            defer relay_close(move r)
+            let _ = relay_subscribe(mut r, s.key)?
+            say_goodbye(mut r, s.topic)?
+        }
+    }
+    let had_keys = remove_wallet_file(WC_KEYS)?
+    remove_wallet_file(WC_RECORD)? || had_keys
+}
+
+// Sending
+
+/// An open session that can be asked to send transactions.
+pub struct Phone {
+    priv relay: Relay
+    priv session: Session
+    pub address: Address
+    /// Why the session can't be used any more.
+    priv revoked: str = ""
+    priv pending: u64 = 0
+    priv answer: Option<Answer> = .None
+}
+
+/// Opens the saved session and takes in what the wallet changed since. Close the result.
+pub fn Phone.open(chain_id: u64, address: Address) -> Phone needs { Stop, WalletIo } fails { Error } {
+    let again = "run: aero wallet connect"
+    let s = load_session() ?? fail bad("this WalletConnect session was made by the TypeScript CLI; $again")
+    if s.expires_s <= now_s() { forget_session()?; fail bad("the WalletConnect session expired; $again") }
+    let p = Phone { relay: relay_open(s.seed)?, session: s, address }
+    let ready: Result<(), Error> = try phone_catch_up(mut p, chain_id)
+    match move ready {
+        .Ok(_) => p
+        .Err(e) => { let why = e.message.clone(); p.close(); fail bad(why) }
+    }
+}
+
+pub fn Phone.close(move p: Phone) needs { Stop, WalletIo } {
+    let Phone { relay, .. } = move p
+    relay_close(move relay)
+}
+
+priv fn phone_catch_up(mut p: Phone, chain_id: u64) needs { Stop, WalletIo } fails { Error } {
+    let topic = relay_subscribe(mut p.relay, p.session.key)?
+    if topic != p.session.topic { fail bad("the saved WalletConnect session is damaged; run: aero wallet connect") }
+    let missed = relay_call(mut p.relay, "irn_batchFetchMessages", "{\"topics\":[\"$topic\"]}")?
+    let kept: Vec<(u64, str)> = []
+    let read: Option<()> = try {
+        let list = std.json.Cursor.new(std.bytes.of_str(missed)).field("messages")?
+        while list.next_elem()? is .Some(m) { kept.push((m.u64_or("publishedAt", 0)?, m.field("message")?.as_str()?)) }
+    }
+    kept.sort_by { a, b => a.0.cmp(b.0) }
+    for m in kept { relay_receive(mut p.relay, topic, m.1) }
+    phone_listen(mut p, std.sys.Clock.now() + 300_000_000)?
+    if !p.revoked.is_empty() { fail bad(p.revoked) }
+    let record = session_record(p.session, .Some(chain_id), .Some(p.address), now_s())?
+    save_session(p.session, record)?
+}
+
+/// Handles what the wallet sends until `until`, or until it answers the open request.
+priv fn phone_listen(mut p: Phone, until: u64) needs { Stop, WalletIo } fails { Error } {
+    loop {
+        let note = relay_next(mut p.relay, until)? ?? return
+        phone_note(mut p, note.text)?
+        if p.answer.is_some() { return }
+    }
+}
+
+priv fn phone_reply(mut p: Phone, id: u64, tag: u64) needs { Stop, WalletIo } {
+    let topic = p.session.topic.clone()
+    let sent: Option<()> = try { relay_publish(mut p.relay, topic, "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":true}", tag, 86_400, false, id)? }
+}
+
+priv fn phone_revoke(mut p: Phone, why: str) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    p.revoked = "$why; run: aero wallet connect"
+    forget_session()?
+}
+
+/// Whether the first account in an `accountsChanged` event is the one in use.
+priv fn keeps_account(params: str, address: Address) -> bool {
+    let first: Option<str> = try {
+        let list = std.json.Cursor.new(std.bytes.of_str(params)).field("event")?.field("data")?
+        list.index(0)?.as_str()?
+    }
+    std.text.lower(first ?? "").ends_with(std.text.lower(address.text()))
+}
+
+priv fn phone_note(mut p: Phone, text: str) needs { Stop, WalletIo } fails { Error } {
+    let m = read_wallet_message(text) ?? return
+    if m.method.is_empty() {
+        if p.pending == 0 || m.id != p.pending { return }
+        p.pending = 0
+        let hash: Option<str> = try { std.json.Cursor.new(std.bytes.of_str(m.result)).as_str()? }
+        p.answer = .Some(if m.result.is_empty() {
+            if m.code == 4001 || m.code == 5000 { .Refused { why: "The wallet rejected this transaction. No transaction was submitted for this step." } } else { .Unknown { why: "${m.error} (code ${m.code})" } }
+        } else if is_tx_hash(hash ?? "") { .Sent { hash: std.text.lower(hash ?? "") } } else { .Unknown { why: "the wallet returned an invalid transaction hash" } })
+    } else if m.method == "wc_sessionDelete" { phone_revoke(mut p, "the wallet ended the WalletConnect session")? }
+    else if m.method == "wc_sessionPing" { phone_reply(mut p, m.id, 1115) }
+    else if m.method == "wc_sessionExtend" {
+        p.session.expires_s = now_s() + WC_SESSION_S
+        phone_save(mut p)?
+        phone_reply(mut p, m.id, 1107)
+    } else if m.method == "wc_sessionUpdate" {
+        // An update that arrives after a newer one is acknowledged but not applied.
+        if m.id > p.session.updated {
+            let terms: Option<str> = try { raw_field(std.json.Cursor.new(std.bytes.of_str(m.params)), "namespaces")? }
+            p.session.namespaces = terms ?? ""
+            p.session.updated = m.id
+            phone_save(mut p)?
+        }
+        phone_reply(mut p, m.id, 1105)
+    } else if m.method == "wc_sessionEvent" {
+        let name: Option<str> = try { std.json.Cursor.new(std.bytes.of_str(m.params)).field("event")?.field("name")?.as_str()? }
+        if (name ?? "") == "accountsChanged" && !keeps_account(m.params, p.address) { phone_revoke(mut p, "the wallet switched to another account")? }
+    }
+}
+
+/// Saves a changed session, or drops it when the account may no longer send.
+priv fn phone_save(mut p: Phone) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    if !p.revoked.is_empty() { return }
+    let record: Result<SessionRecord, Error> = try session_record(p.session, .None, .Some(p.address), now_s())
+    match move record {
+        .Ok(r) => save_session(p.session, r)?
+        .Err(e) => { let why = e.message.clone(); p.revoked = why; forget_session()? }
+    }
+}
+
+/// Keeps the session alive for `ms` milliseconds.
+pub fn Phone.wait(mut p: Phone, ms: u64) needs { Stop, WalletIo } {
+    p.relay.heard = std.sys.Clock.now()
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let done: Option<()> = try { phone_listen(mut p, until)? }
+    // Without a connection there is nothing to listen to, but the time still has to pass.
+    if done.is_none() && std.sys.Clock.now() < until { pause((until - std.sys.Clock.now()) / 1_000_000) }
+}
+
+/// Asks the wallet to send one transaction and waits for its answer.
+pub fn Phone.ask(mut p: Phone, tx: Tx, chain_id: u64) -> Answer needs { Stop, WalletIo } {
+    p.relay.heard = std.sys.Clock.now()
+    let ready: Result<(), Error> = try {
+        // Changes the wallet made since the last request count before this one goes out.
+        phone_listen(mut p, std.sys.Clock.now() + 100_000_000)?
+        if !p.revoked.is_empty() { fail bad(p.revoked) }
+        let _ = session_record(p.session, .Some(chain_id), .Some(tx.from), now_s())?
+        .Ok(())
+    } catch { Error { message, kind } => .Err(Error { message, kind }) }
+    if ready is .Err(e) { return .Refused { why: e.message.clone() } }
+    if check_request(tx, p.address, chain_id) is .Some(refused) { return refused }
+    say_err("Approve the transaction in your wallet...")
+    let id = relay_id(mut p.relay, 3)
+    p.pending = id
+    p.answer = .None
+    let params = "{\"request\":{\"method\":\"eth_sendTransaction\",\"params\":[${wallet_tx_json(tx)}],\"expiryTimestamp\":${now_s() + WC_REQUEST_S}},\"chainId\":\"eip155:$chain_id\"}"
+    let topic = p.session.topic.clone()
+    // The request is never sent a second time, whatever happens to the connection.
+    let asked: Result<(), Error> = try {
+        relay_publish(mut p.relay, topic, request_text(id, "wc_sessionRequest", params), 1108, WC_REQUEST_S, true, id)?
+        phone_listen(mut p, std.sys.Clock.now() + WC_REQUEST_S * 1_000_000_000)?
+        .Ok(())
+    } catch { Error { message, kind } => .Err(Error { message, kind }) }
+    p.pending = 0
+    if std.mem.replace(mut p.answer, .None) is .Some(answer) { return answer }
+    match asked { .Err(e) => .Unknown { why: e.message.clone() }, .Ok(_) => .Unknown { why: "the wallet did not answer in time" } }
+}

@@ -1,0 +1,76 @@
+namespace aero
+
+// What sending a plan needs from a wallet that signs outside this program, and how waiting for
+// one is interrupted.
+
+/// Everything the external wallets use besides files.
+pub bundle WalletIo = {
+    http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots,
+}
+
+/// What `send_plan` asks of the wallet.
+pub enum Ask {
+    /// Sign and send this transaction.
+    Send { tx: Tx }
+    /// Nothing to sign for `ms` milliseconds. Keep the connection alive.
+    Wait { ms: u64 }
+}
+
+pub enum Answer {
+    /// The wallet sent the transaction with this hash.
+    Sent { hash: str }
+    /// The transaction was certainly not sent: the person refused it, or the wallet never saw it.
+    Refused { why: str }
+    /// It may have been sent.
+    Unknown { why: str }
+    Waited
+}
+
+/// Whether the person asked this program to stop while it wasn't reading the keyboard.
+pub service Stop { fn requested() -> bool; }
+
+priv fn open_watcher() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Error } {
+    let watched: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
+    try { std.sys.Signals.open(watched)? } catch { std.sys.IoError { .. } => fail bad("could not watch for Ctrl+C") }
+}
+
+priv fn close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let done: Option<()> = try { std.sys.Signals.close(move w)? } }
+
+priv fn saw_signal(w: std.sys.SignalWatcher, seen: std.sync.Atomic<bool>) -> bool needs { std.sys.Signals } {
+    let got: Option<std.sys.Signal> = std.sys.Signals.try_recv(w) ?? .None
+    if got.is_some() { seen.store(true, .Relaxed) }
+    seen.load(.Relaxed)
+}
+
+/// Turns Ctrl+C, a kill and a closed terminal into a request to stop, so locks are released and
+/// wallets are told. While this is provided those signals don't end the process.
+pub layer Stop.Signals: Stop needs { std.sys.Signals } fails { Error } {
+    let watcher: std.sys.SignalWatcher = open_watcher()?
+    let seen: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    defer close_watcher(move watcher)
+    fn requested() -> bool { saw_signal(watcher, seen) }
+}
+
+pub layer Stop.Never: Stop { fn requested() -> bool { false } }
+
+/// Sleeps in short steps, and ends early on a request to stop.
+pub fn pause(ms: u64) needs { Stop, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while !Stop.requested() {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        std.sys.Clock.sleep(std.time.millis(std.num.min((until - now) / 1_000_000 + 1, 100u64).to_i64()))
+    }
+}
+
+/// Fails when an external wallet may not sign: another account, or another chain.
+priv fn check_request(tx: Tx, account: Address, chain_id: u64) -> Option<Answer> {
+    if tx.from != account { return .Some(.Refused { why: "The wallet account differs from the reviewed sender" }) }
+    if !is_supported_chain(chain_id) { return .Some(.Refused { why: "Unsupported wallet chain" }) }
+    .None
+}
+
+/// The transaction as wallets take it.
+priv fn wallet_tx_json(tx: Tx) -> str {
+    "{\"from\":\"${tx.from.text()}\",\"to\":\"${tx.to.text()}\",\"data\":\"${hex(tx.data)}\",\"value\":\"${hex_quantity(tx.value)}\"}"
+}
