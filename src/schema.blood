@@ -1,0 +1,298 @@
+namespace aero
+
+/// Every request the CLI, the TUI and `execute_action` understand.
+@derive(Copy, Eq)
+pub enum Action {
+    Stocks, Deposit, Positions, Pools, EpochsLatest, Epochs, Withdraw, Stake, Unstake,
+    ClaimEmissions, ClaimFees, CreateVenft, Quote, Swap, StockBuy, StockSell, IndexRebalance,
+}
+
+pub const ACTIONS: [Action; 17] = [
+    Action.Stocks, Action.Deposit, Action.Positions, Action.Pools, Action.EpochsLatest, Action.Epochs, Action.Withdraw,
+    Action.Stake, Action.Unstake, Action.ClaimEmissions, Action.ClaimFees, Action.CreateVenft, Action.Quote, Action.Swap,
+    Action.StockBuy, Action.StockSell, Action.IndexRebalance,
+]
+
+pub fn Action.name(a: Action) -> str {
+    match a {
+        .Stocks => "stocks", .Deposit => "deposit", .Positions => "positions", .Pools => "pools", .EpochsLatest => "epochs_latest",
+        .Epochs => "epochs", .Withdraw => "withdraw", .Stake => "stake", .Unstake => "unstake", .ClaimEmissions => "claim_emissions",
+        .ClaimFees => "claim_fees", .CreateVenft => "create_venft", .Quote => "quote", .Swap => "swap", .StockBuy => "stock_buy",
+        .StockSell => "stock_sell", .IndexRebalance => "index_rebalance",
+    }
+}
+
+pub fn Action.parse(name: str) -> Option<Action> {
+    for a in ACTIONS { if a.name() == name { return .Some(a) } }
+    .None
+}
+
+/// Whether the action builds transactions.
+pub fn Action.is_tx(a: Action) -> bool {
+    !(a is .Stocks | .Positions | .Pools | .EpochsLatest | .Epochs | .Quote)
+}
+
+/// Whether the action uses the connected wallet when `wallet` is left out.
+pub fn Action.accepts_wallet(a: Action) -> bool { a.is_tx() || a is .Positions | .Stocks }
+
+@derive(Copy, Eq)
+pub enum ParamKind { Address, Boolean, Choice, DecimalString, Integer, IntegerString, Number, Text, Token }
+
+/// When a form shows a parameter. The CLI always accepts it.
+@derive(Copy, Eq)
+pub enum ParamGroup { Always, NewPool, Cl, NewClPool, Advanced }
+
+@derive(Copy, Eq)
+pub enum Picker { None, Pool, Position }
+
+/// One parameter. CLI flags, help, form rows and validation all come from this description.
+pub struct Param {
+    pub name: str
+    pub kind: ParamKind
+    pub label: str
+    pub description: str
+    pub required: bool = false
+    pub choices: Vec<str> = []
+    pub placeholder: str = ""
+    /// On unless turned off. The CLI offers `--no-<name>`.
+    pub default_on: bool = false
+    /// On when a form opens, off in the CLI.
+    pub form_on: bool = false
+    pub group: ParamGroup = .Always
+    pub picker: Picker = .None
+}
+
+pub struct Example { pub command: str, pub description: str }
+
+pub struct ActionSpec {
+    pub title: str
+    pub description: str
+    pub params: Vec<Param>
+    pub examples: Vec<Example> = []
+}
+
+priv fn p_text(name: str, label: str, placeholder: str, description: str, required: bool) -> Param {
+    Param { name: name.clone(), kind: .Text, label: label.clone(), placeholder: placeholder.clone(), description: description.clone(), required }
+}
+priv fn p_token(name: str, label: str, description: str, required: bool) -> Param {
+    Param { name: name.clone(), kind: .Token, label: label.clone(), placeholder: "symbol or 0x address", description: description.clone(), required }
+}
+priv fn p_num(name: str, kind: ParamKind, label: str, placeholder: str, description: str, group: ParamGroup) -> Param {
+    Param { name: name.clone(), kind, label: label.clone(), placeholder: placeholder.clone(), description: description.clone(), group }
+}
+priv fn p_flag(name: str, label: str, description: str) -> Param {
+    Param { name: name.clone(), kind: .Boolean, label: label.clone(), description: description.clone() }
+}
+priv fn p_pool_type() -> Param {
+    Param { name: "pool_type", kind: .Choice, label: "Pool type", choices: ["cl", "stable", "volatile"], description: "Filter or select the pool flavor" }
+}
+priv fn p_pool() -> Param {
+    Param { name: "pool", kind: .Address, label: "Pool", picker: .Position, placeholder: "0x address", description: "Pool of the position (pick from your positions)" }
+}
+priv fn p_position() -> Param {
+    Param { name: "position", kind: .IntegerString, label: "Position id", picker: .Position, placeholder: "id", description: "Position id (list yours with: aero positions)" }
+}
+priv fn p_use_decimals() -> Param {
+    Param { name: "use_decimals", kind: .Boolean, label: "Human units", form_on: true, description: "Read amounts as human units (0.1 ETH) instead of raw wei" }
+}
+priv fn p_slippage() -> Param { p_num("slippage", .Number, "Slippage", "0.01", "Slippage tolerance between 0 and 1 (0.01 = 1%)", .Advanced) }
+priv fn p_deadline() -> Param { p_num("deadline_minutes", .Integer, "Deadline (min)", "30", "Transaction deadline in minutes (default 30)", .Advanced) }
+priv fn p_burn() -> Param { p_flag("burn", "Burn NFT", "Burn the emptied CL position NFT") }
+priv fn p_unwrap() -> Param { p_flag("unwrap_native", "Unwrap native", "Unwrap the wrapped native leg back to the native token") }
+priv fn p_stock() -> Param {
+    let symbols = [s.symbol.clone() for s in stock_catalog()]
+    let list = std.text.join(symbols, ", ")
+    Param { name: "stock", kind: .Text, label: "Stock", required: true, choices: symbols, placeholder: "NVDAc", description: "Stock token: $list" }
+}
+
+pub fn Action.spec(a: Action) -> ActionSpec {
+    match a {
+        .Stocks => ActionSpec { title: "Stocks", description: "Tokenized stocks on Base with prices and your balances", params: [] }
+        .StockBuy => ActionSpec { title: "Buy stock", description: "Buy a tokenized stock with USDC", params: [
+            p_stock(), p_text("amount", "Spend USDC", "100", "USDC to spend", true), p_slippage()] }
+        .StockSell => ActionSpec { title: "Sell stock", description: "Sell tokenized stock units for USDC", params: [
+            p_stock(), p_text("amount", "Token units", "1.5", "Stock token units to sell", true), p_slippage()] }
+        .IndexRebalance => ActionSpec { title: "Rebalance index", description: "Trade wallet holdings toward target weights", params: [
+            p_text("allocations", "Target weights", "NVDAc=50,AAPLc=50", "Target percentages; all wallet holdings of these stocks are included, and 0% exits a stock", true),
+            p_text("cash", "Add USDC", "0", "USDC added on top of existing holdings; other wallet USDC stays untouched", false), p_slippage()] }
+        .Positions => ActionSpec { title: "Positions", description: "List your liquidity positions (basic and concentrated)", params: [
+            Param { name: "owner", kind: .Address, label: "Owner", placeholder: "0x address", description: "List positions for another address (defaults to the connected wallet)" }],
+            examples: [Example { command: "aero positions", description: "Positions for the connected wallet on Base" }] }
+        .Pools => ActionSpec { title: "Pools", description: "Browse liquidity pools, optionally filtered by tokens", params: [
+            p_token("token0", "Token 0", "First pool token", false), p_token("token1", "Token 1", "Second pool token", false), p_pool_type(),
+            Param { form_on: true, ..p_flag("full", "Full details", "Include tokens, reserves, TVL, and emissions") },
+            p_num("limit", .Integer, "Limit", "20", "Return at most this many pools (1-100)", .Always)],
+            examples: [Example { command: "aero pools --token0 ETH --token1 USDC --full --limit 5", description: "Top ETH/USDC pools with reserves and TVL" }] }
+        .EpochsLatest => ActionSpec { title: "Latest epochs", description: "Latest voting epoch (votes, emissions, fees, incentives) per pool", params: [p_pool_type()] }
+        .Epochs => ActionSpec { title: "Epoch history", description: "Voting epoch history for one pool", params: [
+            Param { name: "lp", kind: .Address, label: "Pool", required: true, picker: .Pool, placeholder: "0x address", description: "Pool address to inspect" }, p_pool_type(),
+            p_num("limit", .Integer, "Limit", "10", "Epochs to return (default 10)", .Always), p_num("offset", .Integer, "Offset", "0", "Skip this many epochs", .Always)] }
+        .Quote => ActionSpec { title: "Quote", description: "Quote a swap (best route, price impact) without building transactions", params: [
+            p_token("from_token", "From token", "Token you pay with", true), p_token("to_token", "To token", "Token you receive", true),
+            p_text("amount", "Amount", "0.1", "Amount to swap (raw units, or human units with --use-decimals)", true), p_use_decimals()],
+            examples: [Example { command: "aero quote --from-token ETH --to-token USDC --amount 0.1 --use-decimals", description: "How much USDC 0.1 ETH buys right now" }] }
+        .Swap => ActionSpec { title: "Swap", description: "Swap tokens through the best route (approvals, then the swap)", params: [
+            p_token("from_token", "From token", "Token you pay with", true), p_token("to_token", "To token", "Token you receive", true),
+            p_text("amount", "Amount", "0.1", "Amount to swap (raw units, or human units with --use-decimals)", true), p_slippage(), p_use_decimals()],
+            examples: [
+                Example { command: "aero swap --from-token ETH --to-token USDC --amount 0.1 --use-decimals", description: "Swap 0.1 ETH for USDC after a confirmation prompt" },
+                Example { command: "aero swap --from-token USDC --to-token AERO --amount 25 --use-decimals --dry-run", description: "Print the unsigned plan without broadcasting" }] }
+        .Deposit => ActionSpec { title: "Add liquidity", description: "Add liquidity to a pool, or create one from a token pair", params: [
+            Param { name: "pool", kind: .Address, label: "Pool", picker: .Pool, placeholder: "0x address", description: "Existing pool; omit it to create a new pool from token0, token1, and pool type" },
+            Param { group: .NewPool, ..p_token("token0", "Token 0", "First token of a new pool", false) },
+            Param { group: .NewPool, ..p_token("token1", "Token 1", "Second token of a new pool", false) },
+            Param { group: .NewPool, ..p_pool_type() },
+            p_text("amount0", "Amount 0", "0.1", "Amount of token0 (the other side is quoted for existing pools)", false), p_text("amount1", "Amount 1", "250", "Amount of token1", false),
+            p_num("tick_spacing", .Integer, "Tick spacing", "100", "Tick spacing for a new CL pool", .NewClPool),
+            p_num("price_lower", .Number, "Price lower", "2200", "CL range lower bound as a price", .Cl), p_num("price_upper", .Number, "Price upper", "2800", "CL range upper bound as a price", .Cl),
+            p_num("tick_lower", .Integer, "Tick lower", "", "CL range lower bound as a tick (instead of a price)", .Cl), p_num("tick_upper", .Integer, "Tick upper", "", "CL range upper bound as a tick (instead of a price)", .Cl),
+            p_num("initial_price", .Number, "Initial price", "", "Starting price for an uninitialized CL pool", .Cl), p_slippage(), p_deadline(), p_use_decimals()],
+            examples: [Example { command: "aero deposit --pool 0x... --amount0 100 --use-decimals", description: "Quote the matching amount1 and deposit into a basic pool" }] }
+        .Withdraw => ActionSpec { title: "Withdraw", description: "Remove liquidity from a position (fully or a fraction)", params: [p_pool(), p_position(),
+            Param { name: "fraction", kind: .DecimalString, label: "Fraction", placeholder: "0.5", description: "Fraction to withdraw (0.5 = half); empty withdraws everything" }, p_burn(),
+            Param { default_on: true, ..p_flag("collect", "Collect fees", "Collect owed fees while withdrawing (CL only)") }, p_unwrap(), p_slippage(), p_deadline()] }
+        .Stake => ActionSpec { title: "Stake", description: "Stake a position in its gauge to start earning emissions", params: [p_pool(), p_position()] }
+        .Unstake => ActionSpec { title: "Unstake", description: "Unstake a position from its gauge", params: [p_pool(), p_position(),
+            p_text("amount", "Amount", "all", "LP amount to unstake (basic pools); empty unstakes everything", false)] }
+        .ClaimEmissions => ActionSpec { title: "Claim emissions", description: "Claim gauge emissions earned by a staked position", params: [p_pool(), p_position()] }
+        .ClaimFees => ActionSpec { title: "Claim fees", description: "Claim trading fees earned by an unstaked position", params: [p_pool(), p_position(), p_burn(), p_unwrap()] }
+        .CreateVenft => ActionSpec { title: "Lock veNFT", description: "Lock AERO/VELO into a veNFT for voting power", params: [
+            p_text("amount", "Amount", "100", "AERO/VELO to lock", true),
+            Param { required: true, ..p_num("lock_duration_seconds", .Integer, "Lock (seconds)", "31536000", "Lock duration in seconds, rounded down to whole weeks, max 4 years (1 year = 31536000)", .Always) }, p_use_decimals()],
+            examples: [Example { command: "aero create-venft --amount 100 --use-decimals --lock-duration-seconds 31536000", description: "Lock 100 AERO for one year" }] }
+    }
+}
+
+pub fn chain_param() -> Param {
+    Param { required: true, ..p_num("chain", .Integer, "Chain", "8453", "Chain id (defaults to 8453, Base, home of Aerodrome)", .Always) }
+}
+pub fn wallet_param() -> Param {
+    Param { name: "wallet", kind: .Address, label: "Wallet", placeholder: "0x address", description: "Wallet address (defaults to the connected wallet)" }
+}
+
+/// Every parameter a request may carry, starting with the chain and the wallet.
+pub fn Action.request_params(a: Action) -> Vec<Param> {
+    let out: Vec<Param> = [chain_param()]
+    if a.accepts_wallet() { out.push(Param { required: a.is_tx(), ..wallet_param() }) }
+    let spec = a.spec()
+    out.append_move(move spec.params)
+    out
+}
+
+pub enum Value { Text(str), Num(f64), Flag(bool) }
+
+/// Request parameters by name.
+pub struct Params { pub entries: Map<str, Value> = Map.new() }
+
+pub fn Params.new() -> Params { Params {} }
+pub fn Params.set(mut p: Params, name: str, move v: Value) { p.entries.insert(name.clone(), move v) }
+pub fn Params.has(p: Params, name: str) -> bool { p.entries.contains(name) }
+
+/// A parameter as text, whatever its type.
+pub fn Params.text(p: Params, name: str) -> Option<str> {
+    let .Some(v) = p.entries.get_view(name) else { return .None }
+    .Some(match v { .Text(s) => s.clone(), .Num(x) => js_num(x), .Flag(b) => if b { "true" } else { "false" } })
+}
+
+pub fn Params.num(p: Params, name: str) -> Option<f64> {
+    let .Some(v) = p.entries.get_view(name) else { return .None }
+    .Some(match v { .Text(s) => js_number(s), .Num(x) => x, .Flag(b) => if b { 1.0 } else { 0.0 } })
+}
+
+pub fn Params.flag(p: Params, name: str, fallback: bool) -> bool {
+    let .Some(v) = p.entries.get_view(name) else { return fallback }
+    match v { .Text(s) => !s.is_empty(), .Num(x) => x != 0.0, .Flag(b) => b }
+}
+
+priv fn format_choices(choices: [str]) -> str {
+    let out = ""
+    for i in 0..choices.len() {
+        if i > 0 { out.push(if i + 1 == choices.len() { ", or " } else { ", " }) }
+        out.push(choices[i])
+    }
+    out
+}
+
+/// `12`, `1.5` or `2e-3`, without a sign.
+priv fn is_decimal_text(s: str) -> bool {
+    let mantissa = std.text.ascii_lower_str(s)
+    if (try mantissa.find("e")).ok() is .Some(at) {
+        let digits = cut(mantissa, at + 1, mantissa.len())
+        if digits.starts_with("+") || digits.starts_with("-") { digits = cut(digits, 1, digits.len()) }
+        if !is_digits(digits) { return false }
+        mantissa = cut(mantissa, 0, at)
+    }
+    if (try mantissa.find(".")).ok() is .Some(at) {
+        let fraction = cut(mantissa, at + 1, mantissa.len())
+        return is_digits(cut(mantissa, 0, at)) && (fraction.is_empty() || is_digits(fraction))
+    }
+    is_digits(mantissa)
+}
+
+priv fn is_private_key(s: str) -> bool {
+    if s.len() != 66 || !s.starts_with("0x") { return false }
+    for i in 2..66 { if nibble(s.byte(i)) == 255 { return false } }
+    true
+}
+
+priv fn validate_param(spec: Param, v: Value) fails { Error } {
+    let name: view str = spec.name
+    match spec.kind {
+        .Address => { let ok = if v is .Text(s) { s.starts_with("0x") && is_address(s) } else { false }; if !ok { fail bad("$name must be a 20-byte 0x address") } }
+        .Boolean => { if !(v is .Flag(_)) { fail bad("$name must be a boolean") } }
+        .Number | .Integer => {
+            let .Num(x) = v else { fail bad("$name must be a finite number") }
+            if !x.is_finite() { fail bad("$name must be a finite number") }
+            if spec.kind is .Integer && std.f64.floor(x) != x { fail bad("$name must be an integer") }
+        }
+        .Choice => { let ok = if v is .Text(s) { spec.choices.contains(s) } else { false }; if !ok { fail bad("$name must be ${format_choices(spec.choices)}") } }
+        .DecimalString => {
+            let text = match v { .Text(s) => s.clone(), .Num(x) => js_num(x), .Flag(_) => "" }
+            if text.len() > 1024 || !is_decimal_text(text) { fail bad("$name must be a decimal number") }
+            if !js_number(text).is_finite() { fail bad("$name must be a finite decimal number") }
+        }
+        .IntegerString => { let ok = if v is .Text(s) { is_digits(s) } else { false }; if !ok { fail bad("$name must be a non-negative decimal integer string") } }
+        .Text | .Token => {
+            let .Text(s) = v else { fail bad("$name must be a non-empty string of at most 256 characters") }
+            if s.is_empty() || s.len() > 256 { fail bad("$name must be a non-empty string of at most 256 characters") }
+            if is_private_key(s) { fail bad("Sugar accepts public addresses only, never private keys") }
+        }
+    }
+}
+
+/// Checks a request before any of it reaches the chain.
+pub fn validate_request(action: Action, p: Params) fails { Error } {
+    let params = action.request_params()
+    let a = action.name()
+    for name in p.entries.keys_view() {
+        let spec: Option<Param> = .None
+        for x in params { if x.name == name { spec = .Some(x.clone()) } }
+        let .Some(known) = spec else { fail bad("Unsupported parameter for $a: $name") }
+        if p.entries.get_view(name) is .Some(v) { validate_param(known, v)? }
+    }
+    for x in params { if x.required && !p.has(x.name) { fail bad("$a requires ${x.name}") } }
+    if action is .CreateVenft {
+        let seconds = p.num("lock_duration_seconds") ?? 0.0
+        if seconds <= 0.0 || seconds > 9007199254740991.0 { fail bad("lock_duration_seconds must be a positive integer") }
+    }
+    let chain = p.num("chain") ?? -1.0
+    if chain < 0.0 || !is_supported_chain(chain.to_u64()) { fail bad("chain must be one of 10, 130, 252, 1135, 1868, 5330, 8453, 34443, 42220, or 57073") }
+    if p.num("limit") is .Some(x) { if x < 1.0 || x > 100.0 { fail bad("limit must be between 1 and 100") } }
+    if p.num("offset") is .Some(x) { if x < 0.0 { fail bad("offset must not be negative") } }
+    if p.num("slippage") is .Some(x) { if x < 0.0 || x >= 1.0 { fail bad("slippage must be at least 0 and less than 1 (0.01 = 1%)") } }
+    if p.num("fraction") is .Some(x) { if x <= 0.0 || x > 1.0 { fail bad("fraction must be greater than 0 and at most 1") } }
+    if p.num("deadline_minutes") is .Some(x) { if x <= 0.0 { fail bad("deadline_minutes must be positive") } }
+    if action is .Positions && !p.has("wallet") && !p.has("owner") { fail bad("positions requires wallet or owner") }
+    if action is .Withdraw | .Stake | .Unstake | .ClaimEmissions | .ClaimFees && !p.has("pool") && !p.has("position") { fail bad("$a requires pool or position") }
+    if action is .Deposit {
+        let creates = p.has("token0") || p.has("token1") || p.has("pool_type") || p.has("tick_spacing")
+        if p.has("pool") {
+            if creates { fail bad("deposit pool cannot be combined with token0, token1, pool_type, or tick_spacing") }
+        } else {
+            if !p.has("token0") || !p.has("token1") || !p.has("pool_type") { fail bad("new deposit pool requires token0, token1, and pool_type") }
+            let cl = (p.text("pool_type") ?? "") == "cl"
+            if cl && !p.has("tick_spacing") { fail bad("CL deposit pool requires tick_spacing") }
+            if !cl && p.has("tick_spacing") { fail bad("tick_spacing is CL-only") }
+        }
+    }
+}

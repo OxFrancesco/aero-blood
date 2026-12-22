@@ -1,0 +1,107 @@
+namespace aero
+
+/// Writes JSON exactly as `JSON.stringify(value, null, 2)` does, or without spaces.
+pub struct Json {
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub pretty: bool = true
+    priv depth: u64 = 0
+    priv empty: bool = true
+    priv after_key: bool = false
+}
+
+pub fn Json.new() -> Json { Json {} }
+pub fn Json.compact() -> Json { Json { pretty: false } }
+
+priv fn Json.newline(mut j: Json) {
+    if !j.pretty { return }
+    j.out.push_byte('\n')
+    for _ in 0..j.depth { j.out.push_str("  ") }
+}
+
+priv fn Json.before(mut j: Json) {
+    if j.after_key { j.after_key = false; return }
+    if j.depth == 0 { return }
+    if !j.empty { j.out.push_byte(',') }
+    j.empty = false
+    j.newline()
+}
+
+pub fn Json.open(mut j: Json, brace: u8) {
+    j.before()
+    j.out.push_byte(brace)
+    j.depth += 1
+    j.empty = true
+}
+
+pub fn Json.close(mut j: Json, brace: u8) {
+    j.depth -= 1
+    if !j.empty { j.newline() }
+    j.out.push_byte(brace)
+    j.empty = false
+}
+
+pub fn Json.obj(mut j: Json) { j.open('{') }
+pub fn Json.end_obj(mut j: Json) { j.close('}') }
+pub fn Json.arr(mut j: Json) { j.open('[') }
+pub fn Json.end_arr(mut j: Json) { j.close(']') }
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == 8 { out.push_str("\\b") }
+        else if c == 12 { out.push_str("\\f") }
+        else if c < 32 {
+            out.push_str("\\u00")
+            push_hex(mut out, [c])
+        }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+}
+
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_json_str(mut out, s)
+    out.to_str() ?? ""
+}
+
+pub fn Json.key(mut j: Json, k: str) {
+    j.before()
+    push_json_str(mut j.out, k)
+    j.out.push_str(if j.pretty { ": " } else { ":" })
+    j.after_key = true
+}
+
+pub fn Json.str(mut j: Json, s: str) { j.before(); push_json_str(mut j.out, s) }
+pub fn Json.raw(mut j: Json, s: str) { j.before(); j.out.push_str(s) }
+pub fn Json.null(mut j: Json) { j.raw("null") }
+pub fn Json.bool(mut j: Json, b: bool) { j.raw(if b { "true" } else { "false" }) }
+pub fn Json.int(mut j: Json, x: i64) { j.before(); j.out.push_i64(x) }
+
+/// A number, or its name as a string when it isn't finite.
+pub fn Json.num(mut j: Json, x: f64) {
+    if x.is_finite() { j.raw(js_num(x)) } else { j.str(js_num(x)) }
+}
+
+pub fn Json.big(mut j: Json, x: uint.U256) { j.str(dec(x)) }
+pub fn Json.addr(mut j: Json, a: Address) { j.str(a.text()) }
+
+pub fn Json.f_str(mut j: Json, k: str, s: str) { j.key(k); j.str(s) }
+pub fn Json.f_big(mut j: Json, k: str, x: uint.U256) { j.key(k); j.big(x) }
+pub fn Json.f_num(mut j: Json, k: str, x: f64) { j.key(k); j.num(x) }
+pub fn Json.f_int(mut j: Json, k: str, x: i64) { j.key(k); j.int(x) }
+pub fn Json.f_bool(mut j: Json, k: str, b: bool) { j.key(k); j.bool(b) }
+pub fn Json.f_addr(mut j: Json, k: str, a: Address) { j.key(k); j.addr(a) }
+pub fn Json.f_null(mut j: Json, k: str) { j.key(k); j.null() }
+pub fn Json.f_opt(mut j: Json, k: str, x: Option<f64>) {
+    j.key(k)
+    match x { .Some(v) => j.num(v), .None => j.null() }
+}
+
+pub fn Json.text(j: Json) -> str { j.out.to_str() ?? "" }

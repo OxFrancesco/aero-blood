@@ -1,0 +1,356 @@
+namespace aero
+
+// Local wallet cryptography. Blood's own hashes and AES are UNAUDITED. The curve operations use
+// bitcoin-core's libsecp256k1. Don't keep real funds in this wallet.
+
+/// The secret-key functions of libsecp256k1 that deriving addresses and signing need.
+pub shareable extern service Curve {
+    priv fn context_create(flags: u32) -> u64 = "secp256k1_context_create";
+    priv fn context_destroy(ctx: u64) = "secp256k1_context_destroy";
+    priv fn pubkey_create(ctx: u64, @ptr mut pubkey: [u8], @ptr seckey: [u8]) -> i32 = "secp256k1_ec_pubkey_create";
+    priv fn pubkey_serialize(ctx: u64, @ptr mut output: [u8], mut outputlen: std.ffi.CSize, @ptr pubkey: [u8], flags: u32) -> i32 = "secp256k1_ec_pubkey_serialize";
+    priv fn seckey_tweak_add(ctx: u64, @ptr mut seckey: [u8], @ptr tweak: [u8]) -> i32 = "secp256k1_ec_seckey_tweak_add";
+    priv fn sign_recoverable(ctx: u64, @ptr mut sig: [u8], @ptr digest: [u8], @ptr seckey: [u8], @ptr noncefp: Option<[u8]>, @ptr ndata: Option<[u8]>) -> i32 = "secp256k1_ecdsa_sign_recoverable";
+    priv fn signature_serialize(ctx: u64, @ptr mut output: [u8], mut recid: i32, @ptr sig: [u8]) -> i32 = "secp256k1_ecdsa_recoverable_signature_serialize_compact";
+}
+
+const COMPRESSED: u32 = 0x0102
+const UNCOMPRESSED: u32 = 0x0002
+
+priv fn open_curve() -> u64 needs { Curve } fails { Error } {
+    let ctx = Curve.context_create(1)
+    if ctx == 0 { fail bad("could not start the signing library") }
+    ctx
+}
+
+/// The public key of `key`: 33 bytes compressed, or 65.
+priv fn public_key(key: [u8; 32], compressed: bool) -> Vec<u8> needs { Curve } fails { Error } {
+    let ctx = open_curve()?
+    defer Curve.context_destroy(ctx)
+    let parsed = [0u8; 64]
+    if Curve.pubkey_create(ctx, mut parsed, key) != 1 { fail bad("invalid private key") }
+    let size: u64 = if compressed { 33 } else { 65 }
+    let out = [0u8; 65]
+    let len = std.ffi.CSize.from_u64(size)
+    if Curve.pubkey_serialize(ctx, mut out, mut len, parsed, if compressed { COMPRESSED } else { UNCOMPRESSED }) != 1 { fail bad("invalid public key") }
+    [out[i] for i in 0..size]
+}
+
+pub fn address_of_key(key: [u8; 32]) -> Address needs { Curve } fails { Error } {
+    let point = public_key(key, false)?
+    let digest = std.crypto.keccak256(point.view_of()[1..65])
+    let out = ADDRESS_ZERO
+    for i in 0..20 { out.b[i] = digest[12 + i] }
+    out
+}
+
+pub struct Signature { pub r: uint.U256, pub s: uint.U256, pub parity: u64 }
+
+/// Signs a 32-byte digest with the deterministic nonce of RFC 6979, as viem does.
+pub fn sign_digest(digest: [u8; 32], key: [u8; 32]) -> Signature needs { Curve } fails { Error } {
+    let ctx = open_curve()?
+    defer Curve.context_destroy(ctx)
+    let sig = [0u8; 65]
+    if Curve.sign_recoverable(ctx, mut sig, digest, key, .None, .None) != 1 { fail bad("signing failed") }
+    let out = [0u8; 64]
+    let recid: i32 = 0
+    if Curve.signature_serialize(ctx, mut out, mut recid, sig) != 1 { fail bad("signing failed") }
+    Signature { r: word_at(out, 0)?, s: word_at(out, 32)?, parity: recid.to_u64() }
+}
+
+// BIP-39 and BIP-32
+
+priv fn word_list() -> Vec<str> { BIP39_WORDS.split(" ") }
+
+priv fn normalize_mnemonic(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let clean = std.text.lower(text).replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    for w in clean.split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}
+
+/// The recovery phrase with single spaces, once its words and checksum are confirmed.
+pub fn parse_mnemonic(text: str) -> str fails { Error } {
+    let invalid = "Invalid BIP-39 mnemonic: check the words and checksum"
+    let words = normalize_mnemonic(text)
+    let count = words.len()
+    if count < 12 || count > 24 || count % 3 != 0 { fail bad(invalid) }
+    let index: Map<str, u64> = Map.new()
+    let list = word_list()
+    for i in 0..list.len() { index.insert(list[i].clone(), i) }
+    let bits: Vec<bool> = []
+    for w in words {
+        let .Some(n) = index.lookup(w) else { fail bad(invalid) }
+        for k in 0..11 { bits.push((n >> (10 - k)) & 1 == 1) }
+    }
+    let entropy_bits = count * 11 * 32 / 33
+    let entropy: Vec<u8> = []
+    for i in 0..(entropy_bits / 8) {
+        let byte: u8 = 0
+        for k in 0..8 { byte = (byte << 1) | (if bits[i * 8 + k] { 1u8 } else { 0u8 }) }
+        entropy.push(byte)
+    }
+    let digest = std.crypto.sha256(entropy)
+    for k in 0..(count * 11 - entropy_bits) {
+        let expected = (digest[k / 8] >> (7 - (k % 8)).to_u8()) & 1 == 1
+        if bits[entropy_bits + k] != expected { fail bad(invalid) }
+    }
+    join(words, " ")
+}
+
+/// A new 12-word phrase.
+pub fn generate_mnemonic() -> str needs { std.sys.Random } fails { Error } {
+    let entropy = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => fail bad("no random bytes available") }
+    let digest = std.crypto.sha256(entropy)
+    entropy.push(digest[0])
+    let list = word_list()
+    let words: Vec<str> = []
+    for w in 0..12 {
+        let n: u64 = 0
+        for k in 0..11 {
+            let at = w * 11 + k
+            n = (n << 1) | ((entropy[at / 8] >> (7 - (at % 8)).to_u8()) & 1).to_u64()
+        }
+        words.push(list[n].clone())
+    }
+    join(words, " ")
+}
+
+priv fn seed_of(mnemonic: str) -> [u8; 64] {
+    let password = std.bytes.of_str(mnemonic)
+    let salt = std.bytes.Bytes.new()
+    salt.push_str("mnemonic")
+    salt.push_bytes([0u8, 0u8, 0u8, 1u8])
+    let block = std.crypto.hmac_sha512(password, salt)
+    let out = block
+    for _ in 1..2048 {
+        let after = std.crypto.hmac_sha512(password, block)
+        block = after
+        for i in 0..64 { out[i] = out[i] ^ block[i] }
+    }
+    out
+}
+
+/// The private key of the first Ethereum account, `m/44'/60'/0'/0/0`.
+pub fn derive_key(mnemonic: str) -> [u8; 32] needs { Curve } fails { Error } {
+    let phrase = parse_mnemonic(mnemonic)?
+    let seed = seed_of(phrase)
+    let node = std.crypto.hmac_sha512(b"Bitcoin seed", seed)
+    let hardened: u64 = 0x8000_0000
+    let ctx = open_curve()?
+    defer Curve.context_destroy(ctx)
+    let key = [0u8; 32]
+    let chain = [0u8; 32]
+    for i in 0..32 { key[i] = node[i]; chain[i] = node[32 + i] }
+    for index in [44 + hardened, 60 + hardened, hardened, 0u64, 0u64] {
+        let data = std.bytes.Bytes.new()
+        if index >= hardened {
+            data.push_byte(0)
+            data.push_bytes(key)
+        } else {
+            let point = public_key(key, true)?
+            data.push_bytes(point)
+        }
+        data.push_u32_be(index.to_u32())
+        let child = std.crypto.hmac_sha512(chain, data)
+        if Curve.seckey_tweak_add(ctx, mut key, child[0..32]) != 1 { fail bad("key derivation failed") }
+        for i in 0..32 { chain[i] = child[32 + i] }
+    }
+    key
+}
+
+// scrypt and AES-256-GCM
+
+priv fn pbkdf2_sha256(password: [u8], salt: [u8], size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let block: u32 = 1
+    while out.len() < size {
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(salt)
+        data.push_u32_be(block)
+        let digest = std.crypto.hmac_sha256(password, data)
+        for b in digest { if out.len() < size { out.push(b) } }
+        block += 1
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn salsa_quarter(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[b] = x[b] ^ (x[a] + x[d]).rotate_left(7)
+    x[c] = x[c] ^ (x[b] + x[a]).rotate_left(9)
+    x[d] = x[d] ^ (x[c] + x[b]).rotate_left(13)
+    x[a] = x[a] ^ (x[d] + x[c]).rotate_left(18)
+}
+
+@overflow(wrap)
+priv fn salsa8(mut b: [u32; 16]) {
+    let x = b
+    for _ in 0..4 {
+        salsa_quarter(mut x, 0, 4, 8, 12)
+        salsa_quarter(mut x, 5, 9, 13, 1)
+        salsa_quarter(mut x, 10, 14, 2, 6)
+        salsa_quarter(mut x, 15, 3, 7, 11)
+        salsa_quarter(mut x, 0, 1, 2, 3)
+        salsa_quarter(mut x, 5, 6, 7, 4)
+        salsa_quarter(mut x, 10, 11, 8, 9)
+        salsa_quarter(mut x, 15, 12, 13, 14)
+    }
+    for i in 0..16 { b[i] = b[i] + x[i] }
+}
+
+/// Mixes `words` (32 * r of them) into `out`, even blocks first.
+priv fn block_mix(words: [u32], mut out: [u32]) {
+    let blocks = words.len() / 16
+    let x = [0u32; 16]
+    for i in 0..16 { x[i] = words[(blocks - 1) * 16 + i] }
+    for b in 0..blocks {
+        for i in 0..16 { x[i] = x[i] ^ words[b * 16 + i] }
+        salsa8(mut x)
+        let to = if b % 2 == 0 { b / 2 } else { blocks / 2 + b / 2 }
+        for i in 0..16 { out[to * 16 + i] = x[i] }
+    }
+}
+
+/// scrypt with a parallelism of 1, for a 32-byte key.
+pub fn scrypt(password: [u8], salt: [u8], rounds: u64, r: u64) -> Vec<u8> fails { Error } {
+    if rounds < 2 || rounds > 1_048_576 || rounds & (rounds - 1) != 0 || r < 1 || r > 32 { fail bad("unsupported wallet encryption settings") }
+    let size = 32 * r
+    let raw = pbkdf2_sha256(password, salt, size * 4)
+    let x: Vec<u32> = []
+    for i in 0..size { x.push(raw[i * 4].to_u32() | (raw[i * 4 + 1].to_u32() << 8) | (raw[i * 4 + 2].to_u32() << 16) | (raw[i * 4 + 3].to_u32() << 24)) }
+    let y: Vec<u32> = [0u32 for _ in 0..size]
+    let table = Vec.with_capacity<u32>(size * rounds)
+    for _ in 0..rounds {
+        for w in x { table.push(w) }
+        block_mix(x, mut y)
+        std.mem.swap(mut x, mut y)
+    }
+    for _ in 0..rounds {
+        let j = x[size - 16].to_u64() & (rounds - 1)
+        for i in 0..size { x[i] = x[i] ^ table[j * size + i] }
+        block_mix(x, mut y)
+        std.mem.swap(mut x, mut y)
+    }
+    let mixed = std.bytes.Bytes.with_capacity(size * 4)
+    for w in x { mixed.push_u32_le(w) }
+    pbkdf2_sha256(password, mixed, 32)
+}
+
+const SCRYPT_N: u64 = 32_768
+const SCRYPT_R: u64 = 8
+
+priv fn base64(data: [u8]) -> str { std.enc.base64_str(data, std.enc.Base64.Standard) }
+
+/// The wallet record the TypeScript CLI also reads: the phrase sealed with the passphrase.
+pub fn seal_wallet(mnemonic: str, passphrase: str, address: Address) -> str needs { std.sys.Random } fails { Error } {
+    if passphrase.is_empty() { fail bad("a passphrase is required to encrypt the wallet") }
+    let random = try { std.sys.Random.bytes(28)? } catch { std.os.Errno { .. } => fail bad("no random bytes available") }
+    let salt = random.view_of()[0..16]
+    let iv = random.view_of()[16..28]
+    let key = scrypt(std.bytes.of_str(passphrase), salt, SCRYPT_N, SCRYPT_R)?
+    let sealed = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_seal(key, iv, [], std.bytes.of_str(mnemonic), mut sealed)? } catch { _ => fail bad("wallet encryption failed") }
+    let split = sealed.len() - 16
+    let j = Json.compact()
+    j.obj()
+    j.f_int("version", 1)
+    j.f_str("kind", "mnemonic")
+    j.f_addr("address", address)
+    j.key("sealed")
+    j.obj()
+    j.f_int("v", 1)
+    j.f_str("kdf", "scrypt")
+    j.f_int("n", SCRYPT_N.to_i64())
+    j.f_int("r", SCRYPT_R.to_i64())
+    j.f_int("p", 1)
+    j.f_str("salt", base64(salt))
+    j.f_str("iv", base64(iv))
+    j.f_str("tag", base64(sealed.view_of()[split..sealed.len()]))
+    j.f_str("ciphertext", base64(sealed.view_of()[0..split]))
+    j.end_obj()
+    j.end_obj()
+    j.text()
+}
+
+/// Opens a wallet record. A wrong passphrase and a damaged file give the same error.
+pub fn open_wallet(record: str, passphrase: str) -> str fails { Error } {
+    let unreadable = "stored wallet payload is not readable; re-run wallet restore"
+    let parts: Vec<Vec<u8>> = []
+    let settings = [0u64; 3]
+    let read: Option<()> = try {
+        let sealed = std.json.Cursor.new(std.bytes.of_str(record)).field("sealed")?
+        settings[0] = sealed.field("n")?.as_u64()?
+        settings[1] = sealed.field("r")?.as_u64()?
+        settings[2] = sealed.field("p")?.as_u64()?
+        for name in ["salt", "iv", "ciphertext", "tag"] {
+            parts.push(std.enc.base64_decode_vec(std.bytes.of_str(sealed.field(name)?.as_str()?), std.enc.Base64.Standard)?)
+        }
+    }
+    if read.is_none() || parts.len() != 4 { fail bad(unreadable) }
+    if settings[2] != 1 { fail bad("unsupported wallet encryption settings") }
+    let key = scrypt(std.bytes.of_str(passphrase), parts[0], settings[0], settings[1])?
+    let sealed = parts[2].clone()
+    for b in parts[3] { sealed.push(b) }
+    let plain = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_open(key, parts[1], [], sealed, mut plain)? } catch { _ => fail bad("wrong passphrase (or the stored wallet is corrupted)") }
+    plain.to_str() ?? fail bad(unreadable)
+}
+
+// Ethereum transactions
+
+/// One RLP item: a byte string, or a list that is already encoded.
+priv fn rlp_bytes(data: [u8], mut out: std.bytes.Bytes) {
+    if data.len() == 1 && data[0] < 0x80 { out.push_byte(data[0]); return }
+    rlp_length(data.len(), 0x80, mut out)
+    out.push_bytes(data)
+}
+
+priv fn rlp_length(len: u64, base: u8, mut out: std.bytes.Bytes) {
+    if len < 56 { out.push_byte(base + len.to_u8()); return }
+    let size = u(len)
+    let word = size.to_be_bytes()
+    let used = size.byte_len()
+    out.push_byte(base + 55 + used.to_u8())
+    out.push_bytes(word[(32 - used)..32])
+}
+
+priv fn rlp_number(x: uint.U256, mut out: std.bytes.Bytes) {
+    let word = x.to_be_bytes()
+    rlp_bytes(word[(32 - x.byte_len())..32], mut out)
+}
+
+pub struct FeeTx {
+    pub chain_id: u64
+    pub nonce: uint.U256
+    pub max_priority_fee: uint.U256
+    pub max_fee: uint.U256
+    pub gas: uint.U256
+    pub to: Address
+    pub value: uint.U256
+    pub data: Vec<u8>
+}
+
+priv fn fee_tx_bytes(t: FeeTx, sig: Option<Signature>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for x in [u(t.chain_id), t.nonce, t.max_priority_fee, t.max_fee, t.gas] { rlp_number(x, mut body) }
+    rlp_bytes(t.to.b, mut body)
+    rlp_number(t.value, mut body)
+    rlp_bytes(t.data, mut body)
+    body.push_byte(0xc0)
+    if sig is .Some(s) { for x in [u(s.parity), s.r, s.s] { rlp_number(x, mut body) } }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(2)
+    rlp_length(body.len(), 0xc0, mut out)
+    out.push_bytes(body)
+    out
+}
+
+/// The signed EIP-1559 transaction and its hash.
+pub fn sign_fee_tx(t: FeeTx, key: [u8; 32]) -> (Vec<u8>, [u8; 32]) needs { Curve } fails { Error } {
+    let unsigned = fee_tx_bytes(t, .None)
+    let signature = sign_digest(std.crypto.keccak256(unsigned), key)?
+    let signed = fee_tx_bytes(t, .Some(signature))
+    let hash = std.crypto.keccak256(signed)
+    (std.bytes.Bytes.into_vec(move signed), hash)
+}

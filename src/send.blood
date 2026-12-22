@@ -1,0 +1,397 @@
+namespace aero
+
+// Signing and sending reviewed plans. Every step is written to a journal before and after it goes
+// out, so an interrupted plan can be resumed without sending anything twice. The journal format is
+// shared with the TypeScript CLI.
+
+@derive(Copy, Eq)
+pub enum StepState { Ready, Submitting, Submitted, Confirmed, Reverted }
+
+pub fn StepState.name(s: StepState) -> str {
+    match s { .Ready => "ready", .Submitting => "submitting", .Submitted => "submitted", .Confirmed => "confirmed", .Reverted => "reverted" }
+}
+
+@derive(Copy, Eq)
+pub enum PlanStatus { Active, Complete, Failed, Cancelled }
+
+pub fn PlanStatus.name(s: PlanStatus) -> str {
+    match s { .Active => "active", .Complete => "complete", .Failed => "failed", .Cancelled => "cancelled" }
+}
+
+pub struct PlanStep {
+    pub tx: Tx
+    pub approval: bool
+    pub state: StepState = .Ready
+    pub hash: str = ""
+}
+
+/// A reviewed plan and how far it got.
+pub struct Execution {
+    pub id: str
+    pub chain_id: u64
+    pub sender: Address
+    pub created_ms: u64
+    pub expires_ms: u64
+    pub status: PlanStatus = .Active
+    pub steps: Vec<PlanStep>
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// A plan expires ten minutes after it's built.
+pub fn Execution.new(chain_id: u64, sender: Address, txs: [Tx]) -> Execution needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = try { std.Uuid.v4()? } catch { std.os.Errno { .. } => fail bad("no random bytes available") }
+    let steps: Vec<PlanStep> = []
+    for i in 0..txs.len() {
+        if txs[i].from != sender { fail bad("Transaction sender differs from plan sender") }
+        steps.push(PlanStep { tx: txs[i].clone(), approval: i + 1 < txs.len() })
+    }
+    let created_ms = now_ms()
+    Execution { id: id.text(), chain_id, sender, created_ms, expires_ms: created_ms + 600_000, steps }
+}
+
+priv fn Execution.steps_json(e: Execution, mut j: Json) {
+    j.arr()
+    for s in e.steps {
+        j.obj()
+        j.f_str("kind", s.state.name())
+        if !s.hash.is_empty() { j.f_str("hash", s.hash) }
+        j.end_obj()
+    }
+    j.end_arr()
+}
+
+pub fn Execution.json(e: Execution) -> str {
+    let j = Json.compact()
+    j.obj()
+    j.key("plan")
+    j.obj()
+    j.f_str("id", e.id)
+    j.f_int("chainId", e.chain_id.to_i64())
+    j.f_addr("sender", e.sender)
+    j.f_int("createdAt", e.created_ms.to_i64())
+    j.f_int("expiresAt", e.expires_ms.to_i64())
+    j.key("steps")
+    j.arr()
+    for s in e.steps {
+        j.obj()
+        j.f_str("role", if s.approval { "approval" } else { "action" })
+        j.key("transaction")
+        tx_json(s.tx, mut j)
+        j.end_obj()
+    }
+    j.end_arr()
+    j.end_obj()
+    j.f_str("status", e.status.name())
+    j.key("steps")
+    e.steps_json(mut j)
+    j.end_obj()
+    j.text()
+}
+
+priv fn is_execution_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36 { if nibble(id.byte(i)) == 255 && id.byte(i) != '-' { return false } }
+    true
+}
+
+pub fn is_tx_hash(h: str) -> bool {
+    if h.len() != 66 || !h.starts_with("0x") { return false }
+    for i in 2..66 { if nibble(h.byte(i)) == 255 { return false } }
+    true
+}
+
+pub fn parse_execution(text: str) -> Execution fails { Error } {
+    let steps: Vec<PlanStep> = []
+    let broken: Option<Error> = .None
+    let found: Option<Execution> = try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text))
+        let plan = doc.field("plan")?
+        let list = plan.field("steps")?
+        while list.next_elem()? is .Some(s) {
+            let t = s.field("transaction")?
+            let from = t.field("from")?.as_str()?
+            let to = t.field("to")?.as_str()?
+            let data = t.field("data")?.as_str()?
+            let value = t.field("value")?.as_str()?
+            let tx: Option<Tx> = try { Tx { from: Address.parse(from)?, to: Address.parse(to)?, data: unhex(std.bytes.of_str(data))?, value: big_to_u256(js_bigint(value)?)? } }
+            if tx is .Some(x) { steps.push(PlanStep { tx: x.clone(), approval: s.field("role")?.as_str()? == "approval" }) } else { broken = .Some(bad("Invalid journal calldata")) }
+        }
+        let states = doc.field("steps")?
+        let i: u64 = 0
+        while states.next_elem()? is .Some(s) {
+            if i >= steps.len() { broken = .Some(bad("Execution journal step count mismatch")); break }
+            let kind = s.field("kind")?.as_str()?
+            steps[i].hash = s.str_or("hash", "")?
+            steps[i].state = if kind == "ready" { .Ready } else if kind == "submitting" { .Submitting } else if kind == "submitted" { .Submitted } else if kind == "confirmed" { .Confirmed } else { .Reverted }
+            if (kind == "submitted" || kind == "confirmed" || kind == "reverted") && !is_tx_hash(steps[i].hash) { broken = .Some(bad("Invalid journal transaction hash")) }
+            i += 1
+        }
+        if i != steps.len() { broken = .Some(bad("Execution journal step count mismatch")) }
+        let status = doc.field("status")?.as_str()?
+        Execution {
+            id: plan.field("id")?.as_str()?, chain_id: plan.field("chainId")?.as_u64()?, sender: Address.parse(plan.field("sender")?.as_str()?) ?? ADDRESS_ZERO,
+            created_ms: plan.field("createdAt")?.as_u64()?, expires_ms: plan.field("expiresAt")?.as_u64()?,
+            status: if status == "active" { .Active } else if status == "complete" { .Complete } else if status == "failed" { .Failed } else { .Cancelled }, steps,
+        }
+    }
+    if broken is .Some(e) { fail bad(e.message) }
+    let .Some(e) = found else { fail bad("Execution journal is not readable") }
+    if e.status is .Complete { for s in e.steps { if !(s.state is .Confirmed) { fail bad("Incomplete journal marked complete") } } }
+    e
+}
+
+priv fn journal_dir() -> str needs { std.sys.Env } { wallet_file("executions") }
+
+pub fn load_execution(id: str) -> Option<Execution> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if !is_execution_id(id) { fail bad("Invalid execution id") }
+    let path = std.path.join(journal_dir(), "$id.json")
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    .Some(parse_execution(read_file(path)?)?)
+}
+
+pub fn list_executions() -> Vec<Execution> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let out: Vec<Execution> = []
+    let dir = journal_dir()
+    if !(std.sys.Fs.exists(dir) ?? false) { return out }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, path } => fail file_error(std.sys.IoError { kind, path }, "scandir", dir) }
+    let names: Vec<str> = []
+    for e in entries { if e.name.len() == 41 && e.name.ends_with(".json") && is_execution_id(cut(e.name, 0, 36)) { names.push(cut(e.name, 0, 36)) } }
+    names.sort()
+    for id in names { if load_execution(id)? is .Some(e) { out.push(e.clone()) } }
+    out
+}
+
+pub fn save_execution(e: Execution) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    private_dir(journal_dir())?
+    write_private(std.path.join(journal_dir(), "${e.id}.json"), e.json(), true)?
+}
+
+/// Takes the wallet's lock for one chain. Release it with `unlock_wallet`.
+priv fn lock_wallet(chain_id: u64, sender: Address) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    private_dir(journal_dir())?
+    let path = std.path.join(journal_dir(), "$chain_id-${sender.text()}.lock")
+    let done: Option<()> = try { write_private(path, "{\"pid\":0,\"createdAt\":${now_ms()}}", false)? }
+    if done.is_none() { fail bad("Execution is locked. Stop overlapping Aero processes and inspect $path before recovery") }
+    path
+}
+
+priv fn unlock_wallet(path: str) needs { std.sys.Fs } { let done: Option<()> = try { std.sys.Fs.remove(path)? } }
+
+/// Hides RPC addresses, which can carry API keys.
+pub fn hide_urls(text: str) -> str {
+    let out: Vec<str> = []
+    for word in text.split(" ") { out.push(if word.contains("http://") || word.contains("https://") { "[rpc]" } else { word.clone() }) }
+    join(out, " ")
+}
+
+/// Calls a JSON-RPC method once. `params` is JSON.
+priv fn call_once(url: str, method: str, params: str) -> Reply needs { Rpc } {
+    let replies = Rpc.send(url, ["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"], 1, 30_000)
+    replies.pop() ?? .Failed { code: .Unavailable, retryable: true, revert: false, retry_after_ms: 0, detail: "no reply" }
+}
+
+priv fn quantity(url: str, method: str, params: str) -> uint.U256 needs { Rpc } fails { Error } {
+    let reply = call_once(url, method, params)
+    if reply is .Failed { detail, .. } { fail bad(if detail.is_empty() { "$method failed" } else { hide_urls(detail) }) }
+    let value: Option<uint.U256> = try { uint.U256.parse_hex(reply.text())? }
+    value ?? fail bad("$method returned an unexpected value")
+}
+
+priv fn base_fee(url: str) -> uint.U256 needs { Rpc } fails { Error } {
+    let text = call_once(url, "eth_getBlockByNumber", "[\"latest\",false]").text()
+    let raw: Option<str> = try { std.json.Cursor.new(std.bytes.of_str(text)).field("baseFeePerGas")?.as_str()? }
+    let value: Option<uint.U256> = try { uint.U256.parse_hex(raw ?? "")? }
+    value ?? fail bad("the RPC returned no base fee")
+}
+
+/// Fills in nonce, fees and gas. Gas gets a quarter on top, because pool state moves before the
+/// transaction lands.
+priv fn prepare(url: str, chain_id: u64, tx: Tx) -> FeeTx needs { Rpc } fails { Error } {
+    let request = "{\"from\":\"${tx.from.text()}\",\"to\":\"${tx.to.text()}\",\"data\":\"${hex(tx.data)}\",\"value\":\"${hex_quantity(tx.value)}\"}"
+    let nonce = quantity(url, "eth_getTransactionCount", "[\"${tx.from.text()}\",\"pending\"]")?
+    let tip = quantity(url, "eth_maxPriorityFeePerGas", "[]")?
+    let base = base_fee(url)?
+    let gas = quantity(url, "eth_estimateGas", "[$request]")?
+    FeeTx {
+        chain_id, nonce, max_priority_fee: tip, max_fee: mul_div(base, u(12), u(10)).wrapping_add(tip),
+        gas: gas.wrapping_add(mul_div(gas, u(2500), u(10_000))), to: tx.to, value: tx.value, data: tx.data.clone(),
+    }
+}
+
+pub fn hex_quantity(x: uint.U256) -> str {
+    let digits = x.to_hex_bytes_lower()
+    let from: u64 = 0
+    while from < 63 && digits[from] == '0' { from += 1 }
+    "0x${std.text.from_utf8_lossy(digits[from..64])}"
+}
+
+/// The outcome of a mined transaction: whether it succeeded, and its block.
+priv fn wait_for_receipt(url: str, hash: str) -> (bool, uint.U256) needs { Rpc, std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + 180_000_000_000
+    loop {
+        let text = call_once(url, "eth_getTransactionReceipt", "[\"$hash\"]").text()
+        let found: Option<(str, str, str)> = try {
+            let doc = std.json.Cursor.new(std.bytes.of_str(text))
+            (doc.field("status")?.as_str()?, doc.field("blockNumber")?.as_str()?, doc.field("transactionHash")?.as_str()?)
+        }
+        if found is .Some(r) {
+            if std.text.lower(r.2) != std.text.lower(hash) { fail bad("Receipt belongs to a replacement transaction; review the replacement before recovery") }
+            let block: Option<uint.U256> = try { uint.U256.parse_hex(r.1)? }
+            return (r.0 == "0x1", block ?? U256_ZERO)
+        }
+        if std.sys.Clock.now() >= deadline { fail bad("timed out waiting for the receipt") }
+        std.sys.Clock.sleep(std.time.millis(2000))
+    }
+}
+
+/// Signs and sends the steps that haven't gone out, waiting for each to confirm. Returns every
+/// hash. `url` is the chain's RPC and `key` the local wallet's private key.
+pub fn send_plan(mut e: Execution, url: str, key: [u8; 32]) -> Vec<str>
+    needs { Rpc, Curve, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error }
+{
+    if address_of_key(key)? != e.sender { fail bad("Signing wallet differs from plan sender") }
+    let lock = lock_wallet(e.chain_id, e.sender)?
+    defer unlock_wallet(lock)
+    if load_execution(e.id)? is .Some(stored) { e.status = stored.status; e.steps = stored.steps.clone() }
+    if e.status is .Cancelled | .Failed { fail bad("Execution ${e.status.name()}; build a new plan after reviewing its receipts") }
+    for other in list_executions()? {
+        if other.id != e.id && other.status is .Active && other.chain_id == e.chain_id && other.sender == e.sender {
+            fail bad("Wallet has an unresolved execution; inspect and resume it before starting another plan (aero executions list)")
+        }
+    }
+    save_execution(e)?
+    let hashes: Vec<str> = []
+    let count = e.steps.len()
+    for i in 0..count {
+        let label = "[${i + 1}/$count] ${if e.steps[i].approval { "approval" } else { "action" }}"
+        match e.steps[i].state {
+            .Confirmed => { hashes.push(e.steps[i].hash.clone()); continue }
+            .Submitting => fail bad("Execution outcome unknown for step ${i + 1}; inspect the wallet activity before recovery")
+            .Reverted => fail bad("Transaction reverted: ${e.steps[i].hash}")
+            .Submitted => {}
+            .Ready => {
+                std.sys.Stdio.eprintln("$label: sending via local wallet...")
+                let raw = try { sign_step(mut e, i, url, key)? } catch {
+                    Error { message, .. } => {
+                        // Nothing left this machine. A plan with no sent step doesn't block the wallet.
+                        if (for s in e.steps { if !(s.state is .Ready) { break true } } else { false }) == false { e.status = .Cancelled; save_execution(e)? }
+                        fail bad("Local transaction preparation failed before broadcast: $message")
+                    }
+                }
+                // The hash is saved first, so a lost reply can still be checked on-chain.
+                save_execution(e)?
+                let reply = call_once(url, "eth_sendRawTransaction", "[\"$raw\"]")
+                if reply is .Failed { detail, retryable, .. } {
+                    fail bad("The RPC did not accept ${e.steps[i].hash}${if retryable { "" } else { " (${hide_urls(detail)})" }}. It may still have been sent; run aero executions resume --id ${e.id}")
+                }
+            }
+        }
+        let hash = e.steps[i].hash.clone()
+        std.sys.Stdio.eprintln("$label: $hash (waiting for confirmation)")
+        let receipt = try { wait_for_receipt(url, hash)? } catch { Error { message, .. } => fail bad("Execution outcome unknown ($message); resume ${e.id} to check $hash without resending") }
+        e.steps[i].state = if receipt.0 { .Confirmed } else { .Reverted }
+        if !receipt.0 { e.status = .Failed }
+        save_execution(e)?
+        if !receipt.0 { fail bad("$label reverted on-chain: $hash") }
+        std.sys.Stdio.eprintln("$label: confirmed in block ${dec(receipt.1)}")
+        hashes.push(hash)
+    }
+    e.status = .Complete
+    save_execution(e)?
+    hashes
+}
+
+/// Prepares and signs one step, and records its hash. Returns the signed transaction.
+priv fn sign_step(mut e: Execution, i: u64, url: str, key: [u8; 32]) -> str needs { Rpc, Curve, std.sys.Clock } fails { Error } {
+    if now_ms() >= e.expires_ms { fail bad("Plan expired; build and review a new plan") }
+    let tx = e.steps[i].tx.clone()
+    let wait_ms: i64 = 2000
+    let attempt: u64 = 1
+    let ready = loop {
+        // A node can lag right after an earlier step confirms, so preparing is retried.
+        let made: Result<FeeTx, Error> = try prepare(url, e.chain_id, tx)
+        match move made {
+            .Ok(t) => break t
+            .Err(error) => {
+                if attempt >= 6 { fail bad(error.message) }
+                std.sys.Clock.sleep(std.time.millis(wait_ms))
+                wait_ms = wait_ms * 2
+                attempt += 1
+            }
+        }
+    }
+    if now_ms() >= e.expires_ms { fail bad("Plan expired before submission") }
+    let signed = sign_fee_tx(ready, key)?
+    e.steps[i].hash = hex(signed.1)
+    e.steps[i].state = .Submitted
+    hex(signed.0)
+}
+
+// Commands
+
+pub fn executions_json() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let j = Json.new()
+    j.arr()
+    for e in list_executions()? {
+        j.obj()
+        j.f_str("id", e.id)
+        j.f_int("chain", e.chain_id.to_i64())
+        j.f_addr("sender", e.sender)
+        j.f_str("status", e.status.name())
+        j.key("steps")
+        e.steps_json(mut j)
+        j.end_obj()
+    }
+    j.end_arr()
+    j.text()
+}
+
+pub fn cancel_execution(id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { Error } {
+    let .Some(first) = load_execution(id)? else { fail bad("Execution not found") }
+    let lock = lock_wallet(first.chain_id, first.sender)?
+    defer unlock_wallet(lock)
+    let .Some(e) = load_execution(id)? else { fail bad("Execution is not active") }
+    if !(e.status is .Active) { fail bad("Execution is not active") }
+    for s in e.steps { if s.state is .Submitted | .Submitting { fail bad("Cannot cancel an unknown or pending submission; reconcile it first") } }
+    if !confirm("Cancel the remaining unsubmitted steps? Confirmed transactions cannot be undone.")? { return }
+    e.status = .Cancelled
+    save_execution(e)?
+    say_line("Unsubmitted steps cancelled.")
+}
+
+/// The signing key of the local wallet, from the environment's passphrase or a hidden prompt.
+pub fn unlock_local_wallet() -> [u8; 32] needs { Curve, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { Error } {
+    let .Some(record) = local_wallet_json()? else { fail bad("no wallet configured; run: aero wallet connect or aero wallet create") }
+    let passphrase = std.sys.Env.var("SUGAR_WALLET_PASSPHRASE") ?? prompt_line("Wallet passphrase: ", true)?
+    derive_key(open_wallet(record, passphrase)?)?
+}
+
+pub fn create_wallet(restore: bool) needs { Curve, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Error } {
+    if local_wallet_json()?.is_some() {
+        if !confirm("A local wallet already exists. Overwrite it?")? { say_line("Keeping the existing wallet."); return }
+    }
+    let typed = if restore { prompt_line("Mnemonic (input hidden): ", true)? } else { generate_mnemonic()? }
+    let phrase = try { parse_mnemonic(typed)? } catch { Error { .. } => fail bad("that is not a valid BIP-39 mnemonic") }
+    let address = address_of_key(derive_key(phrase)?)?
+    if !restore {
+        say_line("\nYour new wallet mnemonic (write it down, it is shown ONCE and never stored in plaintext):\n")
+        say_line("  $phrase\n")
+    }
+    let preset = std.sys.Env.var("SUGAR_WALLET_PASSPHRASE")
+    let passphrase = if preset is .Some(p) { p.clone() } else { prompt_line("Choose an encryption passphrase (min 8 chars): ", true)? }
+    if passphrase.len() < 8 { fail bad("passphrase must be at least 8 characters") }
+    if preset.is_none() { if prompt_line("Repeat passphrase: ", true)? != passphrase { fail bad("passphrases do not match") } }
+    if !confirm("Use ${address.text()}? Default Ethereum account, no BIP-39 passphrase.")? { return }
+    let record = seal_wallet(phrase, passphrase, address)?
+    private_dir(wallet_dir())?
+    write_private(wallet_file("wallet.enc"), base64(std.bytes.of_str(record)), true)?
+    say_line("Wallet ${if restore { "restored" } else { "created" }}: ${address.text()} (sealed with scrypt + AES-256-GCM, stored in the encrypted file in ${wallet_dir()})")
+}
+
+pub fn remove_wallet() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { Error } {
+    let .Some(address) = local_wallet_address()? else { say_line("No local wallet stored."); return }
+    if !confirm("Delete the encrypted wallet for ${address.text()}? Without the mnemonic backup the funds are unrecoverable.")? { say_line("Keeping the wallet."); return }
+    let _ = remove_wallet_file("wallet.enc")?
+    say_line("Local wallet deleted.")
+}

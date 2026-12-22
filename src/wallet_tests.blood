@@ -1,0 +1,57 @@
+namespace aero
+
+// Expected values come from viem and Node.js. Regenerate them with tools/wallet_vectors.ts.
+const TEST_PHRASE: str = "test test test test test test test test test test test junk"
+
+test "derives the same accounts as viem" {
+    provide { Curve } {
+        let key = derive_key(TEST_PHRASE)?
+        assert hex(key) == "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+        assert address_of_key(key)?.text() == "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+        assert address_of_key(derive_key("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art")?)?.text() == "0xF278cF59F82eDcf871d630F28EcC8056f25C1cdb"
+    }
+}
+
+test "refuses phrases with a wrong word or checksum" {
+    assert (try parse_mnemonic("test test test test test test test test test test test test")).is_err()
+    assert (try parse_mnemonic("test test test")).is_err()
+    assert (try parse_mnemonic("test test test test test test test test test test test zzzz")).is_err()
+    assert parse_mnemonic("  TEST test\ttest test test test test test test test test junk ")? == TEST_PHRASE
+}
+
+test "new phrases are valid and differ" {
+    provide { std.sys.Random.Live } {
+        let first = generate_mnemonic()?
+        assert parse_mnemonic(first)? == first
+        assert generate_mnemonic()? != first
+    }
+}
+
+test "opens a wallet sealed by the TypeScript CLI" {
+    let record = "{\"version\":1,\"kind\":\"mnemonic\",\"address\":\"0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266\",\"sealed\":{\"v\":1,\"kdf\":\"scrypt\",\"n\":32768,\"r\":8,\"p\":1,\"salt\":\"s8ioT7dG+J+VwYOUqyIMWw==\",\"iv\":\"AOtg7PecgzdK63sU\",\"tag\":\"87ZOkxCBam5tFSEgyAA8/w==\",\"ciphertext\":\"TfXrjfYxGRUpOKuiZDA3lbcVQQJrU+fTNSFId47Tte3h1gL9R6Vu0CUsv2AMGO+mUna53T88c5a+AVQ=\"}}"
+    assert open_wallet(record, "correct horse")? == TEST_PHRASE
+    assert (try open_wallet(record, "wrong horse")).is_err()
+}
+
+test "opens a wallet it sealed itself" {
+    provide { std.sys.Random.Live } {
+        let record = seal_wallet(TEST_PHRASE, "pass phrase", ADDRESS_ZERO)?
+        assert !record.contains("junk")
+        assert open_wallet(record, "pass phrase")? == TEST_PHRASE
+    }
+}
+
+test "signs the same transactions as viem" {
+    provide { Curve } {
+        let key = derive_key(TEST_PHRASE)?
+        let to = Address.parse("0xcaf22ce31298cf2bf1d152862f80216478ad7c67")?
+        let t0 = sign_fee_tx(FeeTx { chain_id: 8453, nonce: n_u(0), max_priority_fee: n_u(1000000), max_fee: n_u(25000000), gas: n_u(21000), to, value: n_u(0), data: unhex(std.bytes.of_str("0x"))? }, key)?
+        assert hex(t0.0) == "0x02f86b82210580830f424084017d784082520894caf22ce31298cf2bf1d152862f80216478ad7c678080c080a0f2bdb8ebc618bfc955d985f1042d5b6111ddcde4f6498218db73f66187b2dbb1a03cffc4f869cc667a95021e64ae0f7ccf529825fe1d52180af76956a1b2236d4d"
+        assert hex(t0.1) == "0x9067a1f547f0ded6ff308e1f6059b2b5434782078c3c953dee52a7b4a8cd34d9"
+        let t300 = sign_fee_tx(FeeTx { chain_id: 8453, nonce: n_u(300), max_priority_fee: n_u(0), max_fee: n_u(1099511627776), gas: n_u(351234), to, value: n_u(100000000000000000), data: unhex(std.bytes.of_str("0xabababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"))? }, key)?
+        assert hex(t300.0) == "0x02f9013e82210582012c808601000000000083055c0294caf22ce31298cf2bf1d152862f80216478ad7c6788016345785d8a0000b8c8ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababc080a0d2392a2e3396cb2e3edb441e06a7648dd75b94f032087ffbb738cfb8e3fdf15da01ba4b8d2e5e1ffc3e057214afbdbb1523bc977fe07dba4e4c12e2c38715ed509"
+        assert hex(t300.1) == "0xf97219269a70cde569fa08acb93ca33f8001058185d4c0017ef694d7286803e2"
+    }
+}
+
+priv fn n_u(v: u64) -> uint.U256 { u(v) }

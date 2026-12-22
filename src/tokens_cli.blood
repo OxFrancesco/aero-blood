@@ -1,0 +1,120 @@
+namespace aero
+
+priv fn fuzzy_word(word: str, lower: str) -> Option<u64> {
+    if (try lower.find(word)).ok() is .Some(at) { return .Some(std.num.min(at, 3)) }
+    // Letters in order also match, more loosely the further apart they are.
+    let score: u64 = 1000
+    let from: u64 = 0
+    for i in 0..word.len() {
+        let found: Option<u64> = .None
+        for k in from..lower.len() { if lower.byte(k) == word.byte(i) { found = .Some(k); break } }
+        let .Some(k) = found else { return .None }
+        score += k + 1 - from
+        from = k + 1
+    }
+    .Some(score)
+}
+
+/// Case-insensitive fuzzy match. Every word must match; lower is better.
+pub fn fuzzy_score(query: str, candidate: str) -> Option<u64> {
+    let lower = std.text.lower(candidate)
+    let total: u64 = 0
+    for word in std.text.lower(query.trim()).split(" ") {
+        if word.is_empty() { continue }
+        let .Some(s) = fuzzy_word(word, lower) else { return .None }
+        total += s
+    }
+    .Some(total)
+}
+
+pub fn short_address(a: Address) -> str {
+    let text = a.text()
+    "${cut(text, 0, 6)}…${cut(text, 38, 42)}"
+}
+
+/// The line beside a token in pickers.
+pub fn describe_token(t: Token) -> str {
+    let tags: Vec<str> = []
+    if t.native { tags.push("native") }
+    if t.emerging { tags.push("emerging") }
+    tags.push("${t.decimals} decimals")
+    tags.push(if t.native { "wrapped ${short_address(t.address)}" } else { short_address(t.address) })
+    join(tags, " · ")
+}
+
+/// Drops repeated contracts, keeping the first.
+pub fn dedupe_tokens(tokens: [Token]) -> Vec<Token> {
+    let seen: Set<TokenKey> = Set.new()
+    let out: Vec<Token> = []
+    for t in tokens { if seen.insert(t.key()) { out.push(t.clone()) } }
+    out
+}
+
+/// Tokens matching `query`, best first: an exact symbol, an address prefix, then fuzzy matches.
+pub fn search_tokens(tokens: [Token], query: str, limit: u64) -> Vec<Token> {
+    let text = std.text.lower(query.trim())
+    let out: Vec<Token> = []
+    if text.is_empty() || text.starts_with("0x") {
+        for t in dedupe_tokens(tokens) {
+            if out.len() < limit && (text.is_empty() || (!t.native && t.address.lower().starts_with(text))) { out.push(t.clone()) }
+        }
+        return out
+    }
+    let scored: Vec<(i64, Token)> = []
+    for t in dedupe_tokens(tokens) {
+        if std.text.lower(t.symbol) == text { scored.push((-1, t.clone())); continue }
+        let where_text = if t.native { t.symbol.clone() } else { short_address(t.address) }
+        if fuzzy_score(text, "${t.symbol} $where_text") is .Some(s) { scored.push((s.to_i64(), t.clone())) }
+    }
+    scored.sort_by { a, b =>
+        let by_score = a.0.cmp(b.0)
+        if !(by_score is .Equal) { return by_score }
+        let by_length = a.1.symbol.len().cmp(b.1.symbol.len())
+        if !(by_length is .Equal) { return by_length }
+        std.text.lower(a.1.symbol).cmp(std.text.lower(b.1.symbol))
+    }
+    for s in scored { if out.len() < limit { out.push(s.1.clone()) } }
+    out
+}
+
+/// The token a symbol or address names exactly, if there is just one.
+pub fn exact_token(tokens: [Token], reference: str) -> Option<Token> {
+    let text = std.text.lower(reference.trim())
+    if text.is_empty() { return .None }
+    let found: Vec<Token> = []
+    for t in dedupe_tokens(tokens) {
+        if std.text.lower(t.id_text()) == text { return .Some(t.clone()) }
+        if std.text.lower(t.symbol) == text { found.push(t.clone()) }
+    }
+    if found.len() == 1 { found.get_cloned(0) } else { .None }
+}
+
+/// Turns token symbols in a request into addresses. Explicit addresses pass through, so an
+/// unlisted token can be used on purpose. `pick` asks a person when a symbol is unclear.
+pub fn resolve_tokens(mut c: Client, action: Action, mut p: Params, interactive: bool)
+    needs { Rpc, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { Error }
+{
+    let catalog: Option<Vec<Token>> = .None
+    for name in ["from_token", "to_token", "token0", "token1"] {
+        let needed = action is .Swap | .Quote && (name == "from_token" || name == "to_token")
+        if !p.has(name) && !needed { continue }
+        let raw = p.text(name) ?? ""
+        if raw.starts_with("0x") { continue }
+        if catalog.is_none() { catalog = .Some(dedupe_tokens(c.get_all_tokens(true)?)) }
+        let .Some(tokens) = catalog else { continue }
+        if exact_token(tokens, raw) is .Some(t) {
+            p.set(name, .Text(t.id_text()))
+            continue
+        }
+        if interactive {
+            let label = if name == "from_token" { "From token" } else if name == "to_token" { "To token" } else { "Token ${cut(name, 5, 6)}" }
+            let .Some(t) = pick_token(label, tokens, raw)? else { fail bad("Token selection canceled") }
+            p.set(name, .Text(t.id_text()))
+            continue
+        }
+        if raw.is_empty() { continue }
+        let close: Vec<str> = []
+        for t in search_tokens(tokens, raw, 5) { close.push("${terminal_text(t.symbol)} (${t.id_text()})") }
+        fail bad("--${kebab(name)} \"$raw\" does not match a listed Aerodrome token. Closest: ${join(close, ", ")}. Pass an exact symbol or a 0x address.")
+    }
+}

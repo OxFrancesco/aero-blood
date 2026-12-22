@@ -1,0 +1,90 @@
+namespace aero
+
+/// A 20-byte account or contract address.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Address { pub b: [u8; 20] }
+
+pub const ADDRESS_ZERO: Address = Address { b: [0u8; 20] }
+
+pub fn Address.is_zero(a: Address) -> bool { a == ADDRESS_ZERO }
+
+priv fn nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    255
+}
+
+pub fn is_address(text: str) -> bool {
+    if text.len() != 42 || !(text.starts_with("0x") || text.starts_with("0X")) { return false }
+    for i in 2..42 {
+        if nibble(text.byte(i)) == 255 { return false }
+    }
+    true
+}
+
+/// Reads an address in any letter case. The checksum isn't checked, as in the TypeScript SDK.
+pub fn Address.parse(text: str) -> Address fails { Error } {
+    if !is_address(text) { fail bad("Invalid address: $text") }
+    let out = ADDRESS_ZERO
+    for i in 0..20 {
+        out.b[i] = (nibble(text.byte(2 + i * 2)) << 4) | nibble(text.byte(3 + i * 2))
+    }
+    out
+}
+
+const HEX: [u8; 16] = b"0123456789abcdef"
+
+pub fn push_hex(mut out: std.bytes.Bytes, data: [u8]) {
+    for x in data {
+        out.push_byte(HEX[(x >> 4).to_u64()])
+        out.push_byte(HEX[(x & 15).to_u64()])
+    }
+}
+
+pub fn hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2 + 2)
+    out.push_str("0x")
+    push_hex(mut out, data)
+    out.to_str() ?? ""
+}
+
+pub fn unhex(text: [u8]) -> Vec<u8> fails { Error } {
+    let from: u64 = if text.len() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X') { 2 } else { 0 }
+    if (text.len() - from) % 2 != 0 { fail bad("odd-length hex data") }
+    let out = Vec.with_capacity<u8>((text.len() - from) / 2)
+    let i = from
+    while i < text.len() {
+        let hi = nibble(text[i])
+        let lo = nibble(text[i + 1])
+        if hi == 255 || lo == 255 { fail bad("invalid hex data") }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+/// EIP-55 text.
+pub fn Address.text(a: Address) -> str {
+    let lower = std.bytes.Bytes.with_capacity(40)
+    push_hex(mut lower, a.b)
+    let digest = std.crypto.keccak256(lower)
+    let out = std.bytes.Bytes.with_capacity(42)
+    out.push_str("0x")
+    let chars = lower.view_of()
+    for i in 0..40 {
+        let c = chars[i]
+        let half = if i % 2 == 0 { digest[i / 2] >> 4 } else { digest[i / 2] & 15 }
+        out.push_byte(if c >= 'a' && half >= 8 { c - 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Address.lower(a: Address) -> str { hex(a.b) }
+
+/// The address left-padded to 32 bytes.
+pub fn Address.word(a: Address) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0..20 { out[12 + i] = a.b[i] }
+    out
+}

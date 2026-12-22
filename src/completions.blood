@@ -1,0 +1,324 @@
+namespace aero
+
+// Shell completion scripts, generated from the command tree in the format of the TypeScript CLI.
+
+priv fn quote_shell(s: str) -> str { s.replace("'", "'\\''") }
+
+priv fn function_name(path: [str]) -> str {
+    let out = ""
+    for p in path {
+        out.push("_")
+        for c in p.chars() {
+            let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+            if plain { out.push_char(c) } else { out.push("_") }
+        }
+    }
+    out
+}
+
+/// Every spelling of a flag. Boolean flags can also be negated.
+priv fn forms(f: Flag, negated: bool) -> Vec<str> {
+    let out: Vec<str> = ["--${f.name}"]
+    if !f.alias.is_empty() { out.push("-${f.alias}") }
+    if negated && f.kind is .Boolean { out.push("--no-${f.name}") }
+    out
+}
+
+priv fn bash_choices(values: [str]) -> str {
+    let quoted: Vec<str> = []
+    for v in values { quoted.push("'${quote_shell(v)}'") }
+    "_aero--choices \"$$cur\" \"$$_comp_word\" ${join(quoted, " ")}"
+}
+
+priv fn bash_function(c: Command, parents: [str], mut out: Vec<str>) {
+    let path: Vec<str> = []
+    for p in parents { path.push(p.clone()) }
+    path.push(c.name.clone())
+    let top = parents.is_empty()
+    out.push("${function_name(path)}()")
+    out.push("{")
+    out.push("  local cur prev words cword i")
+    out.push(if top { "  local _command_index=0" } else { "  local _command_index=\"$$1\"" })
+    out.push("  _init_completion -n \"$$COMP_WORDBREAKS\" || return")
+    if top { out.push("  local _comp_word=\"$$2\"") }
+    out.push("")
+    if c.flags.any({ f => !(f.kind is .Boolean) }) {
+        out.push("  # Flag value completions")
+        out.push("  case \"$$prev\" in")
+        for f in c.flags {
+            if f.choices.is_empty() { continue }
+            out.push("    ${join(forms(f, false), "|")})")
+            out.push("      ${bash_choices(f.choices)}")
+            out.push("      return")
+            out.push("      ;;")
+        }
+        out.push("  esac")
+        out.push("")
+    }
+    if !c.commands.is_empty() {
+        out.push("  # Subcommand dispatch")
+        out.push("  local cmd _skip_next=0")
+        out.push("  for ((i = _command_index + 1; i < cword; i++)); do")
+        out.push("    if (( _skip_next )); then")
+        out.push("      _skip_next=0")
+        out.push("      continue")
+        out.push("    fi")
+        out.push("    case \"$${words[i]}\" in")
+        for s in c.commands {
+            let sub = path.clone()
+            sub.push(s.name.clone())
+            out.push("      ${s.name})")
+            out.push("        ${function_name(sub)} \"$$i\"")
+            out.push("        return")
+            out.push("        ;;")
+        }
+        out.push("    esac")
+        out.push("  done")
+        out.push("")
+    }
+    if !c.flags.is_empty() {
+        let names: Vec<str> = []
+        for i in 0..c.flags.len() { names.push("_used_$i=\"\"") }
+        out.push("  local ${join(names, " ")}")
+        out.push("  for ((i = 1; i < cword; i++)); do")
+        out.push("    case \"$${words[i]%%=*}\" in")
+        for i in 0..c.flags.len() { out.push("      ${join(forms(c.flags[i], true), "|")}) _used_$i=1 ;;") }
+        out.push("    esac")
+        out.push("  done")
+        out.push("  local _filtered_flags=\"\"")
+        for i in 0..c.flags.len() { out.push("  [[ -n \"$$_used_$i\" ]] || _filtered_flags+=\" ${join(forms(c.flags[i], true), " ")}\"") }
+        out.push("")
+    }
+    if !c.flags.is_empty() || !c.commands.is_empty() {
+        out.push("  # Complete flags (filtered) and subcommands")
+        out.push("  if [[ \"$$cur\" == -* ]]; then")
+        if !c.flags.is_empty() { out.push("    COMPREPLY=( $$(compgen -W \"$$_filtered_flags\" -- \"$$cur\") )") }
+        out.push("    return")
+        out.push("  fi")
+        out.push("")
+    }
+    if c.arg is .Some(a) {
+        for l in ["  # Positional argument completions", "  local _position=0 _skip_next=0 _end_of_options=0", "  for ((i = _command_index + 1; i < cword; i++)); do",
+            "    if (( _skip_next )); then", "      _skip_next=0", "      continue", "    fi", "    if (( _end_of_options )); then", "      ((_position += 1))", "      continue", "    fi",
+            "    case \"$${words[i]}\" in", "      --) _end_of_options=1 ;;", "      -*) ;;", "      *) ((_position += 1)) ;;", "    esac", "  done", "  case \"$$_position\" in", "    0)"] { out.push(l.clone()) }
+        out.push("      ${bash_choices(a.choices)}")
+        for l in ["      return", "      ;;", "  esac"] { out.push(l.clone()) }
+    } else if !c.commands.is_empty() {
+        let names = [s.name.clone() for s in c.commands]
+        out.push("  COMPREPLY=( $$(compgen -W '${join(names, " ")}' -- \"$$cur\") )")
+    }
+    out.push("}")
+    out.push("")
+    for s in c.commands { bash_function(s, path, mut out) }
+}
+
+const BASH_HEAD: str = r#"###-begin-aero-completions-###
+#
+# Static completion script for Bash
+#
+# Installation:
+#   aero --completions bash >> ~/.bashrc
+#
+
+if ! type _init_completion &>/dev/null; then
+  _init_completion()
+  {
+    COMPREPLY=()
+    local _i _j=0 _piece _line="$COMP_LINE"
+    words=("${COMP_WORDS[0]}")
+    cword=0
+    _line="${_line#*"${COMP_WORDS[0]}"}"
+    for ((_i = 1; _i < ${#COMP_WORDS[@]}; _i++)); do
+      _piece="${COMP_WORDS[_i]}"
+      if [[ "$_line" == [[:blank:]]* ]]; then
+        ((_j++))
+        words[_j]="$_piece"
+      else
+        words[_j]="${words[_j]}$_piece"
+      fi
+      ((_i == COMP_CWORD)) && cword=$_j
+      _line="${_line#*"$_piece"}"
+    done
+    cur="${words[cword]}"
+    prev=""
+    ((cword > 0)) && prev="${words[cword-1]}"
+    return 0
+  }
+fi
+
+_aero--choices()
+{
+  local _cur="$1" _word="$2"; shift 2
+
+  local _head="${_cur%"$_word"}"
+  local _open=""
+  case "$_head" in
+    *\') _open="'" ;;
+    *\") _open='"' ;;
+  esac
+
+  local _prefix="$_cur" _committed="$_head"
+  _prefix=${_prefix//\\/}; _prefix=${_prefix//\"/}; _prefix=${_prefix//\'/}
+  _committed=${_committed//\\/}; _committed=${_committed//\"/}; _committed=${_committed//\'/}
+
+  COMPREPLY=()
+  local _choice _rest _match
+  for _choice in "$@"; do
+    [[ "$_choice" == "$_prefix"* ]] || continue
+    _rest="${_choice#"$_committed"}"
+    case "$_open" in
+      "'")
+        if [[ "$_head" == "'" ]]; then
+          _match=${_rest//\'/\'\\\'\'}
+        else
+          [[ "$_rest" == *\'* ]] && continue
+          _match="$_rest"
+        fi
+        ;;
+      '"')
+        _match="${_rest//\\/\\\\}"
+        _match="${_match//\$/\\$}"
+        _match="${_match//\`/\\\`}"
+        _match="${_match//\"/\\\"}"
+        ;;
+      *)
+        printf -v _match '%q' "$_rest"
+        [[ -z "$_head" && "$_match" == '~'* ]] && _match="\\$_match"
+        ;;
+    esac
+    [[ -n "$_open" && "$_match" == *"$_open" ]] && _match+="$_open"
+    COMPREPLY+=("$_match")
+  done
+}
+"#
+
+priv fn zsh_text(s: str) -> str { s.replace("\\", "\\\\").replace("'", "'\\''").replace(":", "\\:") }
+
+priv fn choice_text(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ',' || c == '/' || c == '@' || c == '%' || c == '+' || c == '-'
+        if !plain { out.push("\\") }
+        out.push_char(c)
+    }
+    out
+}
+
+priv fn choice_list(values: [str]) -> str {
+    let out: Vec<str> = []
+    for v in values { out.push(choice_text(v)) }
+    join(out, " ")
+}
+
+priv fn zsh_specs(c: Command) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in c.flags {
+        let description = if f.description.is_empty() { "" } else { "[${zsh_text(f.description)}]" }
+        let action = match f.kind { .Boolean => "", .Int => ":integer:", .Finite => ":float:", .Text => ":value:", .Choice => ":value:(${choice_list(f.choices)})" }
+        let others = "(${join(forms(f, true), " ")})"
+        for form in forms(f, false) { out.push("'$others$form$description$action'") }
+        if f.kind is .Boolean { out.push("'$others--no-${f.name}${if f.description.is_empty() { "" } else { "[Disable ${f.name}]" }}'") }
+    }
+    if c.arg is .Some(a) { out.push("':${zsh_text(a.description)}:(${choice_list(a.choices)})'") }
+    out
+}
+
+priv fn zsh_function(c: Command, parents: [str], mut out: Vec<str>) {
+    let path: Vec<str> = []
+    for p in parents { path.push(p.clone()) }
+    path.push(c.name.clone())
+    out.push("${function_name(path)}() {")
+    if !c.commands.is_empty() {
+        for l in ["  local context state state_descr line", "  typeset -A opt_args", "", "  local -a commands", "  commands=("] { out.push(l.clone()) }
+        for s in c.commands { out.push("    '${s.name}:${zsh_text(s.description)}'") }
+        for l in ["  )", "", "  local -a specs", "  specs=(", "    '1:command:->command'", "    '*::arg:->args'", "  )", "", "  _arguments -C \"$${specs[@]}\"", "", "  case \"$$state\" in", "    command)",
+            "      _describe -t commands 'commands' commands", "      ;;", "    args)", "      case \"$$words[1]\" in"] { out.push(l.clone()) }
+        for s in c.commands {
+            let sub = path.clone()
+            sub.push(s.name.clone())
+            out.push("        ${s.name})")
+            out.push("          ${function_name(sub)}")
+            out.push("          ;;")
+        }
+        for l in ["      esac", "      ;;", "  esac"] { out.push(l.clone()) }
+    } else {
+        let specs = zsh_specs(c)
+        if !specs.is_empty() {
+            out.push("  local -a specs")
+            out.push("  specs=(")
+            for s in specs { out.push("    $s") }
+            out.push("  )")
+            out.push("  _arguments \"$${specs[@]}\"")
+        }
+    }
+    out.push("}")
+    out.push("")
+    for s in c.commands { zsh_function(s, path, mut out) }
+}
+
+priv fn fish_text(s: str) -> str { s.replace("\\", "\\\\").replace("'", "\\'") }
+
+priv fn fish_unused(f: Flag) -> str {
+    let short = if f.alias.is_empty() { "" } else { "-s ${f.alias} " }
+    let negated = if f.kind is .Boolean { " no-${f.name}" } else { "" }
+    "not __fish_contains_opt $short${f.name}$negated"
+}
+
+priv fn fish_lines(c: Command, parents: [str], mut out: Vec<str>) {
+    let names = [s.name.clone() for s in c.commands]
+    let condition = ""
+    for i in 0..parents.len() {
+        if i > 0 { condition.push("; and ") }
+        condition.push("__fish_seen_subcommand_from ${parents[i]}")
+    }
+    if !names.is_empty() {
+        if parents.is_empty() { condition = "__fish_use_subcommand" } else { condition.push("; and not __fish_seen_subcommand_from ${join(names, " ")}") }
+    }
+    let when = if condition.is_empty() { "" } else { " -n '$condition'" }
+    let base = if condition.is_empty() { "" } else { "$condition; and " }
+    out.push("complete -c aero$when -f")
+    for s in c.commands { out.push("complete -c aero$when -f -a '${fish_text(s.name)}' -d '${fish_text(s.description)}'") }
+    for f in c.flags {
+        let boolean = f.kind is .Boolean
+        let unused = if boolean { fish_unused(f) } else { "begin; ${fish_unused(f)}; or contains -- (commandline -poc)[-1] ${join(forms(f, false), " ")}; end" }
+        let parts = "complete -c aero -n '$base$unused' -l ${f.name}"
+        if !f.alias.is_empty() { parts.push(" -s ${f.alias}") }
+        if !f.description.is_empty() { parts.push(" -d '${fish_text(f.description)}'") }
+        if !boolean { parts.push(if f.kind is .Choice { " -r -f -a '${fish_text(choice_list(f.choices))}'" } else { " -r -f" }) }
+        out.push(parts)
+        if boolean { out.push("complete -c aero -n '$base$unused' -l no-${f.name} -d 'Disable ${f.name}'") }
+    }
+    for f in c.flags {
+        let bare = "${base}not string match -q -- \"-*\" (commandline -ct); and ${fish_unused(f)}"
+        out.push("complete -c aero -n '$bare' -f -a '--${f.name}'${if f.description.is_empty() { "" } else { " -d '${fish_text(f.description)}'" }}")
+        if f.kind is .Boolean { out.push("complete -c aero -n '$bare' -f -a '--no-${f.name}' -d 'Disable ${f.name}'") }
+    }
+    if c.arg is .Some(a) { out.push("complete -c aero$when -r -f -a '${fish_text(choice_list(a.choices))}' -d '${fish_text(a.description)}'") }
+    for s in c.commands {
+        let path: Vec<str> = []
+        for p in parents { path.push(p.clone()) }
+        path.push(s.name.clone())
+        fish_lines(s, path, mut out)
+    }
+}
+
+/// The completion script for `shell`. `sh` means bash.
+pub fn completions(root: Command, shell: str) -> str {
+    let out: Vec<str> = []
+    if shell == "zsh" {
+        for l in ["#compdef aero", "###-begin-aero-completions-###", "#", "# Static completion script for Zsh", "#", "# Installation:", "#   aero --completions zsh > ~/.zsh/completions/_aero", "#   then add ~/.zsh/completions to your fpath", "#", ""] { out.push(l.clone()) }
+        zsh_function(root, [], mut out)
+        for l in ["# Handle both direct invocation and autoload", "if [[ \"$${zsh_eval_context[-1]}\" == \"loadautofunc\" ]]; then", "  _aero \"$$@\"", "else", "  compdef _aero aero", "fi", "###-end-aero-completions-###"] { out.push(l.clone()) }
+    } else if shell == "fish" {
+        for l in ["###-begin-aero-completions-###", "#", "# Static completion script for Fish", "#", "# Installation:", "#   aero --completions fish > ~/.config/fish/completions/aero.fish", "#", ""] { out.push(l.clone()) }
+        fish_lines(root, [], mut out)
+        out.push("")
+        out.push("###-end-aero-completions-###")
+    } else {
+        out.push(BASH_HEAD.clone())
+        bash_function(root, [], mut out)
+        out.push("complete -F _aero aero")
+        out.push("###-end-aero-completions-###")
+    }
+    join(out, "\n")
+}

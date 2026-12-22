@@ -1,0 +1,226 @@
+// Portions derived from the Python Sugar SDK, Copyright 2025 Velodrome Finance.
+// Modified by Francesco Oddo and BeeGreat contributors: TypeScript port, Blood port and subsequent changes.
+// Upstream portions are licensed under Apache-2.0. See ../LICENSE.Apache-2.0 and ../NOTICE.
+namespace aero
+
+pub const MAX_ABS_TICK: i64 = 887_272
+pub const QUOTER_STABLE_POOL_FILLER: i64 = 2_097_152
+pub const QUOTER_VOLATILE_POOL_FILLER: i64 = 4_194_304
+pub const NEW_SLIPSTREAM_FACTORY_BITMASK: i64 = 0x080000
+pub const OLD_SLIPSTREAM_FACTORY_BITMASK: i64 = 0x100000
+pub const XCHAIN_GAS_LIMIT_UPPERBOUND: u64 = 600_000
+
+/// Identifies a token in maps. The native currency shares its wrapped contract's address, so the
+/// flag keeps them apart.
+@derive(Copy, Eq, Hash)
+pub struct TokenKey { pub native: bool, pub address: Address }
+
+pub struct Token {
+    pub chain_id: u64
+    pub chain_name: str
+    pub symbol: str
+    /// The ERC-20 contract. For the native currency, its wrapped contract.
+    pub address: Address
+    pub native: bool = false
+    pub decimals: u64
+    pub listed: bool
+    pub emerging: bool
+}
+
+pub fn Token.key(t: Token) -> TokenKey { TokenKey { native: t.native, address: t.address } }
+
+/// The TypeScript SDK's `tokenAddress`: the symbol for the native currency, else the address.
+pub fn Token.id_text(t: Token) -> str { if t.native { t.symbol.clone() } else { t.address.text() } }
+
+/// Whether both tokens are the same contract, treating native and wrapped as equal.
+pub fn token_equals(a: Token, b: Token) -> bool { a.chain_id == b.chain_id && a.address == b.address }
+
+pub struct Price { pub token: Token, pub price: f64 }
+
+pub struct Amount {
+    pub token: Token
+    pub amount: uint.U256
+    pub price: f64
+    pub decimal: f64
+    pub in_stable: f64
+}
+
+pub struct SwapPool {
+    pub chain_id: u64
+    pub chain_name: str
+    pub lp: Address
+    pub kind: i64
+    pub token0: Address
+    pub token1: Address
+    pub factory: Address
+}
+
+pub fn SwapPool.is_cl(p: SwapPool) -> bool { p.kind > 0 }
+pub fn SwapPool.is_stable(p: SwapPool) -> bool { p.kind >= 0 && p.kind <= 50 }
+pub fn SwapPool.is_basic(p: SwapPool) -> bool { p.kind == 0 || p.kind == -1 }
+
+pub struct Pool {
+    pub chain_id: u64
+    pub chain_name: str
+    pub lp: Address
+    pub factory: Address
+    pub symbol: str
+    pub kind: i64
+    pub tick: i64 = 0
+    pub sqrt_ratio: uint.U256 = U256_ZERO
+    pub total_supply: uint.U256 = U256_ZERO
+    pub decimals: u64 = 0
+    pub token0: Token
+    pub reserve0: Option<Amount> = .None
+    pub token1: Token
+    pub reserve1: Option<Amount> = .None
+    pub token0_fees: Option<Amount> = .None
+    pub token1_fees: Option<Amount> = .None
+    pub pool_fee: uint.U256 = U256_ZERO
+    pub gauge: Address = ADDRESS_ZERO
+    pub gauge_alive: bool = false
+    pub gauge_total_supply: uint.U256 = U256_ZERO
+    pub emissions: Option<Amount> = .None
+    pub emissions_token: Option<Token> = .None
+    pub weekly_emissions: Option<Amount> = .None
+    pub nfpm: Address = ADDRESS_ZERO
+    pub alm: Address = ADDRESS_ZERO
+    pub tvl: f64 = 0.0
+    pub total_fees: f64 = 0.0
+    pub volume: f64 = 0.0
+    pub token0_volume: f64 = 0.0
+    pub token1_volume: f64 = 0.0
+    pub apr: f64 = 0.0
+}
+
+pub fn Pool.is_cl(p: Pool) -> bool { p.kind > 0 }
+pub fn Pool.is_stable(p: Pool) -> bool { p.kind == 0 }
+
+pub struct Epoch {
+    pub ts: u64
+    pub lp: Address
+    pub pool: Option<Pool>
+    pub votes: uint.U256
+    pub emissions: uint.U256
+    pub incentives: Vec<Amount>
+    pub fees: Vec<Amount>
+    pub total_fees: f64
+    pub total_incentives: f64
+}
+
+pub struct Position {
+    pub chain_id: u64
+    pub chain_name: str
+    pub id: uint.U256
+    pub pool: Pool
+    pub liquidity: uint.U256
+    pub staked: uint.U256
+    pub amount0: uint.U256
+    pub amount1: uint.U256
+    pub staked0: uint.U256
+    pub staked1: uint.U256
+    pub unstaked_earned0: uint.U256
+    pub unstaked_earned1: uint.U256
+    pub emissions_earned: uint.U256
+    pub tick_lower: i64
+    pub tick_upper: i64
+    pub sqrt_ratio_lower: uint.U256
+    pub sqrt_ratio_upper: uint.U256
+    pub alm: Address
+}
+
+pub fn Position.is_alm(p: Position) -> bool { !p.alm.is_zero() }
+pub fn Position.is_in_range(p: Position) -> bool {
+    p.pool.is_cl() && p.tick_lower <= p.pool.tick && p.pool.tick < p.tick_upper
+}
+
+@derive(Copy, Eq)
+pub enum VeNftState { Normal, Locked, Managed }
+
+@derive(Copy, Eq)
+pub struct VeNftVote { pub pool: Address, pub weight: uint.U256 }
+
+pub struct VeNft {
+    pub chain_id: u64
+    pub chain_name: str
+    pub id: uint.U256
+    pub owner: Address
+    pub decimals: u64
+    pub locked_amount: uint.U256
+    pub voting_power: uint.U256
+    pub governance_power: uint.U256
+    pub claimable_rebase: uint.U256
+    pub expires_at: u64
+    pub voted_at: u64
+    pub votes: Vec<VeNftVote>
+    pub governance_token: Address
+    pub permanent: bool
+    pub delegate_id: uint.U256
+    pub managed_id: uint.U256
+    pub state: VeNftState
+}
+
+@derive(Copy, Eq)
+pub struct VeNftContracts {
+    pub ve_sugar: Address
+    pub voter: Address
+    pub voting_escrow: Address
+    pub governance_token: Address
+    pub rewards_distributor: Address
+}
+
+@derive(Copy, Eq)
+pub struct VeNftReward {
+    pub ve_nft_id: uint.U256
+    pub pool: Address
+    pub amount: uint.U256
+    pub token: Address
+    pub fee_voting_reward: Address
+    pub incentive_voting_reward: Address
+}
+
+@derive(Copy, Eq)
+pub struct PoolRewardContracts {
+    pub gauge: Address
+    pub fee_voting_reward: Address
+    pub incentive_voting_reward: Address
+}
+
+pub struct Hop { pub pool: SwapPool, pub reversed: bool }
+
+pub fn Hop.token_in(h: Hop) -> Address { if h.reversed { h.pool.token1 } else { h.pool.token0 } }
+pub fn Hop.token_out(h: Hop) -> Address { if h.reversed { h.pool.token0 } else { h.pool.token1 } }
+
+pub struct Quote {
+    pub from_token: Token
+    pub to_token: Token
+    pub path: Vec<Hop>
+    pub amount_in: uint.U256
+    pub amount_out: uint.U256
+}
+
+pub struct DepositQuote {
+    pub pool: Pool
+    pub amount0: uint.U256
+    pub amount1: uint.U256
+    pub tick_lower: Option<i64> = .None
+    pub tick_upper: Option<i64> = .None
+    pub sqrt_price: uint.U256 = U256_ZERO
+}
+
+pub struct Withdrawal {
+    pub pool: Pool
+    pub liquidity: uint.U256
+    pub amount0: uint.U256
+    pub amount1: uint.U256
+    pub position_id: Option<uint.U256>
+    pub burn: bool
+}
+
+/// A transaction for a wallet to sign. This package's SDK layer never signs or sends one.
+pub struct Tx {
+    pub from: Address
+    pub to: Address
+    pub data: Vec<u8>
+    pub value: uint.U256
+}

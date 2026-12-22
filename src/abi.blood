@@ -1,0 +1,180 @@
+namespace aero
+
+/// One ABI argument. Its shape decides the encoding, so no type strings are parsed at run time.
+pub enum Val {
+    U(uint.U256)
+    A(Address)
+    B(bool)
+    W([u8; 32])
+    Bytes(Vec<u8>)
+    Tuple(Vec<Val>)
+    Array(Vec<Val>)
+}
+
+pub fn n(v: u64) -> Val { .U(uint.U256.from_u64(v)) }
+pub fn int(v: i64) -> Val { .U(signed_word(v)) }
+
+pub fn addresses(list: [Address]) -> Val {
+    let out: Vec<Val> = []
+    for a in list { out.push(.A(a)) }
+    .Array(move out)
+}
+
+pub fn numbers(list: [uint.U256]) -> Val {
+    let out: Vec<Val> = []
+    for x in list { out.push(.U(x)) }
+    .Array(move out)
+}
+
+pub fn bytes_array(list: [Vec<u8>]) -> Val {
+    let out: Vec<Val> = []
+    for x in list { out.push(.Bytes(x.clone())) }
+    .Array(move out)
+}
+
+priv fn is_dynamic(v: Val) -> bool {
+    match v {
+        .U(_) | .A(_) | .B(_) | .W(_) => false
+        .Bytes(_) | .Array(_) => true
+        .Tuple(items) => {
+            for item in items { if is_dynamic(item) { return true } }
+            false
+        }
+    }
+}
+
+priv fn head_size(v: Val) -> u64 {
+    if is_dynamic(v) { return 32 }
+    match v {
+        .Tuple(items) => {
+            let total: u64 = 0
+            for item in items { total += head_size(item) }
+            total
+        }
+        _ => 32
+    }
+}
+
+priv fn push_word(mut out: std.bytes.Bytes, x: uint.U256) {
+    let word = x.to_be_bytes()
+    out.push_bytes(word)
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_bytes(data)
+    let rest = data.len() % 32
+    if rest != 0 { for _ in rest..32 { out.push_byte(0) } }
+}
+
+priv fn push_sequence(mut out: std.bytes.Bytes, items: [Val]) {
+    let head: u64 = 0
+    for item in items { head += head_size(item) }
+    let tail = std.bytes.Bytes.new()
+    for item in items {
+        if is_dynamic(item) {
+            push_word(mut out, u(head + tail.len()))
+            push_val(mut tail, item)
+        } else {
+            push_val(mut out, item)
+        }
+    }
+    out.push_bytes(tail)
+}
+
+priv fn push_val(mut out: std.bytes.Bytes, v: Val) {
+    match v {
+        .U(x) => push_word(mut out, x)
+        .A(a) => { let w = a.word(); out.push_bytes(w) }
+        .B(b) => push_word(mut out, u(if b { 1 } else { 0 }))
+        .W(w) => out.push_bytes(w)
+        .Bytes(data) => {
+            push_word(mut out, u(data.len()))
+            push_padded(mut out, data)
+        }
+        .Tuple(items) => push_sequence(mut out, items)
+        .Array(items) => {
+            push_word(mut out, u(items.len()))
+            push_sequence(mut out, items)
+        }
+    }
+}
+
+/// `abi.encode(args...)`.
+pub fn encode(args: [Val]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_sequence(mut out, args)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Calldata for `signature`, such as `"approve(address,uint256)"`.
+pub fn calldata(signature: str, args: [Val]) -> Vec<u8> {
+    let digest = std.crypto.keccak256(std.bytes.of_str(signature))
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(digest[0..4])
+    push_sequence(mut out, args)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads ABI words from call results. Offsets are absolute byte positions in `data`.
+priv fn short() -> Error { bad("ABI data is shorter than its type") }
+
+pub fn word_at(data: [u8], at: u64) -> uint.U256 fails { Error } {
+    if at + 32 > data.len() { fail short() }
+    try { uint.U256.from_be_slice_exact(data[at..(at + 32)])? } catch { std.Malformed { .. } => fail short() }
+}
+
+pub fn u64_at(data: [u8], at: u64) -> u64 fails { Error } {
+    let w = word_at(data, at)?
+    try { w.to_u64_checked()? } catch { std.Overflow {} => fail bad("ABI number is out of range") }
+}
+
+/// A signed integer of at most 64 bits.
+pub fn i64_at(data: [u8], at: u64) -> i64 fails { Error } { word_at(data, at)?.low_u64().to_i64() }
+
+pub fn bool_at(data: [u8], at: u64) -> bool fails { Error } { !word_at(data, at)?.is_zero() }
+
+pub fn address_at(data: [u8], at: u64) -> Address fails { Error } {
+    if at + 32 > data.len() { fail short() }
+    let out = ADDRESS_ZERO
+    for i in 0..20 { out.b[i] = data[at + 12 + i] }
+    out
+}
+
+/// The absolute position a relative offset word at `at` points to.
+pub fn offset_at(data: [u8], base: u64, at: u64) -> u64 fails { Error } {
+    let o = u64_at(data, at)?
+    if o > data.len() { fail short() }
+    base + o
+}
+
+pub fn bytes_at(data: [u8], at: u64) -> Vec<u8> fails { Error } {
+    let len = u64_at(data, at)?
+    if len > data.len() || at + 32 + len > data.len() { fail short() }
+    let out = Vec.with_capacity<u8>(len)
+    for b in data[(at + 32)..(at + 32 + len)] { out.push(b) }
+    out
+}
+
+/// A string as viem reads it: leading zero bytes dropped, invalid UTF-8 replaced.
+pub fn text_at(data: [u8], at: u64) -> str fails { Error } {
+    let raw = bytes_at(data, at)?
+    if raw.is_empty() { return "" }
+    let from: u64 = 0
+    while from + 1 < raw.len() && raw[from] == 0 { from += 1 }
+    if raw.len() >= from + 3 && raw[from] == 0xef && raw[from + 1] == 0xbb && raw[from + 2] == 0xbf { from += 3 }
+    std.text.from_utf8_lossy(raw.view_of()[from..raw.len()])
+}
+
+/// Absolute positions of the elements of the dynamic array at `at`. `size` is the byte size of a
+/// static element, or 0 when elements are dynamic.
+pub fn array_at(data: [u8], at: u64, size: u64) -> Vec<u64> fails { Error } {
+    let len = u64_at(data, at)?
+    let base = at + 32
+    let step: u64 = if size == 0 { 32 } else { size }
+    if len > data.len() / step { fail short() }
+    let out = Vec.with_capacity<u64>(len)
+    for i in 0..len {
+        out.push(if size == 0 { offset_at(data, base, base + i * 32)? } else { base + i * step })
+    }
+    out
+}

@@ -1,0 +1,317 @@
+// Portions derived from the Python Sugar SDK, Copyright 2025 Velodrome Finance.
+// Modified by Francesco Oddo and BeeGreat contributors: TypeScript port, Blood port and subsequent changes.
+// Upstream portions are licensed under Apache-2.0. See ../LICENSE.Apache-2.0 and ../NOTICE.
+namespace aero
+
+/// JavaScript's `x ** y`. Small whole exponents multiply repeatedly, as JavaScriptCore does.
+pub fn js_pow(x: f64, y: f64) -> f64 {
+    if y >= 0.0 && y <= 1000.0 && std.f64.floor(y) == y {
+        let result = 1.0
+        let base = x
+        let e = y.to_u64()
+        while e != 0 {
+            if e & 1 == 1 { result *= base }
+            base *= base
+            e = e >> 1
+        }
+        return result
+    }
+    std.f64.pow(x, y)
+}
+
+/// The least amount to accept: `amount * (1 - slippage)`, rounded up.
+pub fn apply_slippage(amount: uint.U256, slippage: f64) -> uint.U256 fails { Error } {
+    if !slippage.is_finite() || slippage < 0.0 || slippage >= 1.0 { fail bad("slippage must be at least 0 and less than 1 (0.01 = 1%)") }
+    let keep = u(js_round((1.0 - slippage) * 1_000_000_000.0).to_u64())
+    let wide = amount.mul_add_wide(keep, u(999_999_999))
+    try { wide.div_rem_u256(u(1_000_000_000))?.0 } catch {
+        std.DivByZero {} => U256_ZERO
+        std.Overflow {} => uint.U256.MAX
+    }
+}
+
+/// Unix seconds `minutes` from now.
+pub fn future_timestamp(minutes: f64) -> u64 needs { std.sys.Clock } fails { Error } {
+    if !minutes.is_finite() || minutes <= 0.0 { fail bad("deadline minutes must be positive") }
+    let ms = std.sys.Clock.wall().ns / 1_000_000
+    std.f64.floor(ms.to_f64() / 1000.0 + minutes * 60.0).to_u64()
+}
+
+pub fn price_to_tick(price: f64, decimals0: u64, decimals1: u64) -> i64 fails { Error } {
+    if !price.is_finite() || price <= 0.0 { fail bad("price must be positive") }
+    let shift = decimals1.to_f64() - decimals0.to_f64()
+    std.f64.floor(std.f64.ln(price * js_pow(10.0, shift)) / std.f64.ln(1.0001)).to_i64()
+}
+
+pub fn tick_to_price(tick: i64, decimals0: u64, decimals1: u64) -> f64 {
+    js_pow(1.0001, tick.to_f64()) / js_pow(10.0, decimals1.to_f64() - decimals0.to_f64())
+}
+
+/// The nearest usable tick. Exact halves go to the even multiple.
+pub fn nearest_tick(tick: i64, spacing: i64) -> i64 fails { Error } {
+    if spacing <= 0 { fail bad("tick spacing must be positive") }
+    let scaled = tick.to_f64() / spacing.to_f64()
+    let floor = std.f64.floor(scaled)
+    let low = floor.to_i64()
+    let nearest = if scaled - floor == 0.5 { if low % 2 == 0 { low } else { low + 1 } } else { js_round(scaled).to_i64() }
+    let rounded = nearest * spacing
+    let most = MAX_ABS_TICK / spacing * spacing
+    std.num.max(0 - most, std.num.min(most, rounded))
+}
+
+/// A whole non-negative `f64` as an integer, exactly.
+priv fn f64_to_u256(x: f64) -> uint.U256 {
+    let bits = x.to_bits()
+    let exponent = (bits >> 52) & 0x7ff
+    let mantissa = (bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000
+    if exponent < 1023 { return U256_ZERO }
+    if exponent >= 1075 { u(mantissa).shl(exponent - 1075) } else { u(mantissa >> (1075 - exponent)) }
+}
+
+pub fn sqrt_ratio_from_price(price: f64, decimals0: u64, decimals1: u64) -> uint.U256 fails { Error } {
+    let adjusted = price * js_pow(10.0, decimals1.to_f64() - decimals0.to_f64())
+    if !adjusted.is_finite() || adjusted <= 0.0 { fail bad("price is outside the supported numeric range") }
+    f64_to_u256(std.f64.floor(std.f64.sqrt(adjusted) * 79228162514264337593543950336.0))
+}
+
+/// Packs a route for the quoter, or for the router when `for_swap` is set. Basic pools use a
+/// stable flag in router paths and a filler tick spacing in quoter paths.
+pub fn pack_path(path: [Hop], for_swap: bool, new_factory: Address, old_factory: Address) -> Vec<u8> fails { Error } {
+    if path.is_empty() { fail bad("route path cannot be empty") }
+    let basic = false
+    for h in path { if h.pool.is_basic() { basic = true } }
+    let flags = for_swap && basic
+    let out = std.bytes.Bytes.new()
+    let first = path[0].token_in()
+    out.push_bytes(first.b)
+    for h in path {
+        let kind = h.pool.kind
+        let filler = if kind == 0 { QUOTER_STABLE_POOL_FILLER } else if kind == -1 { QUOTER_VOLATILE_POOL_FILLER } else { kind }
+        if kind > 0 && !h.pool.factory.is_zero() {
+            if h.pool.factory == new_factory { filler = filler | NEW_SLIPSTREAM_FACTORY_BITMASK }
+            else if h.pool.factory == old_factory { filler = filler | OLD_SLIPSTREAM_FACTORY_BITMASK }
+        }
+        if flags {
+            out.push_byte(if filler == QUOTER_STABLE_POOL_FILLER { 1 } else { 0 })
+        } else {
+            let word = filler.to_u64()
+            out.push_byte((word >> 16).to_u8())
+            out.push_byte((word >> 8).to_u8())
+            out.push_byte(word.to_u8())
+        }
+        let next = h.token_out()
+        out.push_bytes(next.b)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy)
+priv struct Step { pool: u64, reversed: bool }
+
+priv struct Search {
+    edges: Map<Address, Vec<u64>>
+    results: Vec<Vec<Step>> = []
+    visits: u64 = 0
+    budget: u64
+    max_paths: u64
+    target: Address
+    path: Vec<Step> = []
+    seen: Vec<Address> = []
+}
+
+priv fn visit(mut s: Search, pools: [SwapPool], current: Address, depth: u64) {
+    if s.path.len() >= depth { return }
+    let edges = s.edges.lookup(current) ?? []
+    for i in edges {
+        if s.results.len() >= s.max_paths { return }
+        s.visits += 1
+        if s.visits > s.budget { return }
+        let reversed = pools[i].token1 == current
+        let next = if reversed { pools[i].token0 } else { pools[i].token1 }
+        if s.seen.contains(next) { continue }
+        s.path.push(Step { pool: i, reversed })
+        if next == s.target {
+            if s.path.len() == depth { s.results.push(s.path.clone()) }
+        } else if s.path.len() < depth {
+            s.seen.push(next)
+            visit(mut s, pools, next, depth)
+            s.seen.truncate(s.seen.len() - 1)
+        }
+        s.path.truncate(s.path.len() - 1)
+    }
+}
+
+/// Every route of up to `cutoff` hops between two tokens, shortest first, up to `max_paths`.
+pub fn find_all_paths(pools: [SwapPool], start: Address, end: Address, cutoff: u64, max_paths: u64) -> Vec<Vec<Hop>> fails { Error } {
+    if max_paths < 1 || cutoff < 1 || cutoff > 3 { fail bad("Invalid route search budget") }
+    let edges: Map<Address, Vec<u64>> = Map.new()
+    for i in 0..pools.len() {
+        edges.push_entry(pools[i].token0, i)
+        edges.push_entry(pools[i].token1, i)
+    }
+    let s = Search { edges, budget: std.num.min(1_000_000, max_paths * 64), max_paths, target: end }
+    for depth in 1..=cutoff {
+        if s.results.len() >= max_paths || s.visits >= s.budget { break }
+        s.path.clear()
+        s.seen.clear()
+        s.seen.push(start)
+        visit(mut s, pools, start, depth)
+    }
+    let out: Vec<Vec<Hop>> = []
+    for steps in s.results {
+        out.push([Hop { pool: pools[x.pool].clone(), reversed: x.reversed } for x in steps])
+    }
+    out
+}
+
+/// Pools whose tokens are both route ends or vetted connectors.
+pub fn filter_pools_for_swap(s: ChainSettings, pools: [SwapPool], from: Token, to: Token) -> Vec<SwapPool> {
+    let allowed: Set<Address> = Set.new()
+    for a in s.connector_tokens { allowed.insert(a) }
+    allowed.insert(from.address)
+    allowed.insert(to.address)
+    let out: Vec<SwapPool> = []
+    for p in pools { if allowed.contains(p.token0) && allowed.contains(p.token1) { out.push(p.clone()) } }
+    out
+}
+
+priv fn path_limit(s: ChainSettings) -> u64 fails { Error } {
+    let limit = whole(s.quote_max_paths) ?? 0
+    if limit == 0 { fail bad("quoteMaxPaths must be a positive safe integer") }
+    limit
+}
+
+/// Candidate routes through vetted connectors only: an unvetted token in the middle can quote well
+/// and then fail to transfer.
+pub fn get_paths_for_quote(s: ChainSettings, from: Token, to: Token, pools: [SwapPool]) -> Vec<Vec<Hop>> fails { Error } {
+    let eligible: Vec<SwapPool> = []
+    for p in filter_pools_for_swap(s, pools, from, to) {
+        let blocked = false
+        for a in [p.token0, p.token1] {
+            if a != from.address && a != to.address && s.excluded_tokens.contains(a) { blocked = true }
+        }
+        if !blocked { eligible.push(p.clone()) }
+    }
+    find_all_paths(eligible, from.address, to.address, 3, path_limit(s)?)?
+}
+
+priv fn quote_calldata(encoded: [u8], amount: uint.U256) -> Vec<u8> {
+    let path = Vec.with_capacity<u8>(encoded.len())
+    for b in encoded { path.push(b) }
+    calldata("quoteExactInput(bytes,uint256)", [.Bytes(move path), .U(amount)])
+}
+
+/// Quotes `paths` through Multicall3, then one by one where that didn't answer. Entry `i` is the
+/// output for `paths[i]`, or `None` when the path can't trade.
+priv fn quote_paths(c: Client, paths: [Vec<Hop>], amount: uint.U256) -> Vec<Option<uint.U256>> needs { Rpc, std.sys.Clock } fails { Error } {
+    let outputs: Vec<Option<uint.U256>> = []
+    let calls: Vec<Vec<u8>> = []
+    for path in paths {
+        outputs.push(.None)
+        calls.push(quote_calldata(pack_path(path, false, c.settings.slipstream_factory, c.settings.old_slipstream_factory)?, amount))
+    }
+    if paths.is_empty() { return outputs }
+    let multicall = Address.parse(MULTICALL3)?
+    let batch_size = std.num.max(1, c.settings.quote_batch_size.to_u64())
+    // Each group of quotes becomes one aggregate3 call per kilobyte of calldata.
+    let chunks: Vec<(u64, u64)> = []
+    let widest: u64 = 1
+    let from: u64 = 0
+    while from < calls.len() {
+        let end = std.num.min(from + batch_size, calls.len())
+        let before = chunks.len()
+        let start = from
+        let size: u64 = 0
+        for i in from..end {
+            size += calls[i].len()
+            if size > 1024 && i > start {
+                chunks.push((start, i))
+                start = i
+                size = calls[i].len()
+            }
+        }
+        chunks.push((start, end))
+        widest = std.num.max(widest, chunks.len() - before)
+        from = end
+    }
+    let bodies: Vec<str> = []
+    for range in chunks {
+        let items: Vec<Val> = []
+        for i in range.0..range.1 { items.push(.Tuple([.A(c.settings.quoter), .B(true), .Bytes(calls[i].clone())])) }
+        bodies.push(eth_call_body(multicall, calldata("aggregate3((address,bool,bytes)[])", [.Array(move items)])))
+    }
+    let deadline = c.policy.deadline("quoteExactInput")
+    let in_flight = concurrency(c)? * widest
+    let results = read_batch(c.policy, c.settings.rpc_url, ["quoteExactInput.multicall"], bodies, in_flight, mut deadline, true)?
+    let direct: Vec<u64> = []
+    for k in 0..chunks.len() {
+        let range = chunks[k]
+        let data: Vec<u8> = match results[k] { .Value(reply) => reply.data() ?? [], .Refused { .. } => [] }
+        let items: Vec<u64> = if data.is_empty() { [] } else { array_at(data, offset_at(data, 0, 0)?, 0) ?? [] }
+        for i in range.0..range.1 {
+            if i - range.0 >= items.len() { direct.push(i); continue }
+            let at = items[i - range.0]
+            if !(bool_at(data, at)?) { continue }
+            let answer = bytes_at(data, offset_at(data, at, at + 32)?)?
+            if (try word_at(answer, 0)).ok() is .Some(amount_out) { outputs[i] = .Some(amount_out) } else { direct.push(i) }
+        }
+    }
+    if !direct.is_empty() {
+        let singles = [eth_call_body(c.settings.quoter, calls[i]) for i in direct]
+        let answers = read_batch(c.policy, c.settings.rpc_url, ["quoteExactInput.direct"], singles, concurrency(c)?, mut deadline, true)?
+        for k in 0..direct.len() {
+            let data: Vec<u8> = match answers[k] { .Value(reply) => reply.data() ?? [], .Refused { .. } => [] }
+            if (try word_at(data, 0)).ok() is .Some(amount_out) { outputs[direct[k]] = .Some(amount_out) }
+        }
+    }
+    outputs
+}
+
+/// The best quote for swapping `amount`, or `None` when no route trades.
+pub fn Client.get_quote(mut c: Client, from: Token, to: Token, amount: uint.U256) -> Option<Quote> needs { Rpc, std.sys.Clock } fails { Error } {
+    c.get_quote_below(from, to, amount, .None)?
+}
+
+/// Like `get_quote`, but ignores routes that return `ceiling` or more output tokens.
+pub fn Client.get_quote_below(mut c: Client, from: Token, to: Token, amount: uint.U256, ceiling: Option<f64>) -> Option<Quote> needs { Rpc, std.sys.Clock } fails { Error } {
+    if from.chain_id != c.settings.chain_id || to.chain_id != c.settings.chain_id { fail bad("Quote tokens must belong to the client chain") }
+    if amount.is_zero() { fail bad("Swap amount must be positive") }
+    load_swap_pools(mut c)?
+    let paths: Vec<Vec<Hop>> = if c.swap_pools is .Some(pools) { get_paths_for_quote(c.settings, from, to, pools)? } else { [] }
+    let outputs = quote_paths(c, paths, amount)?
+    let oracle_ceiling: Option<f64> = .None
+    if from.listed && to.listed {
+        let prices = c.get_prices([from.clone(), to.clone()]) ?? []
+        if price_of(prices, from) is .Some(from_price) {
+            if price_of(prices, to) is .Some(to_price) {
+                oracle_ceiling = .Some(2.0 * units_to_f64(amount, from.decimals) * from_price / to_price)
+            }
+        }
+    }
+    // Far more output than the oracle expects is a sign of a trap, not of a good price.
+    let valid: Vec<u64> = []
+    let best: Option<uint.U256> = .None
+    for i in 0..outputs.len() {
+        let .Some(out) = outputs[i] else { continue }
+        if out.is_zero() { continue }
+        let decimal = units_to_f64(out, to.decimals)
+        if ceiling is .Some(limit) { if !(decimal < limit) { continue } }
+        if oracle_ceiling is .Some(limit) { if limit.is_finite() && !(decimal < limit) { continue } }
+        valid.push(i)
+        if best is .Some(b) { if out.gt(b) { best = .Some(out) } } else { best = .Some(out) }
+    }
+    let .Some(top) = best else { return .None }
+    let floor = apply_slippage(top, c.settings.swap_slippage)?
+    // Among routes within the slippage tolerance of the best, take the shortest.
+    let chosen: Option<u64> = .None
+    for i in valid {
+        let out = outputs[i] ?? U256_ZERO
+        if out.lt(floor) { continue }
+        let better = if chosen is .Some(k) {
+            paths[i].len() < paths[k].len() || (paths[i].len() == paths[k].len() && out.gt(outputs[k] ?? U256_ZERO))
+        } else { true }
+        if better { chosen = .Some(i) }
+    }
+    let .Some(k) = chosen else { return .None }
+    .Some(Quote { from_token: from.clone(), to_token: to.clone(), path: paths[k].clone(), amount_in: amount, amount_out: outputs[k] ?? U256_ZERO })
+}

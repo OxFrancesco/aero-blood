@@ -1,0 +1,164 @@
+// Portions derived from the Python Sugar SDK, Copyright 2025 Velodrome Finance.
+// Modified by Francesco Oddo and BeeGreat contributors: TypeScript port, Blood port and subsequent changes.
+// Upstream portions are licensed under Apache-2.0. See ../LICENSE.Apache-2.0 and ../NOTICE.
+namespace aero
+
+/// A swap from a token on one chain to a token on another, through the bridge token.
+pub struct SuperswapQuote {
+    pub from_token: Token
+    pub to_token: Token
+    pub from_bridge_token: Token
+    pub to_bridge_token: Token
+    pub amount_in: uint.U256
+    pub origin_quote: Option<Quote> = .None
+    pub destination_quote: Option<Quote> = .None
+    pub bridged_amount: uint.U256
+    pub amount_out: uint.U256
+    pub is_bridge: bool
+}
+
+pub struct SuperswapResult {
+    pub transactions: Vec<Tx>
+    /// Set when a relayer must hand the destination calls to the bridge.
+    pub swap_data: Option<SuperSwapData> = .None
+}
+
+/// Hands a commitment's calls to the Hyperlane relay once the origin transaction is known.
+pub service SuperswapRelayer {
+    fn share_calls(data: SuperSwapData, commitment_tx: str) fails { Error };
+}
+
+pub const HYPERLANE_RELAYERS: [str; 2] = ["0x74Cae0ECC47B02Ed9B9D32E000Fd70B9417970C5", "0x09B96417602Ed6AC76651F7A8c4860E60e3aA6d0"]
+
+/// The JSON body the relay expects.
+pub fn relay_body(data: SuperSwapData, commitment_tx: str) -> str {
+    let j = Json.compact()
+    j.obj()
+    j.f_str("commitmentDispatchTx", commitment_tx)
+    j.f_int("originDomain", data.origin_domain.to_i64())
+    j.key("calls")
+    j.arr()
+    for c in data.calls {
+        j.obj()
+        j.f_str("to", hex(c.to))
+        j.f_big("value", c.value)
+        j.f_str("data", hex(c.data))
+        j.end_obj()
+    }
+    j.end_arr()
+    j.f_str("salt", hex(data.salt))
+    j.key("relayers")
+    j.arr()
+    for r in HYPERLANE_RELAYERS { j.addr(Address.parse(r) ?? ADDRESS_ZERO) }
+    j.end_arr()
+    j.end_obj()
+    j.text()
+}
+
+pub layer SuperswapRelayer.Http(move url: str): SuperswapRelayer needs { http.Client } {
+    fn share_calls(data: SuperSwapData, commitment_tx: str) fails { Error } {
+        let request = http.ClientRequest.post(url).with_json_body(relay_body(data, commitment_tx))
+        let response = try { http.Client.execute(request)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail bad("Hyperlane relay failed") }
+        if !response.is_ok() { fail bad("Hyperlane relay failed: ${response.status} ${response.text() ?? ""}") }
+    }
+}
+
+priv fn supports_superswap(name: str) -> bool { name == "OP" || name == "Lisk" || name == "Uni" }
+
+/// The Hyperlane domain of a chain. Optimism's message module stores the exceptions.
+pub fn get_domain(op: Client, chain_id: u64) -> u64 needs { Rpc, std.sys.Clock } fails { Error } {
+    let domain = op.read_word("domains", op.settings.message_module, "domains(uint256)", [n(chain_id)])?
+    if domain.is_zero() { chain_id } else { domain.low_u64() }
+}
+
+/// Cross-chain swaps between Optimism, Lisk and Unichain.
+pub struct Superswap {
+    /// Clients for the origin (with the account), the destination, and Optimism.
+    pub from: Client
+    pub to: Client
+    pub op: Client
+}
+
+pub fn Superswap.new(from_chain: u64, to_chain: u64, account: Option<Address>) -> Superswap needs { std.sys.Env } fails { Error } {
+    let from = Client.new(from_chain, account)?
+    let to = Client.new(to_chain, .None)?
+    if !supports_superswap(from.settings.chain_name) || !supports_superswap(to.settings.chain_name) {
+        fail bad("Superswap only supports OP, Lisk, Uni. Got ${from.settings.chain_name} -> ${to.settings.chain_name}")
+    }
+    Superswap { from, to, op: Client.new(10, .None)? }
+}
+
+pub fn create_superswap_quote(from_token: Token, to_token: Token, from_bridge: Token, to_bridge: Token, amount_in: uint.U256, origin: Option<Quote>, destination: Option<Quote>) -> SuperswapQuote fails { Error } {
+    let bridged = if token_equals(from_token, from_bridge) { amount_in }
+        else if origin is .Some(q) { q.amount_out }
+        else { fail bad("originQuote must be set when the origin token is not the bridge token") }
+    let is_bridge = token_equals(from_token, from_bridge) && token_equals(to_token, to_bridge)
+    let amount_out = if destination is .Some(q) { q.amount_out } else { bridged }
+    SuperswapQuote {
+        from_token: from_token.clone(), to_token: to_token.clone(), from_bridge_token: from_bridge.clone(), to_bridge_token: to_bridge.clone(),
+        amount_in, origin_quote: origin.clone(), destination_quote: destination.clone(), bridged_amount: bridged, amount_out, is_bridge,
+    }
+}
+
+pub fn Superswap.get_quote(mut s: Superswap, from_token: Token, to_token: Token, amount: uint.U256) -> Option<SuperswapQuote> needs { Rpc, std.sys.Clock } fails { Error } {
+    let from_bridge = s.from.get_bridge_token()?
+    let to_bridge = s.to.get_bridge_token()?
+    let origin: Option<Quote> = .None
+    if !token_equals(from_token, from_bridge) {
+        origin = s.from.get_quote(from_token, from_bridge, amount)?
+        if origin.is_none() { return .None }
+    }
+    let destination: Option<Quote> = .None
+    if !token_equals(to_token, to_bridge) {
+        let domain = get_domain(s.op, to_token.chain_id)?
+        let ica = s.from.get_remote_interchain_account(domain)?
+        let held = s.to.get_token_balance(to_bridge, .Some(ica))?
+        let bridged = (if origin is .Some(q) { q.amount_out } else { amount }).wrapping_add(held)
+        destination = s.to.get_quote(to_bridge, to_token, bridged)?
+        if destination.is_none() { return .None }
+    }
+    .Some(create_superswap_quote(from_token, to_token, from_bridge, to_bridge, amount, origin, destination)?)
+}
+
+/// Unsigned transactions for a cross-chain quote. `salt` must be new for every swap.
+pub fn Superswap.swap_from_quote(mut s: Superswap, quote: SuperswapQuote, slippage: Option<f64>, salt: [u8; 32]) -> SuperswapResult needs { Rpc, std.sys.Clock } fails { Error } {
+    let .Some(account) = s.from.account else { fail bad(if quote.is_bridge { "Cannot bridge without an account" } else { "Cannot superswap without an account" }) }
+    let destination_domain = get_domain(s.op, quote.to_token.chain_id)?
+    if quote.is_bridge {
+        return SuperswapResult { transactions: s.from.bridge(quote.from_token, quote.amount_in, destination_domain)? }
+    }
+    let origin_domain = get_domain(s.op, quote.from_token.chain_id)?
+    let ica = s.from.get_remote_interchain_account(destination_domain)?
+    let bridge_fee = s.from.get_bridge_fee(destination_domain)?
+    let xchain_fee = if token_equals(quote.to_token, quote.to_bridge_token) { U256_ZERO } else { s.from.get_xchain_fee(destination_domain)? }
+    let origin_hook = s.from.get_ica_hook()?
+    let tolerance = slippage ?? s.from.settings.swap_slippage
+    let data = build_super_swap_data(SuperSwapInput {
+        origin_amount: quote.amount_in, from_token: quote.from_token.clone(), to_token: quote.to_token.clone(),
+        from_bridge_token: quote.from_bridge_token.clone(), to_bridge_token: quote.to_bridge_token.clone(),
+        account, user_ica: ica, origin_domain, origin_bridge: s.from.settings.bridge, origin_hook,
+        origin_ica_router: s.from.settings.interchain_router, destination_ica_router: s.to.settings.interchain_router,
+        destination_router: s.to.settings.swapper, destination_domain, slippage: tolerance, swapper: s.to.settings.swapper,
+        new_factory: s.to.settings.slipstream_factory, old_factory: s.to.settings.old_slipstream_factory,
+        salt, bridge_fee, xchain_fee, destination_quote: quote.destination_quote.clone(),
+    })?
+    let router = s.from.settings.swapper
+    let plan = if quote.origin_quote is .Some(q) {
+        setup_planner(q, tolerance, router, router, s.from.settings.slipstream_factory, s.from.settings.old_slipstream_factory)?
+    } else { RoutePlan {} }
+    plan.append(data.plan)
+    let out: Vec<Tx> = []
+    // The router takes ERC-20 tokens through Permit2. A native input travels as value.
+    if !quote.from_token.native { permit2_approvals(mut s.from, quote.from_token.address, quote.amount_in, mut out)? }
+    let fees = bridge_fee.wrapping_add(xchain_fee)
+    out.push(Tx { from: account, to: router, data: plan.execute(), value: if quote.from_token.native { fees.wrapping_add(quote.amount_in) } else { fees } })
+    SuperswapResult { transactions: out, swap_data: if data.needs_relay { .Some(data) } else { .None } }
+}
+
+/// 32 random bytes.
+pub fn random_salt() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let bytes = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => fail bad("no random bytes available") }
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}

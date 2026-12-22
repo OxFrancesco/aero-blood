@@ -1,0 +1,613 @@
+// Portions derived from the Python Sugar SDK, Copyright 2025 Velodrome Finance.
+// Modified by Francesco Oddo and BeeGreat contributors: TypeScript port, Blood port and subsequent changes.
+// Upstream portions are licensed under Apache-2.0. See ../LICENSE.Apache-2.0 and ../NOTICE.
+namespace aero
+
+const CACHE_TTL_NS: u64 = 120_000_000_000
+const MAX_PAGES: u64 = 10_000
+
+priv struct Rate { rate: uint.U256, expires_ns: u64 }
+
+/// A read-only client for one chain, plus builders for unsigned transactions. It keeps the token
+/// list, pools and prices it has read, so later calls don't scan the chain again.
+pub struct Client {
+    pub settings: ChainSettings
+    /// The wallet that will sign. Transaction builders fail without one.
+    pub account: Option<Address> = .None
+    pub policy: RpcPolicy = RpcPolicy {}
+    /// Pool positions in the Sugar catalog, from an earlier run. Each is verified before use.
+    pub known_offsets: Map<Address, u64> = Map.new()
+    priv tokens: Option<Vec<Token>> = .None
+    priv raw_pools: Option<Vec<RawPool>> = .None
+    priv swap_pools: Option<Vec<SwapPool>> = .None
+    priv pools: Option<Vec<Pool>> = .None
+    priv rates: Map<TokenKey, Rate> = Map.new()
+    priv pool_count: Option<u64> = .None
+    priv permit2: Option<Address> = .None
+    priv ve_contracts: Option<VeNftContracts> = .None
+    /// Pools per page of the last full scan, and how many each page returned.
+    priv page_limit: u64 = 0
+    priv page_counts: Vec<u64> = []
+    priv loaded_ns: u64 = 0
+}
+
+pub fn Client.new(chain_id: u64, account: Option<Address>) -> Client needs { std.sys.Env } fails { Error } {
+    Client { settings: get_chain_settings(chain_id)?, account }
+}
+
+pub fn Client.with_settings(move settings: ChainSettings, account: Option<Address>) -> Client { Client { settings, account } }
+
+/// Forgets everything read from the chain except immutable contract addresses.
+pub fn Client.invalidate(mut c: Client) {
+    c.tokens = .None
+    c.raw_pools = .None
+    c.swap_pools = .None
+    c.pools = .None
+    c.rates = Map.new()
+    c.pool_count = .None
+}
+
+pub fn Client.signer(c: Client) -> Address fails { Error } {
+    let .Some(a) = c.account else { fail bad("This operation requires an account address") }
+    a
+}
+
+/// Drops cached scans older than two minutes.
+priv fn expire(mut c: Client) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if c.loaded_ns != 0 && now > c.loaded_ns + CACHE_TTL_NS {
+        c.invalidate()
+        c.loaded_ns = 0
+    }
+    if c.loaded_ns == 0 { c.loaded_ns = now }
+}
+
+priv fn whole(value: f64) -> Option<u64> {
+    if !value.is_finite() || value < 0.0 || value > 9007199254740991.0 || std.f64.floor(value) != value { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn concurrency(c: Client) -> u64 fails { Error } {
+    if whole(c.settings.request_concurrency) is .Some(v) { if v > 0 { return v } }
+    fail bad("requestConcurrency must be a positive integer")
+}
+
+/// One contract read in a group. `name` labels its errors.
+pub struct Read { pub name: str, pub to: Address, pub data: Vec<u8> }
+
+pub fn read_of(name: str, to: Address, signature: str, args: [Val]) -> Read {
+    Read { name: name.clone(), to, data: calldata(signature, args) }
+}
+
+/// Runs reads together and returns their ABI-encoded results in order.
+pub fn Client.read_all(c: Client, reads: [Read]) -> Vec<Vec<u8>> needs { Rpc, std.sys.Clock } fails { Error } {
+    let names: Vec<str> = []
+    let bodies: Vec<str> = []
+    for r in reads {
+        names.push(r.name.clone())
+        bodies.push(eth_call_body(r.to, r.data))
+    }
+    if reads.is_empty() { return [] }
+    let deadline = c.policy.deadline(names[0])
+    collect(read_batch(c.policy, c.settings.rpc_url, names, bodies, reads.len(), mut deadline, false)?, names)?
+}
+
+priv fn collect(move results: Vec<ReadResult>, names: [str]) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    for i in 0..results.len() {
+        let name: view str = if names.len() == 1 { names[0] } else { names[i] }
+        let data: Vec<u8> = match results[i] {
+            .Value(reply) => reply.data() ?? []
+            .Refused { .. } => []
+        }
+        // viem treats an empty result as a failed read.
+        if data.is_empty() { fail rpc_error(.ReadFailed, name, false, 1) }
+        out.push(move data)
+    }
+    out
+}
+
+pub fn Client.read(c: Client, name: str, to: Address, signature: str, args: [Val]) -> Vec<u8> needs { Rpc, std.sys.Clock } fails { Error } {
+    let all = c.read_all([read_of(name, to, signature, args)])?
+    all.pop() ?? []
+}
+
+pub fn Client.read_word(c: Client, name: str, to: Address, signature: str, args: [Val]) -> uint.U256 needs { Rpc, std.sys.Clock } fails { Error } {
+    word_at(c.read(name, to, signature, args)?, 0)?
+}
+
+pub fn Client.read_address(c: Client, name: str, to: Address, signature: str, args: [Val]) -> Address needs { Rpc, std.sys.Clock } fails { Error } {
+    address_at(c.read(name, to, signature, args)?, 0)?
+}
+
+// Pagination
+
+/// How many pools one page of a full scan holds.
+pub fn Client.page_size(c: Client, pool_count: u64) -> u64 fails { Error } {
+    let message = "Sugar pagination settings must be positive safe integers"
+    let least = whole(c.settings.pool_page_min) ?? 0
+    let most = whole(c.settings.pool_page_max) ?? 0
+    let calls = whole(c.settings.pool_page_target_calls) ?? 0
+    if least == 0 || most == 0 || calls == 0 { fail bad(message) }
+    if least > most { fail bad("Sugar pagination minimum cannot exceed maximum") }
+    std.num.max(least, std.num.min(pool_count / calls, most))
+}
+
+pub fn Client.get_pool_count(mut c: Client) -> u64 needs { Rpc, std.sys.Clock } fails { Error } {
+    let deadline = c.policy.deadline("count")
+    pool_count_within(mut c, mut deadline)?
+}
+
+priv fn pool_count_within(mut c: Client, mut deadline: Deadline) -> u64 needs { Rpc, std.sys.Clock } fails { Error } {
+    if c.pool_count is .Some(known) { return known }
+    let body = eth_call_body(c.settings.sugar, calldata("count()", []))
+    let data = collect(read_batch(c.policy, c.settings.rpc_url, ["count"], [body], 1, mut deadline, false)?, ["count"])?
+    let count = u64_at(data[0], 0)?
+    c.pool_count = .Some(count)
+    count
+}
+
+/// Reads every page of a scan over the pool catalog. `page_limit` of 0 picks the page size.
+priv fn paginate(mut c: Client, name: str, to: Address, page_limit: u64, page: (u64, u64) -> Vec<u8>) -> Vec<Vec<u8>>
+    needs { Rpc, std.sys.Clock } fails { Error }
+{
+    let deadline = c.policy.deadline(name)
+    let count = pool_count_within(mut c, mut deadline)?
+    let size = c.page_size(count)?
+    let limit = if page_limit == 0 { size } else { page_limit }
+    // Ten extra slots cover pools created during the scan.
+    let pages = (count + 10 + limit - 1) / limit
+    if pages > MAX_PAGES { fail bad("Sugar pagination allows at most $MAX_PAGES requests") }
+    let bodies: Vec<str> = []
+    for i in 0..pages { bodies.push(eth_call_body(to, page(limit, i * limit))) }
+    collect(read_batch(c.policy, c.settings.rpc_url, [name.clone()], bodies, concurrency(c)?, mut deadline, false)?, [name.clone()])?
+}
+
+// Tokens
+
+priv fn load_tokens(mut c: Client) needs { Rpc, std.sys.Clock } fails { Error } {
+    expire(mut c)
+    if c.tokens.is_some() { return }
+    let sugar = c.settings.sugar
+    let pages = paginate(mut c, "tokens", sugar, 0, { limit, offset =>
+        calldata("tokens(uint256,uint256,address,address[])", [n(limit), n(offset), .A(ADDRESS_ZERO), addresses([])])
+    })?
+    let list: Vec<Token> = []
+    for data in pages { decode_tokens(data, c.settings, mut list)? }
+    c.tokens = .Some(prepare_tokens(move list, c.settings))
+}
+
+/// The native token and every token in a pool, or only the listed ones.
+pub fn Client.get_all_tokens(mut c: Client, listed_only: bool) -> Vec<Token> needs { Rpc, std.sys.Clock } fails { Error } {
+    load_tokens(mut c)?
+    let out: Vec<Token> = []
+    if c.tokens is .Some(all) {
+        for i in 0..all.len() { if !listed_only || i == 0 || all[i].listed { out.push(all[i].clone()) } }
+    }
+    out
+}
+
+/// Finds a token by symbol or address.
+pub fn Client.get_token(mut c: Client, reference: str) -> Option<Token> needs { Rpc, std.sys.Clock } fails { Error } {
+    load_tokens(mut c)?
+    if c.tokens is .Some(all) { find_token(all, reference)? } else { .None }
+}
+
+pub fn Client.get_bridge_token(mut c: Client) -> Token needs { Rpc, std.sys.Clock } fails { Error } {
+    let all = c.get_all_tokens(false)?
+    bridge_token(all, c.settings)?
+}
+
+pub fn Client.balance_of(c: Client, token: Address, owner: Address) -> uint.U256 needs { Rpc, std.sys.Clock } fails { Error } {
+    c.read_word("balanceOf", token, "balanceOf(address)", [.A(owner)])?
+}
+
+pub fn Client.native_balance(c: Client, owner: Address) -> uint.U256 needs { Rpc, std.sys.Clock } fails { Error } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBalance\",\"params\":[\"${owner.text()}\",\"latest\"]}"
+    let deadline = c.policy.deadline("getBalance")
+    let results = read_batch(c.policy, c.settings.rpc_url, ["getBalance"], [body], 1, mut deadline, false)?
+    let text = match results[0] { .Value(reply) => reply.text(), .Refused { .. } => "" }
+    try { uint.U256.parse_hex(text)? } catch {
+        std.Malformed { .. } => fail rpc_error(.ReadFailed, "getBalance", false, 1)
+        std.Overflow {} => fail rpc_error(.ReadFailed, "getBalance", false, 1)
+    }
+}
+
+pub fn Client.get_token_balance(c: Client, token: Token, owner: Option<Address>) -> uint.U256 needs { Rpc, std.sys.Clock } fails { Error } {
+    let .Some(who) = owner else { fail bad("Owner address is required to get token balance") }
+    if token.native { c.native_balance(who)? } else { c.balance_of(token.address, who)? }
+}
+
+/// The bridge-token balance of a user's interchain account.
+pub fn Client.get_user_ica_balance(c: Client, ica: Address) -> uint.U256 needs { Rpc, std.sys.Clock } fails { Error } {
+    c.balance_of(c.settings.bridge_token, ica)?
+}
+
+/// Tokens for `list`, read directly instead of from the full catalog.
+priv fn tokens_by_address(c: Client, list: [Address]) -> Vec<Token> needs { Rpc, std.sys.Clock } fails { Error } {
+    let data = c.read("tokens", c.settings.sugar, "tokens(uint256,uint256,address,address[])",
+        [n(list.len()), n(0), .A(ADDRESS_ZERO), addresses(list)])?
+    let out: Vec<Token> = []
+    decode_tokens(data, c.settings, mut out)?
+    out
+}
+
+// Prices
+
+/// The tokens the oracle is asked about: native, listed or emerging, each once.
+pub fn get_price_request_tokens(tokens: [Token]) -> Vec<Token> {
+    let unique: Map<TokenKey, Token> = Map.new()
+    for t in tokens { if t.native || t.listed || t.emerging { unique.insert(t.key(), t.clone()) } }
+    unique.values()
+}
+
+/// Connector tokens the oracle may route through, ending with the stable token.
+pub fn Client.get_price_connectors(c: Client) -> Vec<Address> {
+    let out = c.settings.connector_tokens.clone()
+    if !out.contains(c.settings.stable_token) { out.push(c.settings.stable_token) }
+    out
+}
+
+/// Prices of `tokens` in the chain's stable token. Tokens without a positive price are left out.
+pub fn Client.get_prices(mut c: Client, tokens: [Token]) -> Vec<Price> needs { Rpc, std.sys.Clock } fails { Error } {
+    if tokens.is_empty() { return [] }
+    for t in tokens { if t.chain_id != c.settings.chain_id { fail bad("Price token chain does not match client chain") } }
+    let stable: Option<Token> = .None
+    for t in tokens { if !t.native && t.address == c.settings.stable_token { stable = .Some(t.clone()); break } }
+    if stable.is_none() {
+        for t in tokens_by_address(c, [c.settings.stable_token])? { if t.address == c.settings.stable_token { stable = .Some(t.clone()); break } }
+    }
+    let .Some(anchor) = stable else { fail bad("Stable pricing anchor is unavailable") }
+    let wanted: Vec<Token> = []
+    for t in tokens { wanted.push(t.clone()) }
+    if !c.settings.wrapped_native.is_zero() { wanted.push(native_token(c.settings)) }
+    wanted.push(anchor)
+    let request = get_price_request_tokens(wanted)
+    let now = std.sys.Clock.now()
+    let stale: Vec<Token> = []
+    for t in request {
+        let fresh = if c.rates.get_view(t.key()) is .Some(r) { r.expires_ns > now } else { false }
+        if !fresh { stale.push(t.clone()) }
+    }
+    if !stale.is_empty() {
+        let size = whole(c.settings.price_batch_size) ?? 0
+        if size == 0 { fail bad("chunk size must be positive") }
+        let connectors = c.get_price_connectors()
+        let threshold = whole(c.settings.price_threshold_filter) ?? 0
+        let bodies: Vec<str> = []
+        let from: u64 = 0
+        while from < stale.len() {
+            let batch: Vec<Address> = []
+            for i in from..std.num.min(from + size, stale.len()) { batch.push(stale[i].address) }
+            bodies.push(eth_call_body(c.settings.price_oracle, calldata(
+                "getManyRatesToEthWithCustomConnectors(address[],bool,address[],uint256)",
+                [addresses(batch), .B(false), addresses(connectors), n(threshold)])))
+            from += size
+        }
+        let name = "getManyRatesToEthWithCustomConnectors"
+        let deadline = c.policy.deadline(name)
+        let results = collect(read_batch(c.policy, c.settings.rpc_url, [name.clone()], bodies, concurrency(c)?, mut deadline, false)?, [name.clone()])?
+        let ttl = js_round(c.settings.pricing_cache_seconds * 1_000_000_000.0)
+        let expires_ns = std.sys.Clock.now() + ttl.to_u64()
+        for b in 0..results.len() {
+            let rates = array_at(results[b], offset_at(results[b], 0, 0)?, 32)?
+            for i in (b * size)..std.num.min((b + 1) * size, stale.len()) {
+                if i - b * size >= rates.len() { fail bad("Price oracle returned fewer rates than requested") }
+                c.rates.insert(stale[i].key(), Rate { rate: word_at(results[b], rates[i - b * size])?, expires_ns })
+            }
+        }
+    }
+    let rates: Vec<uint.U256> = []
+    for t in request { rates.push(if c.rates.get_view(t.key()) is .Some(r) { r.rate } else { U256_ZERO }) }
+    let asked: Set<TokenKey> = Set.new()
+    for t in tokens { asked.insert(t.key()) }
+    let out: Vec<Price> = []
+    for p in prepare_prices(request, rates, c.settings)? {
+        if asked.contains(p.token.key()) && p.price.is_finite() && p.price > 0.0 { out.push(p.clone()) }
+    }
+    out
+}
+
+/// The price of `token` in `prices`.
+pub fn price_of(prices: [Price], token: Token) -> Option<f64> {
+    for p in prices { if p.token.key() == token.key() { return .Some(p.price) } }
+    .None
+}
+
+// Pools
+
+priv fn load_raw_pools(mut c: Client) needs { Rpc, std.sys.Clock } fails { Error } {
+    expire(mut c)
+    if c.raw_pools.is_some() { return }
+    let sugar = c.settings.sugar
+    let pages = paginate(mut c, "all", sugar, 0, { limit, offset =>
+        calldata("all(uint256,uint256,uint256)", [n(limit), n(offset), n(0)])
+    })?
+    let list: Vec<RawPool> = []
+    let counts: Vec<u64> = []
+    for data in pages {
+        let before = list.len()
+        decode_raw_pools(data, mut list)?
+        counts.push(list.len() - before)
+    }
+    c.page_limit = c.page_size(c.pool_count ?? 0)?
+    c.page_counts = move counts
+    c.raw_pools = .Some(move list)
+}
+
+priv fn load_swap_pools(mut c: Client) needs { Rpc, std.sys.Clock } fails { Error } {
+    expire(mut c)
+    if c.swap_pools.is_some() { return }
+    let sugar = c.settings.sugar
+    let pages = paginate(mut c, "forSwaps", sugar, 0, { limit, offset =>
+        calldata("forSwaps(uint256,uint256)", [n(limit), n(offset)])
+    })?
+    let list: Vec<SwapPool> = []
+    for data in pages { decode_swap_pools(data, c.settings, mut list)? }
+    c.swap_pools = .Some(move list)
+}
+
+priv fn load_pools(mut c: Client) needs { Rpc, std.sys.Clock } fails { Error } {
+    if c.pools.is_some() { expire(mut c) }
+    if c.pools.is_some() { return }
+    load_raw_pools(mut c)?
+    let tokens = c.get_all_tokens(false)?
+    let prices = c.get_prices(tokens)?
+    let book = Book.new(tokens, prices)
+    let list: Vec<Pool> = []
+    if c.raw_pools is .Some(raw) {
+        for t in raw { if pool_from_raw(t, book, c.settings) is .Some(p) { list.push(p) } }
+    }
+    c.pools = .Some(move list)
+}
+
+/// Every pool with its tokens, reserves, fees, TVL and emissions.
+pub fn Client.get_pools(mut c: Client) -> Vec<Pool> needs { Rpc, std.sys.Clock } fails { Error } {
+    load_pools(mut c)?
+    c.pools.clone() ?? []
+}
+
+pub fn Client.get_raw_pools(mut c: Client) -> Vec<RawPool> needs { Rpc, std.sys.Clock } fails { Error } {
+    load_raw_pools(mut c)?
+    c.raw_pools.clone() ?? []
+}
+
+/// Every pool in the short form that routing uses.
+pub fn Client.get_pools_for_swaps(mut c: Client) -> Vec<SwapPool> needs { Rpc, std.sys.Clock } fails { Error } {
+    load_swap_pools(mut c)?
+    c.swap_pools.clone() ?? []
+}
+
+priv fn raw_pool_at(c: Client, offset: u64) -> Option<RawPool> needs { Rpc, std.sys.Clock } fails { Error } {
+    let data = c.read("all", c.settings.sugar, "all(uint256,uint256,uint256)", [n(1), n(offset), n(0)])?
+    let list: Vec<RawPool> = []
+    decode_raw_pools(data, mut list)?
+    list.get_cloned(0)
+}
+
+/// The catalog position of the pool at `index` of the scan. A page can hold fewer pools than it
+/// covers, so positions are counted from the start of its page.
+priv fn catalog_offset(c: Client, index: u64) -> u64 {
+    let left = index
+    for page in 0..c.page_counts.len() {
+        if left < c.page_counts[page] { return page * c.page_limit + left }
+        left -= c.page_counts[page]
+    }
+    index
+}
+
+/// A pool's record, and its position in the Sugar catalog when that could be verified.
+pub fn Client.locate_pool(mut c: Client, address: Address) -> Option<(Option<u64>, RawPool)> needs { Rpc, std.sys.Clock } fails { Error } {
+    if c.known_offsets.lookup(address) is .Some(offset) {
+        if raw_pool_at(c, offset)? is .Some(pool) { if pool.lp == address { return .Some((Option<u64>.Some(offset), pool)) } }
+        let _ = c.known_offsets.remove(address)
+    }
+    load_raw_pools(mut c)?
+    let found: Option<(u64, RawPool)> = .None
+    if c.raw_pools is .Some(raw) {
+        for i in 0..raw.len() { if raw[i].lp == address { found = .Some((i, raw[i])); break } }
+    }
+    let .Some(hit) = found else { return .None }
+    let offset = catalog_offset(c, hit.0)
+    if raw_pool_at(c, offset)? is .Some(pool) {
+        if pool.lp == address {
+            c.known_offsets.insert(address, offset)
+            return .Some((Option<u64>.Some(offset), pool))
+        }
+    }
+    .Some((Option<u64>.None, hit.1))
+}
+
+/// Hydrates raw pools with only the tokens they need.
+priv fn hydrate(mut c: Client, raw: [RawPool], first: Vec<Address>) -> Vec<Pool> needs { Rpc, std.sys.Clock } fails { Error } {
+    let tokens = prepare_tokens(tokens_by_address(c, first)?, c.settings)
+    let prices = c.get_prices(tokens)?
+    let book = Book.new(tokens, prices)
+    let out: Vec<Pool> = []
+    for t in raw { if pool_from_raw(t, book, c.settings) is .Some(p) { out.push(p) } }
+    out
+}
+
+priv fn add_unique(mut list: Vec<Address>, a: Address) { if !list.contains(a) { list.push(a) } }
+
+pub fn Client.get_pool_by_address(mut c: Client, address: Address) -> Option<Pool> needs { Rpc, std.sys.Clock } fails { Error } {
+    let .Some(found) = c.locate_pool(address)? else { return .None }
+    let raw = found.1
+    let needed: Vec<Address> = []
+    add_unique(mut needed, raw.token0)
+    add_unique(mut needed, raw.token1)
+    add_unique(mut needed, raw.emissions_token)
+    add_unique(mut needed, c.settings.stable_token)
+    hydrate(mut c, [raw], needed)?.get_cloned(0)
+}
+
+priv fn by_address(list: [Pool]) -> Map<Address, Pool> {
+    let out: Map<Address, Pool> = Map.new()
+    for p in list { out.insert(p.lp, p.clone()) }
+    out
+}
+
+/// Voting epochs of one pool, newest first.
+pub fn Client.get_pool_epochs(mut c: Client, lp: Address, offset: u64, limit: u64) -> Vec<Epoch> needs { Rpc, std.sys.Clock } fails { Error } {
+    load_pools(mut c)?
+    let tokens = c.get_all_tokens(false)?
+    let data = c.read("epochsByAddress", c.settings.sugar_rewards, "epochsByAddress(uint256,uint256,address)", [n(limit), n(offset), .A(lp)])?
+    let raw: Vec<RawEpoch> = []
+    decode_epochs(data, mut raw)?
+    let prices = c.get_prices(tokens)?
+    let book = Book.new(tokens, prices)
+    let pools: Map<Address, Pool> = Map.new()
+    if c.pools is .Some(all) { for p in all { if p.lp == lp { pools.insert(p.lp, p.clone()) } } }
+    [epoch_from_raw(e, pools, book) for e in raw]
+}
+
+/// The latest epoch of every pool that has one.
+pub fn Client.get_latest_pool_epochs(mut c: Client) -> Vec<Epoch> needs { Rpc, std.sys.Clock } fails { Error } {
+    let rewards = c.settings.sugar_rewards
+    let pages = paginate(mut c, "epochsLatest", rewards, 0, { limit, offset =>
+        calldata("epochsLatest(uint256,uint256)", [n(limit), n(offset)])
+    })?
+    let raw: Vec<RawEpoch> = []
+    for data in pages { decode_epochs(data, mut raw)? }
+    if raw.is_empty() { return [] }
+    let tokens = c.get_all_tokens(false)?
+    load_raw_pools(mut c)?
+    let with_epoch: Set<Address> = Set.new()
+    for e in raw { with_epoch.insert(e.lp) }
+    let raw_pools: Vec<RawPool> = []
+    if c.raw_pools is .Some(all) { for p in all { if with_epoch.contains(p.lp) { raw_pools.push(p) } } }
+    let needed: Set<Address> = Set.new()
+    needed.insert(c.settings.stable_token)
+    for p in raw_pools {
+        needed.insert(p.token0)
+        needed.insert(p.token1)
+        needed.insert(p.emissions_token)
+    }
+    for e in raw {
+        for r in e.incentives { needed.insert(r.token) }
+        for r in e.fees { needed.insert(r.token) }
+    }
+    let priced: Vec<Token> = []
+    for t in tokens {
+        // The TypeScript SDK never requests the native token here, because it compares lowercase
+        // keys with the uppercase symbol. getPrices adds it anyway.
+        if !t.native && needed.contains(t.address) && (t.listed || t.emerging) { priced.push(t.clone()) }
+    }
+    let prices = c.get_prices(priced)?
+    let book = Book.new(tokens, prices)
+    let pools: Map<Address, Pool> = Map.new()
+    for t in raw_pools { if pool_from_raw(t, book, c.settings) is .Some(p) { pools.insert(p.lp, p) } }
+    [epoch_from_raw(e, pools, book) for e in raw]
+}
+
+// Positions
+
+/// Sugar lists at most this many unstaked concentrated positions per call.
+const UNSTAKED_CL_PAGE: u64 = 200
+
+priv fn hydrate_positions(mut c: Client, raw: [RawPosition], raw_pools: [RawPool]) -> Vec<Position> needs { Rpc, std.sys.Clock } fails { Error } {
+    let used: Set<Address> = Set.new()
+    for p in raw { used.insert(p.lp) }
+    let pools: Vec<RawPool> = []
+    let needed: Vec<Address> = [c.settings.stable_token]
+    for p in raw_pools {
+        if !used.contains(p.lp) { continue }
+        pools.push(p)
+        add_unique(mut needed, p.token0)
+        add_unique(mut needed, p.token1)
+        add_unique(mut needed, p.emissions_token)
+    }
+    let map = by_address(hydrate(mut c, pools, needed)?)
+    let out: Vec<Position> = []
+    for p in raw { if map.get_view(p.lp) is .Some(pool) { out.push(position_from_raw(p, pool, c.settings)) } }
+    out
+}
+
+/// The position managers behind the concentrated pools in `pools`.
+priv fn position_managers(pools: [RawPool]) -> Vec<Address> {
+    let out: Vec<Address> = []
+    for p in pools { if !p.nfpm.is_zero() { add_unique(mut out, p.nfpm) } }
+    out
+}
+
+/// Concentrated positions that aren't staked. `positions()` doesn't return them. The scan runs over
+/// the owner's NFTs on every manager, so `nfpms` must hold them all.
+priv fn unstaked_concentrated(c: Client, owner: Address, nfpms: [Address], mut out: Vec<RawPosition>) needs { Rpc, std.sys.Clock } fails { Error } {
+    let reads: Vec<Read> = []
+    for a in nfpms { reads.push(read_of("balanceOf", a, "balanceOf(address)", [.A(owner)])) }
+    let count: u64 = 0
+    for data in c.read_all(reads)? { count += u64_at(data, 0)? }
+    let offset: u64 = 0
+    while offset < count {
+        let data = c.read("positionsUnstakedConcentrated", c.settings.sugar, "positionsUnstakedConcentrated(uint256,uint256,address)",
+            [n(UNSTAKED_CL_PAGE), n(offset), .A(owner)])?
+        decode_positions(data, mut out)?
+        offset += UNSTAKED_CL_PAGE
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct PositionKey { lp: Address, id: uint.U256 }
+
+priv fn dedupe_positions(raw: [RawPosition]) -> Vec<RawPosition> {
+    let seen: Set<PositionKey> = Set.new()
+    let out: Vec<RawPosition> = []
+    for p in raw { if seen.insert(PositionKey { lp: p.lp, id: p.id }) { out.push(p) } }
+    out
+}
+
+/// Every liquidity position of `owner`, staked or not.
+pub fn Client.get_positions(mut c: Client, owner: Option<Address>) -> Vec<Position> needs { Rpc, std.sys.Clock } fails { Error } {
+    let .Some(who) = owner else { fail bad("Owner address is required to list positions") }
+    let raw_pools = c.get_raw_pools()?
+    let sugar = c.settings.sugar
+    // A page may be empty while a later one isn't, so the scan always covers every pool.
+    let window = whole(c.settings.pool_page_max) ?? 0
+    let pages = paginate(mut c, "positions", sugar, window, { limit, offset =>
+        calldata("positions(uint256,uint256,address)", [n(limit), n(offset), .A(who)])
+    })?
+    let raw: Vec<RawPosition> = []
+    for data in pages { decode_positions(data, mut raw)? }
+    unstaked_concentrated(c, who, position_managers(raw_pools), mut raw)?
+    if raw.is_empty() { return [] }
+    hydrate_positions(mut c, dedupe_positions(raw), raw_pools)?
+}
+
+pub fn Client.get_positions_by_pool(mut c: Client, pool: Address, owner: Option<Address>) -> Vec<Position> needs { Rpc, std.sys.Clock } fails { Error } {
+    let .Some(who) = owner else { fail bad("Owner address is required to get a position") }
+    let .Some(found) = c.locate_pool(pool)? else { return [] }
+    let raw_pool = found.1
+    let .Some(offset) = found.0 else {
+        // Without a position in the catalog, only a full scan is certain to find everything.
+        let out: Vec<Position> = []
+        for p in c.get_positions(owner)? { if p.pool.lp == pool { out.push(p.clone()) } }
+        return out
+    }
+    let data = c.read("positions", c.settings.sugar, "positions(uint256,uint256,address)", [n(1), n(offset), .A(who)])?
+    let raw: Vec<RawPosition> = []
+    decode_positions(data, mut raw)?
+    if raw_pool.kind > 0 && !raw_pool.nfpm.is_zero() {
+        if !c.balance_of(raw_pool.nfpm, who)?.is_zero() {
+            load_raw_pools(mut c)?
+            let nfpms: Vec<Address> = if c.raw_pools is .Some(all) { position_managers(all) } else { [] }
+            unstaked_concentrated(c, who, nfpms, mut raw)?
+        }
+    }
+    let matches: Vec<RawPosition> = []
+    for p in dedupe_positions(raw) { if p.lp == pool { matches.push(p) } }
+    if matches.is_empty() { return [] }
+    hydrate_positions(mut c, matches, [raw_pool])?
+}
+
+pub fn Client.get_position_by_pool(mut c: Client, pool: Address, owner: Option<Address>) -> Option<Position> needs { Rpc, std.sys.Clock } fails { Error } {
+    let list = c.get_positions_by_pool(pool, owner)?
+    if list.len() > 1 { fail bad("Owner has multiple positions in this pool; select an NFT id") }
+    list.get_cloned(0)
+}
+
+pub fn Client.get_position_by_id(mut c: Client, id: uint.U256, owner: Option<Address>, pool: Option<Address>) -> Option<Position> needs { Rpc, std.sys.Clock } fails { Error } {
+    if id.is_zero() { fail bad("NFT id must be positive") }
+    let list = if pool is .Some(address) { c.get_positions_by_pool(address, owner)? } else { c.get_positions(owner)? }
+    for p in list { if p.id == id { return .Some(p.clone()) } }
+    .None
+}

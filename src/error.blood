@@ -1,0 +1,45 @@
+namespace aero
+
+/// Why an RPC read failed, with the names the TypeScript SDK exposes.
+@derive(Copy, Eq)
+pub enum RpcCode {
+    RateLimited
+    ReadFailed
+    Timeout
+    Unavailable
+}
+
+pub fn RpcCode.name(c: RpcCode) -> str {
+    match c {
+        .RateLimited => "RPC_RATE_LIMITED"
+        .ReadFailed => "RPC_READ_FAILED"
+        .Timeout => "RPC_TIMEOUT"
+        .Unavailable => "RPC_UNAVAILABLE"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    /// A broken precondition or a refused request.
+    Plain
+    /// A failed chain read. `retryable` is true for throttling, outages and timeouts.
+    Rpc { code: RpcCode, retryable: bool, attempts: u32 }
+}
+
+/// The one failure type of the SDK. `message` is what the CLI prints.
+pub struct Error {
+    pub message: str
+    pub kind: ErrorKind = .Plain
+}
+
+pub fn bad(message: str) -> Error { Error { message: message.clone() } }
+
+pub fn rpc_error(code: RpcCode, operation: str, retryable: bool, attempts: u32) -> Error {
+    let message = match code {
+        .Timeout => "RPC read $operation timed out"
+        .RateLimited => "RPC read $operation was rate limited"
+        .Unavailable => "RPC read $operation is unavailable"
+        .ReadFailed => "RPC read $operation failed"
+    }
+    Error { message, kind: .Rpc { code, retryable, attempts } }
+}

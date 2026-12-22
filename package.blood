@@ -1,0 +1,28 @@
+/// Unofficial Aerodrome/Velodrome SDK and CLI. Not affiliated with Aerodrome Finance,
+/// Velodrome Finance, Dromos Labs or Mellow Protocol. See NOTICE.
+///
+/// Blood is pre-alpha and its TLS and cryptography are unaudited. Do not use this with funds.
+Package {
+    name: "aero"
+    version: "0.1.0"
+    src: "src"
+    entry: "aero.main"
+    deps: [
+        Dep { name: "uint", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    // libsecp256k1 derives keys and signs. Nothing else in this package is native code.
+    ffi: Ffi {
+        symbols: [
+            "secp256k1_context_create", "secp256k1_context_destroy", "secp256k1_ec_pubkey_create", "secp256k1_ec_pubkey_serialize",
+            "secp256k1_ec_seckey_tweak_add", "secp256k1_ecdsa_sign_recoverable", "secp256k1_ecdsa_recoverable_signature_serialize_compact",
+        ]
+        linux: Link { libs: ["secp256k1"] }
+        macos: Link { libs: ["secp256k1"] }
+    }
+}

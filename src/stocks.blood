@@ -1,0 +1,355 @@
+namespace aero
+
+pub const STOCK_CHAIN: u64 = 8453
+pub const STOCK_USDC: str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+pub const STOCK_SOURCE: str = "https://dromos.kitchen/dashboards/coinbase-tokenized-stocks"
+
+pub struct Stock { pub symbol: str, pub name: str, pub address: str }
+
+priv fn stock(symbol: str, name: str, address: str) -> Stock { Stock { symbol: symbol.clone(), name: name.clone(), address: address.clone() } }
+
+/// The tokenized stocks on Base that this tool trades.
+pub fn stock_catalog() -> Vec<Stock> {
+    [
+        stock("NVDAc", "NVIDIA", "0xb20000000000000000000078ee7ce2fe4908108c"), stock("AAPLc", "Apple", "0xb200000000000000000000c2e324d24d7eecd1fb"),
+        stock("GOOGLc", "Alphabet", "0xb2000000000000000000002d0ba3164cc74f58b7"), stock("METAc", "Meta", "0xb2000000000000000000008bc8786b856e61707c"),
+        stock("AMZNc", "Amazon", "0xb200000000000000000000d9192b6b456483c2e8"), stock("MSFTc", "Microsoft", "0xb200000000000000000000ab99cfa739e253872b"),
+        stock("TSLAc", "Tesla", "0xb2000000000000000000001e800a7f5189430cd0"), stock("MSTRc", "Strategy", "0xb2000000000000000000004884b426556b92883d"),
+        stock("SNDKc", "Sandisk", "0xb200000000000000000000397293cb8cda9a10c5"), stock("SPCXc", "SpaceX", "0xb2000000000000000000007b9fcbd005511acbd5"),
+    ]
+}
+
+/// Finds a stock by token symbol, ticker or address.
+pub fn resolve_stock(reference: str) -> Stock fails { Error } {
+    let key = std.text.lower(reference.trim())
+    for s in stock_catalog() {
+        let symbol = std.text.lower(s.symbol)
+        if symbol == key || cut(symbol, 0, symbol.len() - 1) == key || s.address == key { return s.clone() }
+    }
+    fail bad("Unknown stock $reference. Use aero stocks list.")
+}
+
+/// A stock's share of an index in hundredths of a percent.
+pub struct Allocation { pub stock: Stock, pub weight_bps: u64 }
+
+priv fn weight_bps(text: str) -> Option<u64> {
+    let whole_part = text.clone()
+    let fraction = ""
+    if (try text.find(".")).ok() is .Some(at) {
+        whole_part = cut(text, 0, at)
+        fraction = cut(text, at + 1, text.len())
+        if fraction.is_empty() { return .None }
+    }
+    if !is_digits(whole_part) || (!fraction.is_empty() && !is_digits(fraction)) || fraction.len() > 2 { return .None }
+    .Some(js_round(js_number(text) * 100.0).to_u64())
+}
+
+/// Parses `NVDAc=50,AAPLc=50`. The weights must total 100%.
+pub fn parse_allocations(text: str) -> Vec<Allocation> fails { Error } {
+    let out: Vec<Allocation> = []
+    for entry in text.split(",") {
+        let parts = entry.trim().split("=")
+        let weight: Option<u64> = if parts.len() == 2 && !parts[0].is_empty() { weight_bps(parts[1]) } else { .None }
+        let .Some(bps) = weight else { fail bad("Use SYMBOL=percent, for example NVDAc=50,AAPLc=50") }
+        if bps > 10_000 { fail bad("Each weight must be between 0 and 100%") }
+        out.push(Allocation { stock: resolve_stock(parts[0])?, weight_bps: bps })
+    }
+    let total: u64 = 0
+    for i in 0..out.len() {
+        total += out[i].weight_bps
+        for k in 0..i { if out[k].stock.address == out[i].stock.address { fail bad("A stock can appear only once") } }
+    }
+    if total != 10_000 { fail bad("Weights must total 100%") }
+    out
+}
+
+pub fn format_allocations(list: [Allocation]) -> str {
+    let parts: Vec<str> = []
+    for a in list { parts.push("${a.stock.symbol}=${js_num(a.weight_bps.to_f64() / 100.0)}") }
+    std.text.join(parts, ",")
+}
+
+/// Exact token units from plain decimal text.
+pub fn stock_amount(text: str, decimals: u64, allow_zero: bool) -> uint.U256 fails { Error } {
+    let integer = text.clone()
+    let fraction = "0"
+    if (try text.find(".")).ok() is .Some(at) {
+        integer = cut(text, 0, at)
+        fraction = cut(text, at + 1, text.len())
+        if fraction.len() > decimals { fraction = "" }
+    }
+    if !is_digits(integer) || !is_digits(fraction) || text.len() > 100 { fail bad("Amount must be a decimal with at most $decimals decimal places") }
+    let amount = big_to_u256(parse_units(text, decimals)?)?
+    if amount.is_zero() && !allow_zero { fail bad("Amount must be positive") }
+    amount
+}
+
+priv fn require_base(c: Client) fails { Error } {
+    if c.settings.chain_id != STOCK_CHAIN { fail bad("Tokenized stocks are available on Base only, chain 8453") }
+}
+
+priv fn stock_token(mut c: Client, address: str) -> Token needs { Rpc, std.sys.Clock } fails { Error } {
+    let .Some(t) = c.get_token(address)? else { fail bad("Token unavailable: $address") }
+    t
+}
+
+priv fn stock_quote(mut c: Client, from: Token, to: Token, amount: uint.U256) -> Quote needs { Rpc, std.sys.Clock } fails { Error } {
+    if c.get_quote(from, to, amount)? is .Some(q) { if !q.amount_out.is_zero() { return q } }
+    fail bad("No executable route for ${from.symbol} to ${to.symbol}")
+}
+
+/// Prices and balances of every stock, as JSON. One stock's failure is reported in its own row.
+pub fn stock_market(mut c: Client, mut j: Json) needs { Rpc, std.sys.Clock } fails { Error } {
+    require_base(c)?
+    let usdc = stock_token(mut c, STOCK_USDC)?
+    j.arr()
+    for s in stock_catalog() {
+        let row: Result<(str, Option<str>), Error> = try {
+            let asset = stock_token(mut c, s.address)?
+            let one = big_to_u256(parse_units("1", asset.decimals)?)?
+            let price = stock_quote(mut c, asset, usdc, one)?
+            let balance: Option<str> = if c.account.is_some() { .Some(format_units(c.get_token_balance(asset, c.account)?, asset.decimals)) } else { .None }
+            (format_units(price.amount_out, usdc.decimals), balance)
+        }
+        j.obj()
+        j.f_str("symbol", s.symbol)
+        j.f_str("name", s.name)
+        j.f_str("address", s.address)
+        match row {
+            .Ok(found) => {
+                j.f_str("price_usdc", found.0)
+                if found.1 is .Some(b) { j.f_str("balance", b) } else { j.f_null("balance") }
+                j.f_null("error")
+            }
+            .Err(e) => { j.f_null("price_usdc"); j.f_null("balance"); j.f_str("error", e.message) }
+        }
+        j.end_obj()
+    }
+    j.end_arr()
+}
+
+pub struct Trade { pub quote: Quote, pub minimum: uint.U256 }
+
+pub struct AllocationRow {
+    pub symbol: str
+    pub balance: str
+    pub current_usdc: str
+    pub current_pct: f64
+    pub target_pct: f64
+    pub target_usdc: str
+}
+
+/// One atomic basket of stock trades.
+pub struct StockPlan {
+    pub transactions: Vec<Tx>
+    pub allocation: Vec<AllocationRow>
+    pub trades: Vec<Trade>
+    pub slippage: f64
+    pub cash_contribution: str = ""
+    pub total_usdc: str = ""
+}
+
+priv fn stock_plan(mut c: Client, quotes: [Quote], slippage: f64, move allocation: Vec<AllocationRow>) -> StockPlan needs { Rpc, std.sys.Clock } fails { Error } {
+    if !slippage.is_finite() || slippage < 0.0 || slippage >= 1.0 { fail bad("Slippage must be at least 0 and less than 1") }
+    let transactions = c.swap_basket_from_quotes(quotes, slippage)?
+    let trades: Vec<Trade> = []
+    for q in quotes { trades.push(Trade { quote: q.clone(), minimum: apply_slippage(q.amount_out, slippage)? }) }
+    StockPlan { transactions, allocation, trades, slippage }
+}
+
+pub fn stock_trade(mut c: Client, buy: bool, symbol: str, amount_text: str, slippage: f64) -> StockPlan needs { Rpc, std.sys.Clock } fails { Error } {
+    require_base(c)?
+    let s = resolve_stock(symbol)?
+    let asset = stock_token(mut c, s.address)?
+    let cash = stock_token(mut c, STOCK_USDC)?
+    let from = if buy { cash.clone() } else { asset.clone() }
+    let to = if buy { asset } else { cash }
+    let amount = stock_amount(amount_text, from.decimals, false)?
+    if c.get_token_balance(from, c.account)?.lt(amount) { fail bad("Insufficient ${from.symbol} balance") }
+    let quote = stock_quote(mut c, from, to, amount)?
+    stock_plan(mut c, [quote], slippage, [])?
+}
+
+priv struct Holding { row: Allocation, asset: Token, balance: uint.U256, value: uint.U256, target: uint.U256 }
+
+/// Trades the wallet's holdings of the named stocks, plus `cash_text` USDC, toward the target
+/// weights. Purchases only spend what the sales are guaranteed to return.
+pub fn rebalance_index(mut c: Client, allocations: str, cash_text: str, slippage: f64) -> StockPlan needs { Rpc, std.sys.Clock } fails { Error } {
+    require_base(c)?
+    if !slippage.is_finite() || slippage < 0.0 || slippage >= 1.0 { fail bad("Slippage must be at least 0 and less than 1") }
+    let wanted = parse_allocations(allocations)?
+    let cash = stock_token(mut c, STOCK_USDC)?
+    let contribution = stock_amount(cash_text, cash.decimals, true)?
+    if c.get_token_balance(cash, c.account)?.lt(contribution) { fail bad("Insufficient USDC for the cash contribution") }
+    let holdings: Vec<Holding> = []
+    let total = contribution
+    for w in wanted {
+        let asset = stock_token(mut c, w.stock.address)?
+        let balance = c.get_token_balance(asset, c.account)?
+        let value = if balance.is_zero() { U256_ZERO } else { stock_quote(mut c, asset, cash, balance)?.amount_out }
+        total = total.wrapping_add(value)
+        holdings.push(Holding { row: w.clone(), asset, balance, value, target: U256_ZERO })
+    }
+    if total.is_zero() { fail bad("No index holdings. Add a USDC contribution to fund this index.") }
+    let quotes: Vec<Quote> = []
+    let budget = contribution
+    let needed = U256_ZERO
+    for i in 0..holdings.len() {
+        let target = mul_div(total, u(holdings[i].row.weight_bps), u(10_000))
+        holdings[i].target = target
+        let value = holdings[i].value
+        if value.le(target) {
+            needed = needed.wrapping_add(target.wrapping_sub(value))
+            continue
+        }
+        let amount = mul_div(holdings[i].balance, value.wrapping_sub(target), value)
+        if amount.is_zero() { continue }
+        let sale = stock_quote(mut c, holdings[i].asset, cash, amount)?
+        budget = budget.wrapping_add(apply_slippage(sale.amount_out, slippage)?)
+        quotes.push(sale)
+    }
+    let spend = budget.min(needed)
+    for h in holdings {
+        if h.target.le(h.value) { continue }
+        let amount = mul_div(spend, h.target.wrapping_sub(h.value), needed)
+        if amount.is_zero() { continue }
+        quotes.push(stock_quote(mut c, cash, h.asset, amount)?)
+    }
+    let rows: Vec<AllocationRow> = []
+    for h in holdings {
+        rows.push(AllocationRow {
+            symbol: h.row.stock.symbol.clone(), balance: format_units(h.balance, h.asset.decimals), current_usdc: format_units(h.value, cash.decimals),
+            current_pct: u256_to_f64(mul_div(h.value, u(10_000), total)) / 100.0, target_pct: h.row.weight_bps.to_f64() / 100.0, target_usdc: format_units(h.target, cash.decimals),
+        })
+    }
+    let plan = stock_plan(mut c, quotes, slippage, move rows)?
+    plan.cash_contribution = cash_text.clone()
+    plan.total_usdc = format_units(total, cash.decimals)
+    plan
+}
+
+// Saved indices
+
+pub struct StockIndex { pub name: str, pub allocations: str }
+
+pub fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "/" }
+
+priv fn index_dir() -> str needs { std.sys.Env } { std.sys.Env.var("AERO_INDEX_DIR") ?? std.path.join(home_dir(), ".config/aero/indices") }
+
+priv fn index_path(name: str) -> str needs { std.sys.Env } fails { Error } {
+    let ok = name.len() >= 1 && name.len() <= 64
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && !(i > 0 && (b == '-' || b == '_')) { ok = false }
+    }
+    if !ok { fail bad("Index name must be 1-64 letters, numbers, hyphens, or underscores") }
+    std.path.join(index_dir(), "$name.json")
+}
+
+/// The message Node.js gives for a failed file operation.
+pub fn file_error(e: std.sys.IoError, call: str, path: str) -> Error {
+    let reason = match e.kind {
+        .NotFound => "ENOENT: no such file or directory"
+        .Exists => "EEXIST: file already exists"
+        .Denied => "EACCES: permission denied"
+        _ => "EIO: i/o error"
+    }
+    bad("$reason, $call '$path'")
+}
+
+/// Creates `dir` and its parents. New directories are private to the user.
+pub fn private_dir(dir: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        if std.sys.Fs.exists(dir)? { return }
+        if (try std.path.parent(dir)).ok() is .Some(parent) { if !(std.sys.Fs.exists(parent)?) { private_dir(parent)? } }
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    } catch {
+        std.sys.IoError { kind, path } => fail file_error(std.sys.IoError { kind, path }, "mkdir", dir)
+        _ => ?
+    }
+}
+
+/// Writes a file only its owner can read. `replace` swaps it in atomically; otherwise an existing
+/// file is an error.
+pub fn write_private(path: str, text: str, replace: bool) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let target = if replace {
+        let id = std.Uuid.v4() ?? std.Uuid.nil()
+        "$path.${id.text()}.tmp"
+    } else { path.clone() }
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), std.sys.OpenHow.CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } catch { std.sys.IoError { kind, path: at } => fail file_error(std.sys.IoError { kind, path: at }, "open", target) }
+    if replace {
+        try { std.sys.Fs.rename(target, path)? } catch { std.sys.IoError { kind, path: at } => fail file_error(std.sys.IoError { kind, path: at }, "rename", path) }
+    }
+}
+
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: at } => fail file_error(std.sys.IoError { kind, path: at }, "open", path)
+        std.Malformed { .. } => fail bad("$path is not valid UTF-8")
+    }
+}
+
+priv fn index_json(x: StockIndex, mut j: Json) {
+    j.obj()
+    j.f_str("name", x.name)
+    j.f_str("allocations", x.allocations)
+    j.end_obj()
+}
+
+pub fn StockIndex.json(x: StockIndex) -> str {
+    let j = Json.new()
+    index_json(x, mut j)
+    j.text()
+}
+
+pub fn indices_json(list: [StockIndex]) -> str {
+    let j = Json.new()
+    j.arr()
+    for x in list { index_json(x, mut j) }
+    j.end_arr()
+    j.text()
+}
+
+/// Saves target weights. `replace` updates an existing index, which must exist.
+pub fn save_index(name: str, allocations: str, replace: bool) -> StockIndex needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    let path = index_path(name)?
+    let index = StockIndex { name: name.clone(), allocations: format_allocations(parse_allocations(allocations)?) }
+    private_dir(index_dir())?
+    if replace { let _ = read_index(name)? }
+    write_private(path, index.json(), replace)?
+    index
+}
+
+pub fn read_index(name: str) -> StockIndex needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let text = read_file(index_path(name)?)?
+    let found: Option<(str, str)> = try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text))
+        (doc.str_or("name", "")?, doc.field("allocations")?.as_str()?)
+    }
+    let .Some(entry) = found else { fail bad("Invalid index file for $name") }
+    if entry.0 != name { fail bad("Invalid index file for $name") }
+    StockIndex { name: name.clone(), allocations: format_allocations(parse_allocations(entry.1)?) }
+}
+
+pub fn list_indices() -> Vec<StockIndex> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let dir = index_dir()
+    private_dir(dir)?
+    let names: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, path } => fail file_error(std.sys.IoError { kind, path }, "scandir", dir) }
+    for e in entries { if e.name.ends_with(".json") { names.push(cut(e.name, 0, e.name.len() - 5)) } }
+    names.sort()
+    let out: Vec<StockIndex> = []
+    for name in names { out.push(read_index(name)?) }
+    out
+}
+
+pub fn delete_index(name: str) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let path = index_path(name)?
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, path: at } => fail file_error(std.sys.IoError { kind, path: at }, "unlink", path) }
+}

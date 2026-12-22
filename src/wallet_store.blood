@@ -1,0 +1,97 @@
+namespace aero
+
+// Wallet records on disk. The files and their formats are shared with the TypeScript CLI.
+
+pub enum ActiveWallet {
+    Local { address: Address }
+    Browser { address: Address, peer: str }
+    WalletConnect { address: Address, topic: str, chains: Vec<u64>, peer: str }
+}
+
+pub fn ActiveWallet.address(w: ActiveWallet) -> Address {
+    match w { .Local(address) => address, .Browser { address, .. } => address, .WalletConnect { address, .. } => address }
+}
+
+pub fn wallet_dir() -> str needs { std.sys.Env } { std.sys.Env.var("SUGAR_WALLET_DIR") ?? std.path.join(home_dir(), ".config/sugar-ts") }
+
+pub fn wallet_file(name: str) -> str needs { std.sys.Env } { std.path.join(wallet_dir(), name) }
+
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let text: Option<str> = try { read_file(path)? }
+    text
+}
+
+/// The address in the encrypted wallet file, which can be read without the passphrase.
+pub fn local_wallet_address() -> Option<Address> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(record) = local_wallet_json()? else { return .None }
+    let text: Option<str> = try { std.json.Cursor.new(std.bytes.of_str(record)).field("address")?.as_str()? }
+    let .Some(address) = text else { fail bad("stored wallet payload is not readable; re-run wallet restore") }
+    .Some(Address.parse(address)?)
+}
+
+pub fn local_wallet_json() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(payload) = read_optional(wallet_file("wallet.enc")) else { return .None }
+    let raw: Option<Vec<u8>> = try { std.enc.base64_decode_vec(std.bytes.of_str(payload.trim()), std.enc.Base64.Standard)? }
+    if raw is .Some(bytes) { return .Some(std.text.from_utf8_lossy(bytes)) }
+    fail bad("stored wallet payload is not readable; re-run wallet restore")
+}
+
+priv fn load_browser() -> Option<ActiveWallet> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = read_optional(wallet_file("browser-wallet.json")) else { return .None }
+    let found: Option<(str, str)> = try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text))
+        (doc.field("address")?.as_str()?, doc.field("peer")?.as_str()?)
+    }
+    let .Some(record) = found else { return .None }
+    let address: Option<Address> = try { Address.parse(record.0)? }
+    if address is .Some(a) { .Some(.Browser { address: a, peer: record.1.clone() }) } else { .None }
+}
+
+priv fn load_wallet_connect() -> Option<ActiveWallet> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = read_optional(wallet_file("walletconnect-session.json")) else { return .None }
+    let chains: Vec<u64> = []
+    let found: Option<(str, str, str)> = try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text))
+        let list = doc.field("chains")?
+        while list.next_elem()? is .Some(x) { chains.push(x.as_u64()?) }
+        (doc.field("address")?.as_str()?, doc.field("topic")?.as_str()?, doc.str_or("peer", "")?)
+    }
+    let .Some(record) = found else { return .None }
+    let address: Option<Address> = try { Address.parse(record.0)? }
+    if address is .Some(a) { .Some(.WalletConnect { address: a, topic: record.1.clone(), chains, peer: record.2.clone() }) } else { .None }
+}
+
+/// The wallet commands use. A connected external wallet comes before the local one.
+pub fn active_wallet() -> Option<ActiveWallet> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if load_browser() is .Some(w) { return .Some(w.clone()) }
+    if load_wallet_connect() is .Some(w) { return .Some(w.clone()) }
+    if local_wallet_address()? is .Some(address) { return .Some(.Local(address)) }
+    .None
+}
+
+/// Deletes a wallet file. Returns whether there was one.
+pub fn remove_wallet_file(name: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let path = wallet_file(name)
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { kind, path: at } => fail file_error(std.sys.IoError { kind, path: at }, "unlink", path) }
+    true
+}
+
+pub fn wallet_status() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(active) = active_wallet()? else {
+        return "No wallet configured. Run: aero wallet connect --browser, aero wallet connect (WalletConnect), or aero wallet create / restore (local)."
+    }
+    match active {
+        .WalletConnect { address, chains, peer, .. } => {
+            let list: Vec<str> = []
+            for c in chains { list.push("$c") }
+            let name = if peer.is_empty() { "unknown wallet" } else { terminal_text(peer) }
+            let out = "Active wallet: ${address.text()} via WalletConnect ($name, chains: ${join(list, ", ")})"
+            if local_wallet_address()? is .Some(local) { out.push("\nAlso stored: local wallet ${local.text()} (used when WalletConnect is disconnected)") }
+            out
+        }
+        .Browser { address, peer } => "Selected wallet: ${address.text()} via ${terminal_text(peer)} in browser. Signing requires an open browser connection."
+        .Local(address) => "Active wallet: ${address.text()} (local encrypted wallet)"
+    }
+}

@@ -1,0 +1,258 @@
+namespace aero
+
+// veNFTs exist on the two governance chains, Optimism and Base. Other chains have gauges and
+// incentives only.
+
+pub fn Client.supports_ve_nfts(c: Client) -> bool { c.settings.ve_sugar.is_some() }
+
+priv fn require_ve_sugar(c: Client) -> Address fails { Error } {
+    let .Some(a) = c.settings.ve_sugar else { fail bad("veNFTs are not supported on ${c.settings.chain_name}") }
+    a
+}
+
+priv fn assert_id(id: uint.U256, label: str) fails { Error } { if id.is_zero() { fail bad("$label must be positive") } }
+
+pub fn Client.get_ve_nft_contracts(mut c: Client) -> VeNftContracts needs { Rpc, std.sys.Clock } fails { Error } {
+    let ve_sugar = require_ve_sugar(c)?
+    if c.ve_contracts is .Some(known) { return known }
+    let r = c.read_all([
+        read_of("voter", ve_sugar, "voter()", []), read_of("ve", ve_sugar, "ve()", []),
+        read_of("token", ve_sugar, "token()", []), read_of("dist", ve_sugar, "dist()", []),
+    ])?
+    let found = VeNftContracts {
+        ve_sugar, voter: address_at(r[0], 0)?, voting_escrow: address_at(r[1], 0)?,
+        governance_token: address_at(r[2], 0)?, rewards_distributor: address_at(r[3], 0)?,
+    }
+    c.ve_contracts = .Some(found)
+    found
+}
+
+/// The veNFTs that `owner` holds.
+pub fn Client.get_ve_nfts(mut c: Client, owner: Option<Address>) -> Vec<VeNft> needs { Rpc, std.sys.Clock } fails { Error } {
+    let ve_sugar = require_ve_sugar(c)?
+    let .Some(who) = owner else { fail bad("Owner address is required to list veNFTs") }
+    let contracts = c.get_ve_nft_contracts()?
+    let data = c.read("byAccount", ve_sugar, "byAccount(address)", [.A(who)])?
+    let items = array_at(data, offset_at(data, 0, 0)?, 0)?
+    let reads: Vec<Read> = []
+    for at in items { reads.push(read_of("escrowType", contracts.voting_escrow, "escrowType(uint256)", [.U(word_at(data, at)?)])) }
+    let states = c.read_all(reads)?
+    let out: Vec<VeNft> = []
+    for i in 0..items.len() { out.push(ve_nft_at(data, items[i], u64_at(states[i], 0)?, c.settings)?) }
+    out
+}
+
+pub fn Client.get_ve_nft(mut c: Client, id: uint.U256) -> Option<VeNft> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    let ve_sugar = require_ve_sugar(c)?
+    let contracts = c.get_ve_nft_contracts()?
+    let data = c.read("byId", ve_sugar, "byId(uint256)", [.U(id)])?
+    let at = offset_at(data, 0, 0)?
+    if word_at(data, at)?.is_zero() || address_at(data, at + 32)?.is_zero() { return .None }
+    let state = c.read_word("escrowType", contracts.voting_escrow, "escrowType(uint256)", [.U(id)])?
+    .Some(ve_nft_at(data, at, state.low_u64(), c.settings)?)
+}
+
+/// Unclaimed voting rewards of a veNFT, for one pool or for all of them.
+pub fn Client.get_ve_nft_rewards(mut c: Client, id: uint.U256, pool: Option<Address>) -> Vec<VeNftReward> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    let _ = require_ve_sugar(c)?
+    let sugar = c.settings.sugar_rewards
+    let out: Vec<VeNftReward> = []
+    if pool is .Some(address) {
+        decode_ve_rewards(c.read("rewardsByAddress", sugar, "rewardsByAddress(uint256,address)", [.U(id), .A(address)])?, mut out)?
+        return out
+    }
+    let limit = c.read_word("MAX_REWARDS", sugar, "MAX_REWARDS()", [])?.to_u64_saturating()
+    if limit == 0 || limit > 9_007_199_254_740_991 { fail bad("Invalid RewardsSugar page limit") }
+    // Each page covers `limit` pools and lists only the ones that owe this veNFT something, so an
+    // empty page says nothing about the pools after it.
+    let pages = paginate(mut c, "rewards", sugar, limit, { size, offset =>
+        calldata("rewards(uint256,uint256,uint256)", [n(size), n(offset), .U(id)])
+    })?
+    for data in pages { decode_ve_rewards(data, mut out)? }
+    out
+}
+
+priv fn escrow_call(mut c: Client, signature: str, args: [Val]) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    let to = c.get_ve_nft_contracts()?.voting_escrow
+    [call_tx(c, to, signature, args)?]
+}
+
+priv fn voter_call(mut c: Client, signature: str, args: [Val]) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    let to = c.get_ve_nft_contracts()?.voter
+    [call_tx(c, to, signature, args)?]
+}
+
+/// An escrow call that spends governance tokens, after any approval it needs.
+priv fn escrow_deposit(mut c: Client, amount: uint.U256, signature: str, args: [Val]) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    let contracts = c.get_ve_nft_contracts()?
+    let out: Vec<Tx> = []
+    approve_if_needed(c, contracts.governance_token, contracts.voting_escrow, amount, mut out)?
+    out.push(call_tx(c, contracts.voting_escrow, signature, args)?)
+    out
+}
+
+priv fn assert_duration(seconds: u64) fails { Error } {
+    if seconds == 0 || seconds > 9_007_199_254_740_991 { fail bad("veNFT lock duration must be a positive integer number of seconds") }
+}
+
+pub fn Client.create_ve_nft(mut c: Client, amount: uint.U256, lock_seconds: u64) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    if amount.is_zero() { fail bad("veNFT amount must be positive") }
+    assert_duration(lock_seconds)?
+    escrow_deposit(mut c, amount, "createLock(uint256,uint256)", [.U(amount), n(lock_seconds)])?
+}
+
+pub fn Client.increase_ve_nft_amount(mut c: Client, id: uint.U256, amount: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    if amount.is_zero() { fail bad("veNFT amount must be positive") }
+    escrow_deposit(mut c, amount, "increaseAmount(uint256,uint256)", [.U(id), .U(amount)])?
+}
+
+pub fn Client.extend_ve_nft_lock(mut c: Client, id: uint.U256, lock_seconds: u64) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    assert_duration(lock_seconds)?
+    escrow_call(mut c, "increaseUnlockTime(uint256,uint256)", [.U(id), n(lock_seconds)])?
+}
+
+pub fn Client.withdraw_ve_nft(mut c: Client, id: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    escrow_call(mut c, "withdraw(uint256)", [.U(id)])?
+}
+
+pub fn Client.merge_ve_nfts(mut c: Client, from: uint.U256, into: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(from, "source veNFT token id")?
+    assert_id(into, "destination veNFT token id")?
+    if from == into { fail bad("source and destination veNFTs must differ") }
+    escrow_call(mut c, "merge(uint256,uint256)", [.U(from), .U(into)])?
+}
+
+pub fn Client.split_ve_nft(mut c: Client, id: uint.U256, amount: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    if amount.is_zero() { fail bad("veNFT split amount must be positive") }
+    escrow_call(mut c, "split(uint256,uint256)", [.U(id), .U(amount)])?
+}
+
+pub fn Client.set_ve_nft_permanent(mut c: Client, id: uint.U256, permanent: bool) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    escrow_call(mut c, if permanent { "lockPermanent(uint256)" } else { "unlockPermanent(uint256)" }, [.U(id)])?
+}
+
+/// Delegates voting power. A `delegate` of zero clears the delegation.
+pub fn Client.delegate_ve_nft(mut c: Client, id: uint.U256, delegate: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    escrow_call(mut c, "delegate(uint256,uint256)", [.U(id), .U(delegate)])?
+}
+
+pub fn Client.vote_ve_nft(mut c: Client, id: uint.U256, votes: [VeNftVote]) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    if votes.is_empty() { fail bad("veNFT vote requires at least one pool vote") }
+    let pools: Vec<Address> = []
+    let weights: Vec<uint.U256> = []
+    for v in votes {
+        if pools.contains(v.pool) { fail bad("veNFT vote pools must be unique") }
+        pools.push(v.pool)
+        weights.push(v.weight)
+    }
+    for w in weights { if w.is_zero() { fail bad("veNFT vote weights must be positive") } }
+    voter_call(mut c, "vote(uint256,address[],uint256[])", [.U(id), addresses(pools), numbers(weights)])?
+}
+
+pub fn Client.reset_ve_nft_votes(mut c: Client, id: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    voter_call(mut c, "reset(uint256)", [.U(id)])?
+}
+
+pub fn Client.poke_ve_nft_votes(mut c: Client, id: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    voter_call(mut c, "poke(uint256)", [.U(id)])?
+}
+
+pub fn Client.deposit_ve_nft_into_managed(mut c: Client, id: uint.U256, managed: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    assert_id(managed, "managed veNFT token id")?
+    if id == managed { fail bad("veNFT and managed veNFT token ids must differ") }
+    voter_call(mut c, "depositManaged(uint256,uint256)", [.U(id), .U(managed)])?
+}
+
+pub fn Client.withdraw_ve_nft_from_managed(mut c: Client, id: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    voter_call(mut c, "withdrawManaged(uint256)", [.U(id)])?
+}
+
+/// One claim call for every reward contract in `rewards`, with each contract's tokens listed once.
+priv fn claim_args(rewards: [VeNftReward], fees: bool, id: uint.U256) -> Option<Vec<Val>> {
+    let contracts: Vec<Address> = []
+    let tokens: Vec<Vec<Address>> = []
+    for r in rewards {
+        let contract = if fees { r.fee_voting_reward } else { r.incentive_voting_reward }
+        if r.amount.is_zero() || contract.is_zero() { continue }
+        let slot = contracts.len()
+        for i in 0..contracts.len() { if contracts[i] == contract { slot = i } }
+        if slot == contracts.len() {
+            contracts.push(contract)
+            tokens.push([])
+        }
+        if !tokens[slot].contains(r.token) { tokens[slot].push(r.token) }
+    }
+    if contracts.is_empty() { return .None }
+    let lists: Vec<Val> = []
+    for t in tokens { lists.push(addresses(t)) }
+    .Some([addresses(contracts), .Array(move lists), .U(id)])
+}
+
+pub fn Client.claim_ve_nft_rewards(mut c: Client, id: uint.U256, pool: Option<Address>) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    let rewards = c.get_ve_nft_rewards(id, pool)?
+    let out: Vec<Tx> = []
+    if claim_args(rewards, false, id) is .Some(args) { out.append_move(voter_call(mut c, "claimBribes(address[],address[][],uint256)", args)?) }
+    if claim_args(rewards, true, id) is .Some(args) { out.append_move(voter_call(mut c, "claimFees(address[],address[][],uint256)", args)?) }
+    out
+}
+
+pub fn Client.get_ve_nft_rebase(mut c: Client, id: uint.U256) -> uint.U256 needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    let to = c.get_ve_nft_contracts()?.rewards_distributor
+    c.read_word("claimable", to, "claimable(uint256)", [.U(id)])?
+}
+
+pub fn Client.claim_ve_nft_rebase(mut c: Client, id: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    assert_id(id, "veNFT token id")?
+    let to = c.get_ve_nft_contracts()?.rewards_distributor
+    [call_tx(c, to, "claim(uint256)", [.U(id)])?]
+}
+
+pub fn Client.claim_ve_nft_rebases(mut c: Client, ids: [uint.U256]) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    if ids.is_empty() { fail bad("veNFT rebase claim requires at least one token id") }
+    let seen: Vec<uint.U256> = []
+    for id in ids {
+        assert_id(id, "veNFT token id")?
+        if seen.contains(id) { fail bad("veNFT rebase token ids must be unique") }
+        seen.push(id)
+    }
+    let to = c.get_ve_nft_contracts()?.rewards_distributor
+    [call_tx(c, to, "claimMany(uint256[])", [numbers(ids)])?]
+}
+
+pub fn Client.get_pool_reward_contracts(c: Client, pool: Pool) -> PoolRewardContracts needs { Rpc, std.sys.Clock } fails { Error } {
+    if pool.chain_id != c.settings.chain_id { fail bad("Pool chain ${pool.chain_id} does not match client chain ${c.settings.chain_id}") }
+    if pool.gauge.is_zero() { fail bad("pool ${pool.symbol} has no gauge") }
+    let name = if c.supports_ve_nfts() { "gaugeToBribe" } else { "gaugeToIncentive" }
+    let r = c.read_all([
+        read_of("gaugeToFees", c.settings.voter, "gaugeToFees(address)", [.A(pool.gauge)]),
+        read_of(name, c.settings.voter, "$name(address)", [.A(pool.gauge)]),
+    ])?
+    PoolRewardContracts { gauge: pool.gauge, fee_voting_reward: address_at(r[0], 0)?, incentive_voting_reward: address_at(r[1], 0)? }
+}
+
+/// Funds a pool's voting incentive, after any approval it needs.
+pub fn Client.incentivize_pool(c: Client, pool: Pool, token: Token, amount: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    if token.chain_id != c.settings.chain_id { fail bad("Reward token chain ${token.chain_id} does not match client chain ${c.settings.chain_id}") }
+    if token.native { fail bad("Incentives must be ERC-20 tokens; use the wrapped token") }
+    if amount.is_zero() { fail bad("Pool incentive amount must be positive") }
+    let reward = c.get_pool_reward_contracts(pool)?.incentive_voting_reward
+    if reward.is_zero() { fail bad("pool ${pool.symbol} has no incentive voting reward contract") }
+    let out: Vec<Tx> = []
+    approve_if_needed(c, token.address, reward, amount, mut out)?
+    out.push(call_tx(c, reward, "notifyRewardAmount(address,uint256)", [.A(token.address), .U(amount)])?)
+    out
+}

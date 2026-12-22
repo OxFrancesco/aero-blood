@@ -1,0 +1,264 @@
+namespace aero
+
+pub const U256_ZERO: uint.U256 = uint.U256.ZERO
+
+pub fn u(v: u64) -> uint.U256 { uint.U256.from_u64(v) }
+
+/// `2^bits - 1`.
+pub fn max_uint(bits: u64) -> uint.U256 {
+    if bits >= 256 { return uint.U256.MAX }
+    uint.U256.ONE.shl(bits).wrapping_sub(uint.U256.ONE)
+}
+
+/// A signed value as its 256-bit two's complement word.
+pub fn signed_word(v: i64) -> uint.U256 {
+    if v >= 0 { return u(v.to_u64()) }
+    let magnitude = 0u64.wrapping_sub(v.to_u64())
+    u(magnitude).wrapping_neg()
+}
+
+/// An owned copy of `s[from..to]`.
+pub fn cut(s: str, from: u64, to: u64) -> str {
+    let v: view str = s[from..to]
+    v.to_owned()
+}
+
+pub fn dec(x: uint.U256) -> str { std.text.show(x) }
+
+/// The nearest `f64`, ties to even, as JavaScript's `Number(bigint)` rounds.
+pub fn u256_to_f64(x: uint.U256) -> f64 {
+    let bits = x.bit_len()
+    if bits <= 64 { return x.low_u64().to_f64() }
+    let shift = bits - 64
+    let top = x.shr(shift)
+    let sticky: u64 = if top.shl(shift) == x { 0 } else { 1 }
+    let mantissa = (top.low_u64() | sticky).to_f64()
+    mantissa * std.f64.from_bits((1023 + shift) << 52)
+}
+
+/// `a * b / d` in full precision. The quotient saturates at `U256.MAX`.
+pub fn mul_div(a: uint.U256, b: uint.U256, d: uint.U256) -> uint.U256 {
+    let wide = a.mul_wide(b)
+    try { wide.div_rem_u256(d)?.0 } catch {
+        std.DivByZero {} => uint.U256.ZERO
+        std.Overflow {} => uint.U256.MAX
+    }
+}
+
+pub fn udiv(a: uint.U256, b: uint.U256) -> uint.U256 {
+    try { a.div(b)? } catch { std.DivByZero {} => uint.U256.ZERO }
+}
+
+/// viem's `formatUnits`: exact decimal text without trailing zeros.
+pub fn format_units(value: uint.U256, decimals: u64) -> str {
+    let digits = dec(value)
+    if decimals == 0 { return digits }
+    let padded = ""
+    if digits.len() <= decimals {
+        for _ in 0..(decimals + 1 - digits.len()) { padded.push("0") }
+    }
+    padded.push(digits)
+    let split = padded.len() - decimals
+    let end = padded.len()
+    while end > split && padded.byte(end - 1) == '0' { end -= 1 }
+    let out = cut(padded, 0, split)
+    if end > split {
+        out.push(".")
+        out.push(cut(padded, split, end))
+    }
+    out
+}
+
+pub fn parse_f64(text: str) -> f64 {
+    try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => std.f64.NAN }
+}
+
+/// `Number(formatUnits(value, decimals))`.
+pub fn units_to_f64(value: uint.U256, decimals: u64) -> f64 { parse_f64(format_units(value, decimals)) }
+
+/// JavaScript's `String(number)`.
+pub fn js_num(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x.is_infinite() { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    if x == 0.0 { return "0" }
+    let shortest = ""
+    shortest.push_f64_shortest_compact(if x < 0.0 { -x } else { x })
+    // Reduce the text to its digits and the position of the decimal point.
+    let digits = ""
+    let point: i64 = 0
+    let seen_dot = false
+    let exponent: i64 = 0
+    let i: u64 = 0
+    while i < shortest.len() {
+        let c = shortest.byte(i)
+        if c == '.' {
+            seen_dot = true
+        } else if c == 'e' {
+            exponent = std.num.parse_i64(shortest[(i + 1)..shortest.len()]) ?? 0
+            break
+        } else {
+            digits.push(shortest[i..(i + 1)])
+            if !seen_dot { point += 1 }
+        }
+        i += 1
+    }
+    let start: u64 = 0
+    while start + 1 < digits.len() && digits.byte(start) == '0' {
+        start += 1
+        point -= 1
+    }
+    let end = digits.len()
+    while end > start + 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    let d = cut(digits, start, end)
+    let n = point + exponent
+    let k = d.len().to_i64()
+    let out = if x < 0.0 { "-" } else { "" }
+    if k <= n && n <= 21 {
+        out.push(d)
+        for _ in 0..(n - k).to_u64() { out.push("0") }
+    } else if 0 < n && n <= 21 {
+        out.push(d[0..n.to_u64()])
+        out.push(".")
+        out.push(d[n.to_u64()..d.len()])
+    } else if -6 < n && n <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - n).to_u64() { out.push("0") }
+        out.push(d)
+    } else {
+        out.push(d[0..1])
+        if k > 1 {
+            out.push(".")
+            out.push(d[1..d.len()])
+        }
+        let e = n - 1
+        out.push(if e < 0 { "e-" } else { "e+" })
+        out.push_i64(if e < 0 { 0 - e } else { e })
+    }
+    out
+}
+
+/// `Math.round`: halves go up.
+pub fn js_round(x: f64) -> f64 {
+    let floor = std.f64.floor(x)
+    if x - floor >= 0.5 { floor + 1.0 } else { floor }
+}
+
+pub fn is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// Plain decimal text for `value`, which may use a sign, a fraction and an exponent.
+pub fn normalize_decimal(value: str) -> str fails { Error } {
+    let text = std.text.ascii_lower_str(value.trim())
+    let invalid = "Invalid decimal value: $value"
+    let sign = ""
+    let rest = text.clone()
+    if text.starts_with("+") || text.starts_with("-") {
+        sign = cut(text, 0, 1)
+        rest = cut(text, 1, text.len())
+    }
+    let mantissa = rest.clone()
+    let exponent: i64 = 0
+    if (try rest.find("e")).ok() is .Some(at) {
+        mantissa = cut(rest, 0, at)
+        let digits = cut(rest, (at + 1), rest.len())
+        let negative = digits.starts_with("-")
+        if negative || digits.starts_with("+") { digits = cut(digits, 1, digits.len()) }
+        if !is_digits(digits) { fail bad(invalid) }
+        let magnitude = std.num.parse_i64(digits) ?? 1_000_000
+        if magnitude > 10_000 { fail bad("decimal exponent is too large") }
+        exponent = if negative { 0 - magnitude } else { magnitude }
+    }
+    let integer = mantissa.clone()
+    let fraction = ""
+    if (try mantissa.find(".")).ok() is .Some(at) {
+        integer = cut(mantissa, 0, at)
+        fraction = cut(mantissa, (at + 1), mantissa.len())
+        if integer.is_empty() && fraction.is_empty() { fail bad(invalid) }
+        if !fraction.is_empty() && !is_digits(fraction) { fail bad(invalid) }
+        if !integer.is_empty() && !is_digits(integer) { fail bad(invalid) }
+        if integer.is_empty() { integer = "0" }
+    } else if !is_digits(integer) {
+        fail bad(invalid)
+    }
+    let digits = "$integer$fraction"
+    let point = integer.len().to_i64() + exponent
+    let out = sign
+    if point <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - point).to_u64() { out.push("0") }
+        out.push(digits)
+    } else if point.to_u64() >= digits.len() {
+        out.push(digits)
+        for _ in 0..(point.to_u64() - digits.len()) { out.push("0") }
+    } else {
+        out.push(cut(digits, 0, point.to_u64()))
+        out.push(".")
+        out.push(cut(digits, point.to_u64(), digits.len()))
+    }
+    out
+}
+
+priv fn big(text: str) -> std.bigint.BigInt { std.bigint.BigInt.parse(text) ?? std.bigint.BigInt.zero() }
+
+/// viem's `parseUnits` on plain decimal text: digits past `decimals` round half up.
+pub fn parse_units(value: str, decimals: u64) -> std.bigint.BigInt fails { Error } {
+    let negative = value.starts_with("-")
+    let text = if negative || value.starts_with("+") { cut(value, 1, value.len()) } else { value.clone() }
+    let integer = text.clone()
+    let fraction = ""
+    if (try text.find(".")).ok() is .Some(at) {
+        integer = cut(text, 0, at)
+        fraction = cut(text, (at + 1), text.len())
+    }
+    if (!integer.is_empty() && !is_digits(integer)) || (!fraction.is_empty() && !is_digits(fraction)) {
+        fail bad("Number `$value` is not a valid decimal number.")
+    }
+    let round_up = fraction.len() > decimals && fraction.byte(decimals) >= '5'
+    let kept = if fraction.len() > decimals { cut(fraction, 0, decimals) } else { fraction }
+    while kept.len() < decimals { kept.push("0") }
+    let digits = "$integer$kept"
+    let magnitude = big(if digits.is_empty() { "0" } else { digits })
+    if round_up { magnitude = magnitude.add(std.bigint.BigInt.one()) }
+    if negative { magnitude.neg() } else { magnitude }
+}
+
+/// JavaScript's `BigInt(string)`: decimal or `0x`/`0o`/`0b` text, surrounding spaces, empty is 0.
+pub fn js_bigint(text: str) -> std.bigint.BigInt fails { Error } {
+    let t = text.trim().clone()
+    if t.is_empty() { return std.bigint.BigInt.zero() }
+    let message = "Failed to parse String to BigInt"
+    let lower = std.text.ascii_lower_str(t)
+    let radix: u32 = if lower.starts_with("0x") { 16 } else if lower.starts_with("0o") { 8 } else if lower.starts_with("0b") { 2 } else { 10 }
+    if radix != 10 {
+        return try { std.bigint.BigInt.parse_radix(lower[2..lower.len()], radix)? } catch { std.Malformed { .. } => fail bad(message) }
+    }
+    let digits = if t.starts_with("-") || t.starts_with("+") { cut(t, 1, t.len()) } else { t.clone() }
+    if !is_digits(digits) { fail bad(message) }
+    let magnitude = big(digits)
+    if t.starts_with("-") { magnitude.neg() } else { magnitude }
+}
+
+/// A non-negative integer that fits `uint256`.
+pub fn big_to_u256(b: std.bigint.BigInt) -> uint.U256 fails { Error } {
+    if b.is_neg() { fail bad("Number \"${b.to_str()}n\" is not in safe 256-bit unsigned integer range (0n to 115792089237316195423570985008687907853269984665640564039457584007913129639935n)") }
+    try { uint.U256.parse_dec(b.to_str())? } catch {
+        std.Malformed { .. } => fail bad("invalid integer")
+        std.Overflow {} => fail bad("Number \"${b.to_str()}n\" is not in safe 256-bit unsigned integer range (0n to 115792089237316195423570985008687907853269984665640564039457584007913129639935n)")
+    }
+}
+
+/// `parts` with `separator` between them.
+pub fn join(parts: [str], separator: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(separator) }
+        out.push(parts[i])
+    }
+    out
+}

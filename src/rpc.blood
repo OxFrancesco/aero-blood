@@ -1,0 +1,245 @@
+namespace aero
+
+/// The answer to one JSON-RPC request.
+pub enum Reply {
+    /// `body[from..to]` is the `result` value, without quotes when it is a string.
+    Done { body: Vec<u8>, from: u64, to: u64 }
+    Failed { code: RpcCode, retryable: bool, revert: bool, retry_after_ms: u64, detail: str }
+}
+
+/// Sends JSON-RPC requests. Tests and recorded runs supply their own layer.
+pub shareable service Rpc {
+    /// One reply per body, in order, with at most `max_in_flight` requests running at once.
+    fn send(url: str, bodies: [str], max_in_flight: u64, timeout_ms: u64) -> Vec<Reply>;
+}
+
+priv fn lost(code: RpcCode, detail: str) -> Reply {
+    .Failed { code, retryable: true, revert: false, retry_after_ms: 0, detail: detail.clone() }
+}
+
+/// Classifies a JSON-RPC error as viem and the TypeScript SDK do.
+priv fn rpc_failure(code: i64, message: str, is_call: bool) -> Reply {
+    let detail = message.clone()
+    if is_call && (code == 3 || code == -32603) {
+        return .Failed { code: .ReadFailed, retryable: false, revert: true, retry_after_ms: 0, detail }
+    }
+    if code == -32005 { return lost(.RateLimited, detail) }
+    if code == -1 || code == -32603 || code == -32002 { return lost(.Unavailable, detail) }
+    .Failed { code: .ReadFailed, retryable: false, revert: false, retry_after_ms: 0, detail }
+}
+
+/// Reads a JSON-RPC response body.
+pub fn parse_reply(move body: Vec<u8>, is_call: bool) -> Reply {
+    let span: Result<(u64, u64), Reply> = try {
+        let doc = std.json.Cursor.new(body)
+        if doc.get_field("error")? is .Some(e) {
+            if !(e.kind()? is .Null) {
+                let code = e.i64_or("code", 0)?
+                let message = e.str_or("message", "")?
+                return rpc_failure(code, message, is_call)
+            }
+        }
+        if doc.get_field("result")? is .Some(result) {
+            let raw = result.raw()?
+            let start = result.offset()
+            let quoted = raw.len() >= 2 && raw[0] == '"'
+            if quoted { .Ok((start + 1, start + raw.len() - 1)) } else { .Ok((start, start + raw.len())) }
+        } else {
+            .Ok((0, 0))
+        }
+    } catch {
+        std.json.Bad { .. } => .Err(lost(.Unavailable, "invalid JSON from the RPC"))
+    }
+    match move span {
+        .Ok(at) => .Done { body: move body, from: at.0, to: at.1 }
+        .Err(reply) => reply
+    }
+}
+
+priv fn retry_after_ms(response: http.ClientResponse) -> u64 {
+    let .Some(value) = response.header("Retry-After") else { return 0 }
+    let seconds = js_number(value)
+    if value.trim().is_empty() || !seconds.is_finite() || seconds < 0.0 { return 0 }
+    js_round(seconds * 1000.0).to_u64()
+}
+
+priv fn read_http(move result: Result<http.ClientResponse, http.ClientError>, is_call: bool) -> Reply {
+    match move result {
+        .Ok(response) => {
+            if response.is_ok() {
+                return parse_reply(response.body.clone(), is_call)
+            }
+            let code: RpcCode = if response.status == 429 { .RateLimited } else { .Unavailable }
+            // Sending an oversized request again can't help. Quotes fall back to smaller calls.
+            .Failed { code, retryable: response.status != 413, revert: false, retry_after_ms: retry_after_ms(response), detail: "HTTP ${response.status}" }
+        }
+        .Err(e) => {
+            let timed_out = match e {
+                .Request { kind, .. } => kind is .Timeout { .. }
+                .Response { .. } => false
+            }
+            lost(if timed_out { .Timeout } else { .Unavailable }, "HTTP request failed")
+        }
+    }
+}
+
+/// JSON-RPC over HTTP. A request that fails for a passing reason goes on to each of `backups`.
+/// Reverts and other lasting errors don't. Pass no backups for a single endpoint.
+pub layer Rpc.Http(move backups: Vec<str>): Rpc needs { http.Client } {
+    fn send(url: str, bodies: [str], max_in_flight: u64, timeout_ms: u64) -> Vec<Reply> {
+        let replies: Vec<Reply> = []
+        let waiting: Vec<u64> = []
+        for i in 0..bodies.len() {
+            replies.push(lost(.Unavailable, "no RPC URL"))
+            waiting.push(i)
+        }
+        for round in 0..(backups.len() + 1) {
+            if waiting.is_empty() { break }
+            let endpoint = if round == 0 { url.clone() } else { backups[round - 1].clone() }
+            let requests: Vec<http.ClientRequest> = []
+            let timeout = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+            for i in waiting {
+                requests.push(http.ClientRequest.post(endpoint)
+                    .with_json_body(bodies[i])
+                    .with_timeout(timeout)
+                    .with_max_response_bytes(268_435_456))
+            }
+            let results = http.Client.execute_all(requests, max_in_flight)
+            results.reverse()
+            let again: Vec<u64> = []
+            for i in waiting {
+                let result = results.pop() ?? .Err(http.ClientError.Request { method: .Post, url: "", kind: .Cancelled })
+                let reply = read_http(move result, bodies[i].contains("\"method\":\"eth_call\""))
+                if reply is .Failed { retryable: true, .. } { again.push(i) }
+                std.mem.replace(mut replies[i], move reply)
+            }
+            waiting = move again
+        }
+        replies
+    }
+}
+
+/// Leaves at least `interval_ms` between request starts, for endpoints with strict limits.
+pub layer Rpc.Paced(interval_ms: u64): Rpc needs { Rpc, std.sys.Clock } {
+    fn send(url: str, bodies: [str], _max_in_flight: u64, timeout_ms: u64) -> Vec<Reply> {
+        let out: Vec<Reply> = []
+        for i in 0..bodies.len() {
+            if i > 0 { std.sys.Clock.sleep(std.time.millis(interval_ms.to_i64())) }
+            out.append_move(Rpc.send(url, bodies[i..(i + 1)], 1, timeout_ms))
+        }
+        out
+    }
+}
+
+/// How often and how long a chain read is retried.
+@derive(Copy)
+pub struct RpcPolicy {
+    pub base_delay_ms: u64 = 150
+    pub deadline_ms: u64 = 120_000
+    pub max_retries: u32 = 3
+}
+
+/// The time budget one operation shares across all of its requests.
+pub struct Deadline {
+    pub operation: str
+    pub expires_ns: u64
+    pub limit_ms: u64
+    pub attempts: u32 = 0
+}
+
+pub fn RpcPolicy.deadline(p: RpcPolicy, operation: str) -> Deadline needs { std.sys.Clock } {
+    Deadline { operation: operation.clone(), expires_ns: std.sys.Clock.now() + p.deadline_ms * 1_000_000, limit_ms: p.deadline_ms }
+}
+
+priv fn Deadline.failure(d: Deadline) -> Error {
+    Error {
+        message: "RPC read ${d.operation} exceeded its ${d.limit_ms}ms deadline",
+        kind: .Rpc { code: .Timeout, retryable: true, attempts: d.attempts },
+    }
+}
+
+/// One tolerated read: its reply, or why the node refused it for good.
+pub enum ReadResult { Value(Reply), Refused { revert: bool } }
+
+/// Sends every body, retrying passing failures with exponential backoff. A lasting failure ends
+/// the batch, unless `tolerate` is set, which reports it as `Refused`. `names` holds one operation
+/// name for all bodies, or one per body.
+pub fn read_batch(policy: RpcPolicy, url: str, names: [str], bodies: [str], concurrency: u64, mut deadline: Deadline, tolerate: bool) -> Vec<ReadResult>
+    needs { Rpc, std.sys.Clock } fails { Error }
+{
+    let results: Vec<ReadResult> = []
+    let waiting: Vec<u64> = []
+    for i in 0..bodies.len() {
+        results.push(.Refused { revert: false })
+        waiting.push(i)
+    }
+    let attempt: u32 = 0
+    while !waiting.is_empty() {
+        let now = std.sys.Clock.now()
+        if now >= deadline.expires_ns { fail deadline.failure() }
+        let left_ms = (deadline.expires_ns - now) / 1_000_000 + 1
+        let batch: Vec<str> = []
+        for i in waiting { batch.push(bodies[i].clone()) }
+        attempt += 1
+        deadline.attempts += batch.len().to_u32()
+        let replies = Rpc.send(url, batch, concurrency, std.num.min(left_ms, 30_000))
+        replies.reverse()
+        let again: Vec<u64> = []
+        let wait_ms: u64 = 0
+        for i in waiting {
+            let reply = replies.pop() ?? lost(.Unavailable, "missing reply")
+            let failure: Option<(RpcCode, bool, bool, u64)> = match reply {
+                .Done { .. } => .None
+                .Failed { code, retryable, revert, retry_after_ms, .. } => .Some((code, retryable, revert, retry_after_ms))
+            }
+            let .Some(f) = failure else {
+                std.mem.replace(mut results[i], .Value(move reply))
+                continue
+            }
+            let operation: view str = if names.len() == 1 { names[0] } else { names[i] }
+            if f.1 {
+                if attempt > policy.max_retries { fail rpc_error(f.0, operation, true, attempt) }
+                again.push(i)
+                wait_ms = std.num.max(wait_ms, f.3)
+            } else if tolerate {
+                std.mem.replace(mut results[i], .Refused { revert: f.2 })
+            } else {
+                fail rpc_error(f.0, operation, false, attempt)
+            }
+        }
+        waiting = move again
+        if waiting.is_empty() { break }
+        let backoff = policy.base_delay_ms << (attempt - 1)
+        let pause = std.num.max(backoff, wait_ms)
+        let after = std.sys.Clock.now()
+        if after + pause * 1_000_000 >= deadline.expires_ns { fail deadline.failure() }
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+    }
+    results
+}
+
+pub fn eth_call_body(to: Address, data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2 + 160)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"data\":\"0x")
+    push_hex(mut out, data)
+    out.push_str("\",\"to\":\"")
+    out.push_str(to.text())
+    out.push_str("\"},\"latest\"]}")
+    out.to_str() ?? ""
+}
+
+/// The `result` hex of a reply as bytes.
+pub fn Reply.data(r: Reply) -> Vec<u8> fails { Error } {
+    match r {
+        .Done { body, from, to } => unhex(body.view_of()[from..to])?
+        .Failed { detail, .. } => fail bad(detail)
+    }
+}
+
+/// The `result` value as text.
+pub fn Reply.text(r: Reply) -> str {
+    match r {
+        .Done { body, from, to } => std.text.from_utf8_lossy(body.view_of()[from..to])
+        .Failed { .. } => ""
+    }
+}

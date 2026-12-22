@@ -1,0 +1,1995 @@
+[
+{
+"steps": [
+[]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"--help"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"-h"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"--version"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"-v"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"swap",
+"--version"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"tui",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"quote",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"swap",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"pools",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"deposit",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"withdraw",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"positions",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"stake",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"unstake",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"claim-emissions",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"claim-fees",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"create-venft",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"epochs-latest",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"epochs",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"stocks",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"stocks",
+"list",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"stocks",
+"buy",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"stocks",
+"sell",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"stocks"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"index",
+"update",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"index",
+"list",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"index",
+"show",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"index",
+"delete",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"index",
+"rebalance",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"index"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"wallet",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"connect",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"create",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"restore",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"status",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"disconnect",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"remove",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"wallet"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"serve",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"alm",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"alm",
+"init",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"alm",
+"status",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"alm",
+"safe-setup",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"alm",
+"recover",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"alm",
+"resolve",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"alm"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"executions",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"executions",
+"list",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"executions",
+"resume",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"executions",
+"cancel",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"executions"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"--help"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"guide",
+"getting-started"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"wallet"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"swap"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"liquidity"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"staking"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"rewards"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"venft"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"alm"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"analytics"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"chains"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"completions"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"nope"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"swap",
+"extra"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"guide",
+"swap",
+"a",
+"b"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"--completions",
+"bash"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"--completions",
+"zsh"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"--completions",
+"fish"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"--completions",
+"sh"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"--completions",
+"tcsh"
+]
+],
+"clock": false,
+"env": {
+"AERO_ALM_CONFIG": "/tmp/alm.json"
+}
+},
+{
+"steps": [
+[
+"--completions"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"nope"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"swp"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"crate"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"quote"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"quote",
+"--amount",
+"1",
+"--nope"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"quote",
+"--amout",
+"1"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--limit",
+"abc"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--limit",
+"1.5"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--limit"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--limit="
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--pool-type",
+"x"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--pool-type"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--full",
+"maybe"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--no-full=1"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--no-full",
+"true"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--full=maybe"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"extra"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"a",
+"b"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"swap",
+"-x"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"swap",
+"--yess"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"swap",
+"--slippage",
+"zz",
+"--amount",
+"1"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"stake",
+"--",
+"--pool"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--chain",
+"1e3",
+"--limit",
+"1"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--chain",
+"x"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"--log-level",
+"nope",
+"wallet",
+"status"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"--log-level",
+"debug",
+"wallet",
+"status"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"wallet",
+"--log-level",
+"debug",
+"status"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--limit",
+"1",
+"--limit",
+"x",
+"--bad"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"--chain",
+"10",
+"pools"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"epochs"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"epochs",
+"--lp"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"create-venft",
+"--amount",
+"1"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"stocks",
+"buy",
+"--stock",
+"NVDA"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"executions",
+"cancel"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"alm",
+"resolve",
+"--id",
+"x"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--limit",
+"9007199254740993"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"swap",
+"--amount",
+"1",
+"--slippage",
+"Infinity"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"swap",
+"--amount",
+"1",
+"--slippage",
+"1e400"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--limit",
+"0"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--limit",
+"101"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--chain",
+"1"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"pools",
+"--chain",
+"-5"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"epochs",
+"--lp",
+"0x12"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"epochs",
+"--lp",
+"0x1111111111111111111111111111111111111111",
+"--offset=-1"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"positions"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"positions",
+"--owner",
+"abc"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"positions",
+"--wallet",
+"abc"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"stake",
+"--wallet",
+"0x1111111111111111111111111111111111111111"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"stake",
+"--wallet",
+"0x1111111111111111111111111111111111111111",
+"--pool",
+"0x1"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"stake",
+"--pool",
+"0x1111111111111111111111111111111111111111"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"withdraw",
+"--wallet",
+"0x1111111111111111111111111111111111111111",
+"--pool",
+"0x1111111111111111111111111111111111111111",
+"--fraction",
+"0"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"withdraw",
+"--wallet",
+"0x1111111111111111111111111111111111111111",
+"--pool",
+"0x1111111111111111111111111111111111111111",
+"--fraction",
+"1.1"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"withdraw",
+"--wallet",
+"0x1111111111111111111111111111111111111111",
+"--pool",
+"0x1111111111111111111111111111111111111111",
+"--fraction",
+"x"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"withdraw",
+"--wallet",
+"0x1111111111111111111111111111111111111111",
+"--position",
+"-1"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"withdraw",
+"--wallet",
+"0x1111111111111111111111111111111111111111",
+"--position",
+"0"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"withdraw",
+"--wallet",
+"0x1111111111111111111111111111111111111111",
+"--pool",
+"0x1111111111111111111111111111111111111111",
+"--slippage",
+"2"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"withdraw",
+"--wallet",
+"0x1111111111111111111111111111111111111111",
+"--pool",
+"0x1111111111111111111111111111111111111111",
+"--slippage",
+"1"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"withdraw",
+"--wallet",
+"0x1111111111111111111111111111111111111111",
+"--pool",
+"0x1111111111111111111111111111111111111111",
+"--deadline-minutes",
+"0"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"deposit",
+"--wallet",
+"0x1111111111111111111111111111111111111111"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"deposit",
+"--wallet",
+"0x1111111111111111111111111111111111111111",
+"--pool",
+"0x1111111111111111111111111111111111111111",
+"--token0",
+"0x1111111111111111111111111111111111111111"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"deposit",
+"--wallet",
+"0x1111111111111111111111111111111111111111",
+"--token0",
+"0x1111111111111111111111111111111111111111",
+"--token1",
+"0x1111111111111111111111111111111111111111",
+"--pool-type",
+"cl"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"deposit",
+"--wallet",
+"0x1111111111111111111111111111111111111111",
+"--token0",
+"0x1111111111111111111111111111111111111111",
+"--token1",
+"0x1111111111111111111111111111111111111111",
+"--pool-type",
+"stable",
+"--tick-spacing",
+"1"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"create-venft",
+"--amount",
+"1",
+"--lock-duration-seconds",
+"0",
+"--wallet",
+"0x1111111111111111111111111111111111111111"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"stocks",
+"list",
+"--chain",
+"10"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"stocks",
+"buy",
+"--stock",
+"NVDA",
+"--amount",
+"1",
+"--chain",
+"10",
+"--wallet",
+"0x1111111111111111111111111111111111111111"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"stocks",
+"buy",
+"--stock",
+"NVDA",
+"--amount",
+"1",
+"--slippage",
+"1",
+"--wallet",
+"0x1111111111111111111111111111111111111111"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"swap",
+"--from-token",
+"0xabababababababababababababababababababababababababababababababab",
+"--to-token",
+"0x1111111111111111111111111111111111111111",
+"--amount",
+"1",
+"--wallet",
+"0x1111111111111111111111111111111111111111"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"list"
+],
+[
+"index",
+"create",
+"--name",
+"tech",
+"--allocations",
+"NVDA=50,AAPLc=50"
+],
+[
+"index",
+"create",
+"--name",
+"tech",
+"--allocations",
+"NVDA=100"
+],
+[
+"index",
+"update",
+"--name",
+"tech",
+"--allocations",
+"NVDA=33.33,AAPL=66.67"
+],
+[
+"index",
+"show",
+"--name",
+"tech"
+],
+[
+"index",
+"create",
+"--name",
+"b-2_x",
+"--allocations",
+"TSLA=0,META=100"
+],
+[
+"index",
+"list"
+],
+[
+"index",
+"delete",
+"--name",
+"tech"
+],
+[
+"index",
+"show",
+"--name",
+"tech"
+],
+[
+"index",
+"delete",
+"--name",
+"tech"
+],
+[
+"index",
+"update",
+"--name",
+"none",
+"--allocations",
+"NVDA=100"
+],
+[
+"index",
+"list"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x",
+"--allocations=NVDA=50,NVDAc=50"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x",
+"--allocations=NVDA=99"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x",
+"--allocations=NVDA=-1,AAPL=101"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x",
+"--allocations=FAKE=100"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x",
+"--allocations=NVDA=NaN"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x",
+"--allocations=NVDA=100=0"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x",
+"--allocations=NVDA=1.234,AAPL=98.766"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x",
+"--allocations="
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x",
+"--allocations=NVDA"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x",
+"--allocations=NVDA=101"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x",
+"--allocations=NVDA=100."
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name",
+"x",
+"--allocations= NVDA=50 , AAPL=50"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name=../unsafe",
+"--allocations",
+"NVDA=100"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name=-a",
+"--allocations",
+"NVDA=100"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name=a b",
+"--allocations",
+"NVDA=100"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+"--allocations",
+"NVDA=100"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"index",
+"create",
+"--name=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+"--allocations",
+"NVDA=100"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"wallet",
+"status"
+]
+],
+"clock": false,
+"files": {}
+},
+{
+"steps": [
+[
+"wallet",
+"status"
+]
+],
+"clock": false,
+"files": {
+"wallet/browser-wallet.json": "{\"version\": 1, \"address\": \"0x1111111111111111111111111111111111111111\", \"peer\": \"Rabby Wallet\"}"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"status"
+]
+],
+"clock": false,
+"files": {
+"wallet/walletconnect-session.json": "{\"version\": 1, \"topic\": \"t\", \"address\": \"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\", \"chains\": [8453, 10], \"peer\": \"Phone\"}"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"status"
+]
+],
+"clock": false,
+"files": {
+"wallet/wallet.enc": "eyJ2ZXJzaW9uIjogMSwgImtpbmQiOiAibW5lbW9uaWMiLCAiYWRkcmVzcyI6ICIweDExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCAic2VhbGVkIjoge319"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"status"
+]
+],
+"clock": false,
+"files": {
+"wallet/browser-wallet.json": "{\"version\": 1, \"address\": \"0x1111111111111111111111111111111111111111\", \"peer\": \"Rabby Wallet\"}",
+"wallet/walletconnect-session.json": "{\"version\": 1, \"topic\": \"t\", \"address\": \"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\", \"chains\": [8453, 10], \"peer\": \"Phone\"}"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"status"
+]
+],
+"clock": false,
+"files": {
+"wallet/walletconnect-session.json": "{\"version\": 1, \"topic\": \"t\", \"address\": \"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\", \"chains\": [8453, 10], \"peer\": \"Phone\"}",
+"wallet/wallet.enc": "eyJ2ZXJzaW9uIjogMSwgImtpbmQiOiAibW5lbW9uaWMiLCAiYWRkcmVzcyI6ICIweDExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCAic2VhbGVkIjoge319"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"status"
+]
+],
+"clock": false,
+"files": {
+"wallet/browser-wallet.json": "junk"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"status"
+]
+],
+"clock": false,
+"files": {
+"wallet/wallet.enc": "!!"
+}
+},
+{
+"steps": [
+[
+"wallet",
+"remove"
+]
+],
+"clock": false
+},
+{
+"steps": [
+[
+"executions",
+"list"
+]
+],
+"clock": false
+}
+]
