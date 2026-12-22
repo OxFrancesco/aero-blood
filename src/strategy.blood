@@ -1,0 +1,162 @@
+// Mellow PulseStrategyModule reference: Copyright 2021-2025 G3M Labs S. A.
+// Modified TypeScript implementation by Francesco Oddo and BeeGreat contributors.
+// Derivative-work status and production permission remain unresolved.
+// Any Mellow-derived portions remain under ../LICENSE.Mellow-BUSL-1.1. See ../NOTICE.
+// Blood port of src/alm/strategy.ts from that TypeScript package.
+namespace aero
+
+/// How a managed position follows the market. These replicate Mellow's PulseStrategyModule, the
+/// engine behind the official Aerodrome and Velodrome ALM vaults.
+@derive(Copy, Eq)
+pub enum Strategy {
+    /// Recenters when the tick leaves the range, less `neighborhood` on each side.
+    Original
+    /// Moves only when the tick is outside the range, to the range next to the tick. The withdrawn
+    /// tokens then already fit, so nothing is swapped.
+    LazySyncing
+    /// `LazySyncing` for upward moves only.
+    LazyAscending
+    /// `LazySyncing` for downward moves only.
+    LazyDescending
+    /// Widens both sides, then recenters at `width` once wider than `max_width`.
+    Expand
+}
+
+const STRATEGIES: [Strategy; 5] = [Strategy.Original, Strategy.LazySyncing, Strategy.LazyAscending, Strategy.LazyDescending, Strategy.Expand]
+
+pub fn Strategy.name(s: Strategy) -> str {
+    for i in 0..STRATEGIES.len() { if STRATEGIES[i] == s { return ALM_STRATEGIES[i].clone() } }
+    ""
+}
+
+pub fn Strategy.parse(text: str) -> Option<Strategy> {
+    for i in 0..STRATEGIES.len() { if ALM_STRATEGIES[i] == text { return .Some(STRATEGIES[i]) } }
+    .None
+}
+
+/// Widths and steps in ticks.
+@derive(Copy, Eq)
+pub struct StrategySettings {
+    pub strategy: Strategy
+    /// A multiple of the pool's tick spacing.
+    pub width: i64
+    /// Acts this many ticks before the price reaches an edge.
+    pub neighborhood: i64
+    /// For `Expand`: ticks added to each side per step, a multiple of the spacing.
+    pub expand_step: i64
+    /// For `Expand`: the widest range before it recenters.
+    pub max_width: i64
+}
+
+/// The ticks `lower <= tick < upper`.
+@derive(Copy, Eq)
+pub struct TickRange { pub lower: i64, pub upper: i64 }
+
+pub fn TickRange.text(r: TickRange) -> str { "[${r.lower}, ${r.upper})" }
+
+pub enum RangeDecision {
+    Hold { reason: str }
+    Move { range: TickRange, reason: str }
+}
+
+/// Mellow's production widths for Aerodrome pools, by tick spacing.
+pub fn default_width(spacing: i64) -> i64 {
+    match spacing { 1 => 1, 50 => 1000, 100 => 4000, 200 => 6000, _ => spacing * 30 }
+}
+
+pub fn default_strategy_settings(spacing: i64, strategy: Strategy) -> StrategySettings {
+    let width = default_width(spacing)
+    let steps = js_round(width.to_f64() / spacing.to_f64() / 10.0).to_i64()
+    StrategySettings { strategy, width, neighborhood: 0, expand_step: spacing * std.num.max(1, steps), max_width: width * 2 }
+}
+
+pub fn validate_strategy_settings(s: StrategySettings, spacing: i64) fails { Error } {
+    if spacing <= 0 { fail bad("tick spacing must be a positive integer") }
+    if s.width <= 0 { fail bad("widthTicks must be a positive integer") }
+    if s.width % spacing != 0 { fail bad("widthTicks must be a multiple of the pool tick spacing ($spacing)") }
+    if s.neighborhood < 0 { fail bad("tickNeighborhood must be a non-negative integer") }
+    if s.neighborhood >= s.width - s.neighborhood { fail bad("tickNeighborhood must be less than half of widthTicks") }
+    if !(s.strategy is .Expand) { return }
+    if s.expand_step <= 0 { fail bad("expandStepTicks must be a positive integer") }
+    if s.expand_step % spacing != 0 { fail bad("expandStepTicks must be a multiple of the pool tick spacing ($spacing)") }
+    if s.max_width < s.width { fail bad("maxWidthTicks must be at least widthTicks") }
+}
+
+/// `a / b` rounded down, for a positive `b`.
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+priv fn align_down(tick: i64, spacing: i64) -> i64 { floor_div(tick, spacing) * spacing }
+
+/// Shifts a range into the valid ticks. It only shrinks when it's wider than all of them.
+priv fn clamp_range(lower: i64, upper: i64, spacing: i64) -> TickRange fails { Error } {
+    let most = align_down(MAX_ABS_TICK, spacing)
+    let r = TickRange { lower, upper }
+    if r.upper > most { r = TickRange { lower: r.lower - (r.upper - most), upper: most } }
+    if r.lower < 0 - most { r = TickRange { lower: 0 - most, upper: r.upper + (0 - most - r.lower) } }
+    if r.upper > most { r.upper = most }
+    if r.lower >= r.upper { fail bad("interval collapsed while clamping to the tick domain") }
+    r
+}
+
+/// The range of `width` ticks around `tick`, on the spacing grid.
+pub fn centered_range(tick: i64, width: i64, spacing: i64) -> TickRange fails { Error } {
+    let lower = js_round((tick.to_f64() - width.to_f64() / 2.0) / spacing.to_f64()).to_i64() * spacing
+    clamp_range(lower, lower + width, spacing)?
+}
+
+priv fn is_inside(tick: i64, r: TickRange, neighborhood: i64) -> bool { tick >= r.lower + neighborhood && tick < r.upper - neighborhood }
+
+priv fn describe_breach(tick: i64, r: TickRange, neighborhood: i64) -> str {
+    let below = tick < r.lower + neighborhood
+    "tick $tick is ${if below { "below" } else { "above" }} the active interval ${r.text()} (edge ${if below { r.lower } else { r.upper }}, neighborhood $neighborhood)"
+}
+
+priv fn hold(reason: str) -> RangeDecision { .Hold(reason.clone()) }
+
+/// Keeps the range on one side of the tick, so what was withdrawn goes back without a swap.
+priv fn decide_lazy(tick: i64, spacing: i64, now: TickRange, s: StrategySettings) -> RangeDecision fails { Error } {
+    if tick < now.lower {
+        if s.strategy is .LazyAscending { return hold("lazy-ascending ignores downward breaches") }
+        // The range must start above the tick, or the tick would be inside it and need both tokens.
+        let lower = align_down(tick, spacing) + spacing
+        let next = clamp_range(lower, lower + s.width, spacing)?
+        if next == now { return hold("interval already adjacent to the tick") }
+        return .Move { range: next, reason: "${describe_breach(tick, now, 0)}; syncing down to the interval just above the tick" }
+    }
+    if s.strategy is .LazyDescending { return hold("lazy-descending ignores upward breaches") }
+    let upper = align_down(tick, spacing)
+    let next = clamp_range(upper - s.width, upper, spacing)?
+    if next == now { return hold("interval already adjacent to the tick") }
+    .Move { range: next, reason: "${describe_breach(tick, now, 0)}; syncing up to the interval just below the tick" }
+}
+
+priv fn decide_expand(tick: i64, spacing: i64, now: TickRange, s: StrategySettings) -> RangeDecision fails { Error } {
+    let wide = TickRange { lower: now.lower - s.expand_step, upper: now.upper + s.expand_step }
+    while wide.upper - wide.lower <= s.max_width && !is_inside(tick, wide, s.neighborhood) {
+        wide = TickRange { lower: wide.lower - s.expand_step, upper: wide.upper + s.expand_step }
+    }
+    let breach = describe_breach(tick, now, s.neighborhood)
+    if wide.upper - wide.lower > s.max_width {
+        let next = centered_range(tick, s.width, spacing)?
+        if next == now { return hold("reset would produce the same interval") }
+        return .Move { range: next, reason: "$breach; width limit ${s.max_width} reached, resetting to a centered interval of ${s.width}" }
+    }
+    let next = clamp_range(wide.lower, wide.upper, spacing)?
+    .Move { range: next, reason: "$breach; expanding to ${next.text()}" }
+}
+
+/// Decides what to do with a position over `now` while the pool is at `tick`.
+pub fn decide_range(tick: i64, spacing: i64, now: TickRange, s: StrategySettings) -> RangeDecision fails { Error } {
+    validate_strategy_settings(s, spacing)?
+    if now.lower >= now.upper { fail bad("position interval is empty") }
+    let lazy = s.strategy is .LazySyncing | .LazyAscending | .LazyDescending
+    if is_inside(tick, now, if lazy { 0 } else { s.neighborhood }) { return hold("tick is inside the active interval") }
+    if lazy { return decide_lazy(tick, spacing, now, s)? }
+    if s.strategy is .Expand { return decide_expand(tick, spacing, now, s)? }
+    let next = centered_range(tick, s.width, spacing)?
+    if next == now { return hold("recentering would produce the same interval") }
+    .Move { range: next, reason: "${describe_breach(tick, now, s.neighborhood)}; recentering with width ${s.width}" }
+}

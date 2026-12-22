@@ -1,0 +1,224 @@
+namespace aero
+
+// `aero serve` and the `aero alm` commands.
+
+priv fn alm_path(m: Matches) -> str needs { std.sys.Env } { m.text("config") ?? alm_config_path() }
+
+/// The wallet from `--wallet`, else the active one.
+priv fn chosen_wallet(m: Matches, missing: str) -> Address needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let active = active_wallet()?
+    if m.text("wallet") is .Some(text) { return Address.parse(text)? }
+    if active is .Some(w) { return w.address() }
+    fail bad(missing)
+}
+
+const NO_WALLET: str = "no wallet: connect one (aero wallet connect/create) or pass --wallet"
+
+pub fn run_serve(m: Matches) needs { AlmHost, std.sys.Tty } fails { Error } {
+    let config = load_alm_config(alm_path(m))?
+    config.poll_seconds = m.num("interval") ?? config.poll_seconds
+    if !config.poll_seconds.is_finite() || config.poll_seconds < 1.0 { fail bad("ALM poll interval must be at least one second") }
+    let execute = m.flag("execute")
+    let key: Option<[u8; 32]> = .None
+    let wallet = ADDRESS_ZERO
+    let owner = ""
+    if execute {
+        if config.safe.is_some() { fail safe_disabled() }
+        // Nobody is there to approve in a phone or browser wallet, so only the local one can sign.
+        if local_wallet_json()?.is_none() { fail bad("--execute needs the local encrypted wallet (aero wallet create / restore); WalletConnect cannot sign unattended") }
+        let unlocked = unlock_local_wallet()?
+        key = .Some(unlocked)
+        wallet = address_of_key(unlocked)?
+        owner = "wallet ${wallet.text()}"
+    } else if config.safe is .Some(s) {
+        if s.role_key.len() > 32 { fail bad("role name exceeds 32 bytes") }
+        wallet = s.address
+        owner = "Safe ${wallet.text()} via Roles ${s.roles_modifier.text()} (role \"${terminal_text(s.role_key)}\", keeper n/a in dry-run)"
+    } else {
+        wallet = chosen_wallet(m, "dry-run needs a wallet: connect one (aero wallet connect/create) or pass --wallet")?
+        owner = "wallet ${wallet.text()}"
+    }
+    let pause_ms = js_round(config.poll_seconds * 1000.0).to_i64()
+    let lines: Vec<str> = [
+        "aero serve — self-hosted ALM (${if execute { "EXECUTE mode: will sign and broadcast" } else { "dry-run: printing and notifying only" }})",
+        "  chain ${config.chain} | $owner | ${config.positions.len()} position(s) | poll every ${js_num(config.poll_seconds)}s",
+    ]
+    for p in config.positions { lines.push("  - ${p.pool.text()} (${p.strategy.name()})") }
+    if !execute { lines.push("  Pass --execute once the dry-run output looks right.") }
+    let engine = AlmEngine.new(move config, wallet, key, !m.flag("allow-unsimulated"))?
+    say_line(join(lines, "\n"))
+    engine.run_pass()
+    while !m.flag("once") {
+        std.sys.Clock.sleep(std.time.millis(pause_ms))
+        engine.run_pass()
+    }
+}
+
+priv fn alm_init(m: Matches) needs { AlmHost } fails { Error } {
+    let path = alm_path(m)
+    if (std.sys.Fs.exists(path) ?? false) && !m.flag("force") { fail bad("$path already exists; pass --force to overwrite") }
+    let wallet = chosen_wallet(m, NO_WALLET)?
+    let chain = m.num("chain") ?? DEFAULT_CHAIN.to_f64()
+    if chain < 0.0 || !is_supported_chain(chain.to_u64()) { fail bad("Unsupported chain ID: ${js_num(chain)}") }
+    let client = Client.new(chain.to_u64(), .Some(wallet))?
+    let wanted = m.text("position-id")
+    if wanted is .Some(id) { if !is_nft_id(id) { fail bad("position-id must be a positive NFT id") } }
+    let found: Vec<Position> = []
+    for p in client.get_positions(.Some(wallet))? {
+        if !p.pool.is_cl() || p.is_alm() || (p.liquidity.is_zero() && p.staked.is_zero()) { continue }
+        if wanted is .Some(id) { if dec(p.id) != id { continue } }
+        found.push(p.clone())
+    }
+    if found.is_empty() { say_line("No CL positions found to manage. Open one first (aero deposit --pool ... --tick-lower ... --tick-upper ...)."); return }
+    let pools: Set<Address> = Set.new()
+    for p in found { if !pools.insert(p.pool.lp) { fail bad("Multiple NFTs share a pool; pass --position-id to choose which position to manage") } }
+    let j = Json.new()
+    j.obj()
+    j.f_int("version", 1)
+    j.f_int("chain", chain.to_i64())
+    j.key("positions")
+    j.arr()
+    for p in found {
+        j.obj()
+        j.f_addr("pool", p.pool.lp)
+        j.f_big("positionId", p.id)
+        if m.text("strategy") is .Some(s) { j.f_str("strategy", s) }
+        j.end_obj()
+    }
+    j.end_arr()
+    j.end_obj()
+    save_private(path, "${j.text()}\n")?
+    say_line("Wrote $path with ${found.len()} position(s):")
+    for p in found { say_line("  - ${terminal_text(p.pool.symbol)} ${p.pool.lp.text()} ${position_range(p).text()}") }
+    say_line("\nDefaults mirror the Mellow ALM production parameters; edit the file to tune\nstrategy, widthTicks, cooldownMinutes, maxRebalancesPerDay, telegram, ...\nThen: aero serve (dry-run) and aero serve --execute when it looks right.")
+}
+
+priv fn alm_status(m: Matches) needs { AlmHost } fails { Error } {
+    let config = load_alm_config(alm_path(m))?
+    let wallet = if m.text("wallet").is_none() && config.safe is .Some(s) { s.address } else { chosen_wallet(m, NO_WALLET)? }
+    let client = Client.new(config.chain, .Some(wallet))?
+    let state = load_alm_state()?
+    let pending = state.pending(config.chain, wallet)
+    let j = Json.new()
+    if !pending.is_empty() {
+        j.obj()
+        j.f_str("status", "manual recovery required")
+        j.key("cycles")
+        j.arr()
+        for c in pending { cycle_json(c, mut j) }
+        j.end_arr()
+        j.end_obj()
+        say_line(j.text())
+        return
+    }
+    let now = now_ms()
+    j.arr()
+    for p in config.positions {
+        let entry = state.entry(config.chain, p.pool, wallet)
+        let tick = read_pool_tick(client, p.pool)?
+        let id = managed_position_id(entry, p.position_id)
+        let found = if id is .Some(n) { client.get_position_by_id(n, .Some(wallet), .Some(p.pool))? } else { client.get_position_by_pool(p.pool, .Some(wallet))? }
+        j.obj()
+        j.f_addr("pool", p.pool)
+        if found is .Some(x) {
+            let range = position_range(x)
+            let settings = strategy_settings_for(p, x.pool.kind, range.upper - range.lower)
+            j.f_big("position_id", x.id)
+            j.f_str("symbol", x.pool.symbol)
+            j.f_str("strategy", settings.strategy.name())
+            j.f_int("width_ticks", settings.width)
+            j.key("range")
+            j.arr()
+            j.int(range.lower)
+            j.int(range.upper)
+            j.end_arr()
+            j.f_int("tick", tick)
+            j.f_bool("in_range", range.lower <= tick && tick < range.upper)
+            j.f_bool("staked", !x.staked.is_zero())
+            j.f_opt("emissions_earned", if x.pool.emissions_token is .Some(t) { .Some(units_to_f64(x.emissions_earned, t.decimals)) } else { .None })
+            j.f_str("rebalance_gate", rebalance_block(entry, now, p.cooldown_minutes, p.max_rebalances_per_day) ?? "ready")
+        } else { j.f_str("status", "no position found for this wallet") }
+        j.end_obj()
+    }
+    j.end_arr()
+    say_line(j.text())
+}
+
+/// The key and entry of the cycle named `id`.
+priv fn find_cycle(state: AlmState, id: str) -> (str, AlmCycle) fails { Error } {
+    for key in state.entries.keys_view() {
+        let entry = state.entries.lookup(key) ?? AlmEntry {}
+        if entry.cycle is .Some(c) { if c.id == id { return (key.clone(), c.clone()) } }
+    }
+    fail bad("ALM cycle not found; run aero alm status")
+}
+
+priv fn alm_recover(id: str) needs { AlmHost } fails { Error } {
+    let lock = lock_alm_state()?
+    defer unlock_wallet(lock)
+    let cycle = find_cycle(load_alm_state()?, id)?.1
+    let executions = reconcile_cycle(cycle, get_chain_settings(cycle.chain)?.rpc_url)?
+    let j = Json.new()
+    j.obj()
+    j.key("cycle")
+    cycle_json(cycle, mut j)
+    j.key("executions")
+    j.arr()
+    for e in executions {
+        j.obj()
+        j.f_str("id", e.id)
+        j.f_str("status", e.status.name())
+        j.key("steps")
+        e.steps_json(mut j)
+        j.end_obj()
+    }
+    j.end_arr()
+    j.end_obj()
+    say_line(j.text())
+    say_line("Receipts checked without signing. Repair any partial position manually, then use aero alm resolve --id <id> --note <verified outcome>. Unknown submissions must be reconciled first.")
+}
+
+priv fn alm_resolve(m: Matches, id: str) needs { AlmHost, std.sys.Tty } fails { Error } {
+    let lock = lock_alm_state()?
+    defer unlock_wallet(lock)
+    let state = load_alm_state()?
+    let found = find_cycle(state, id)?
+    let key = found.0.clone()
+    let cycle = found.1.clone()
+    let executions = reconcile_cycle(cycle, get_chain_settings(cycle.chain)?.rpc_url)?
+    let j = Json.new()
+    j.obj()
+    j.key("cycle")
+    cycle_json(cycle, mut j)
+    j.key("steps")
+    j.arr()
+    for e in executions { e.steps_json(mut j) }
+    j.end_arr()
+    j.end_obj()
+    say_line(j.text())
+    let nft = m.text("position-id") ?? dec(cycle.result_id ?? cycle.position_id)
+    if !is_nft_id(nft) { fail bad("position-id must be a positive NFT id") }
+    let client = Client.new(cycle.chain, .Some(cycle.wallet))?
+    let position = client.get_position_by_id(big_to_u256(js_bigint(nft)?)?, .Some(cycle.wallet), .Some(cycle.pool))?
+    let usable = if position is .Some(p) { p.pool.is_cl() && !p.is_alm() && !(p.liquidity.is_zero() && p.staked.is_zero()) } else { false }
+    if !usable { fail bad("Recovery needs an owned, funded CL NFT; rebuild the position and pass --position-id") }
+    say_line("Future ALM cycles will track NFT $nft in pool ${cycle.pool.text()}")
+    if !confirm("Have you verified the receipts, balances, NFT ownership and staking, and manually repaired this cycle? Resolving permits future ALM cycles.")? { return }
+    let resolved = resolve_cycle(cycle, m.text("note") ?? "")?
+    let entry = state.entries.lookup(key) ?? AlmEntry {}
+    let tracked = if position is .Some(p) { p.id } else { cycle.position_id }
+    entry.managed_id = .Some(tracked)
+    resolved.result_id = .Some(tracked)
+    entry.cycle = .Some(move resolved)
+    state.entries.insert(move key, move entry)
+    save_alm_state(state)?
+    say_line("Cycle resolved. Unsubmitted steps were cancelled. Attempt cooldowns and caps remain in effect; run aero serve --once in dry-run mode before restarting execution.")
+}
+
+pub fn run_alm(sub: str, m: Matches) needs { AlmHost, std.sys.Tty } fails { Error } {
+    if sub == "init" { alm_init(m)? }
+    else if sub == "status" { alm_status(m)? }
+    else if sub == "recover" { alm_recover(m.text("id") ?? "")? }
+    else if sub == "resolve" { alm_resolve(m, m.text("id") ?? "")? }
+    else { fail safe_disabled() }
+}

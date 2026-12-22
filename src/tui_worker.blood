@@ -260,7 +260,7 @@ priv fn load_dune(chain: u64) -> Option<Dune> needs { http.Client, std.sys.Env, 
 
 /// An answer kept on disk for up to a day. `ttl_ms` is how old it may be before it's loaded again.
 priv fn saved_answer(key: str, ttl_ms: u64) -> Option<(str, u64, bool)> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if read_snapshot(key) is .Some(s) { return .Some((s.data.clone(), s.saved_ms, now_ms() < s.saved_ms + ttl_ms)) }
+    if read_saved(key) is .Some(s) { return .Some((s.data.clone(), s.saved_ms, now_ms() < s.saved_ms + ttl_ms)) }
     .None
 }
 
@@ -287,7 +287,7 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
             .Nothing
         }
         .Saved(list) => {
-            if read_snapshot(list_key(list, t.chain, t.wallet)) is .Some(s) {
+            if read_saved(list_key(list, t.chain, t.wallet)) is .Some(s) {
                 let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: s.saved_ms, last: false, answer: list_answer(list, s.data)? })
             }
             .Nothing
@@ -306,7 +306,7 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
         .Tokens { saved } => {
             let key = "token_catalog:{\"chain\":${t.chain}}"
             if saved {
-                if read_snapshot(key) is .Some(s) {
+                if read_saved(key) is .Some(s) {
                     let tokens: Option<Vec<Token>> = try { read_tokens(s.data)? }
                     if tokens is .Some(list) { let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: s.saved_ms, last: false, answer: .Tokens(dedupe_tokens(list)) }) }
                 }

@@ -1,0 +1,635 @@
+[
+ {
+  "steps": [
+   [
+    "alm",
+    "init",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "init",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "init",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2",
+    "--force",
+    "--strategy",
+    "expand"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "steps": [
+   [
+    "alm",
+    "init",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2",
+    "--position-id",
+    "79427917",
+    "--config",
+    "HOME/here/alm.json"
+   ],
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2",
+    "--config",
+    "HOME/here/alm.json"
+   ]
+  ]
+ },
+ {
+  "steps": [
+   [
+    "alm",
+    "init",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2",
+    "--position-id",
+    "1"
+   ],
+   [
+    "alm",
+    "init",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2",
+    "--position-id",
+    "0"
+   ],
+   [
+    "alm",
+    "init",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2",
+    "--chain",
+    "1"
+   ],
+   [
+    "alm",
+    "init",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2",
+    "--strategy",
+    "nope"
+   ],
+   [
+    "alm",
+    "init"
+   ],
+   [
+    "alm",
+    "init",
+    "--wallet",
+    "nope"
+   ]
+  ]
+ },
+ {
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "serve",
+    "--once"
+   ],
+   [
+    "serve",
+    "--once",
+    "--execute"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\"}]}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once"
+   ],
+   [
+    "serve",
+    "--once",
+    "--execute"
+   ],
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2",
+    "--interval",
+    "0"
+   ],
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2",
+    "--interval",
+    "5"
+   ],
+   [
+    "alm",
+    "status"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"tickNeighborhood\": 300}]}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"tickNeighborhood\": 300, \"maxTwapDeviationTicks\": 1}]}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"tickNeighborhood\": 300, \"widthTicks\": 4000}]}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"strategy\": \"expand\", \"tickNeighborhood\": 2000}]}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"strategy\": \"expand\", \"widthTicks\": 1200, \"tickNeighborhood\": 300}]}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"strategy\": \"lazy-syncing\"}]}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"widthTicks\": 150}]}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"positionId\": \"5\"}]}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59\"}, {\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"tickNeighborhood\": 300}]}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"tickNeighborhood\": 300}]}",
+   "wallet/alm-state.json": "{\"8453:0x13b3c8e2b5cdbd59e182822bd9df403f936d1be2:0xb5f0b4ae66c14f7efaa9aa1468e8fc536a3e288c\": {\"rebalances\": [1797990300000]}}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"tickNeighborhood\": 300, \"cooldownMinutes\": 2880}]}",
+   "wallet/alm-state.json": "{\"8453:0x13b3c8e2b5cdbd59e182822bd9df403f936d1be2:0xb5f0b4ae66c14f7efaa9aa1468e8fc536a3e288c\": {\"rebalances\": [], \"lastRebalanceAt\": 1797883170000}}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"tickNeighborhood\": 300, \"cooldownMinutes\": 0}]}",
+   "wallet/alm-state.json": "{\"8453:0x13b3c8e2b5cdbd59e182822bd9df403f936d1be2:0xb5f0b4ae66c14f7efaa9aa1468e8fc536a3e288c\": {\"rebalances\": [1797976800000, 1797980400000, 1797984000000, 1797987600000]}}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\"}]}",
+   "wallet/alm-state.json": "{\"8453:0x13b3c8e2b5cdbd59e182822bd9df403f936d1be2:0xb5f0b4ae66c14f7efaa9aa1468e8fc536a3e288c\": {\"rebalances\": [], \"cycle\": {\"id\": \"00000000-0000-4000-8000-000000000001\", \"kind\": \"rebalance\", \"chain\": 8453, \"wallet\": \"0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2\", \"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"positionId\": \"42\", \"tickLower\": 0, \"tickUpper\": 100, \"startedAt\": 5, \"balances\": {\"token0\": \"1\"}, \"phases\": [], \"status\": {\"kind\": \"active\"}}}}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "recover",
+    "--id",
+    "00000000-0000-4000-8000-000000000001"
+   ],
+   [
+    "alm",
+    "recover",
+    "--id",
+    "00000000-0000-4000-8000-000000000001"
+   ],
+   [
+    "alm",
+    "recover",
+    "--id",
+    "x"
+   ],
+   [
+    "alm",
+    "resolve",
+    "--id",
+    "00000000-0000-4000-8000-000000000001",
+    "--note",
+    "n"
+   ],
+   [
+    "alm",
+    "resolve",
+    "--id",
+    "00000000-0000-4000-8000-000000000001",
+    "--note",
+    "n",
+    "--position-id",
+    "0"
+   ],
+   [
+    "alm",
+    "resolve",
+    "--id",
+    "x",
+    "--note",
+    "n"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\"}]}",
+   "wallet/alm-state.json": "{\"8453:0x13b3c8e2b5cdbd59e182822bd9df403f936d1be2:0xb5f0b4ae66c14f7efaa9aa1468e8fc536a3e288c\": {\"rebalances\": [], \"cycle\": {\"id\": \"00000000-0000-4000-8000-000000000001\", \"kind\": \"rebalance\", \"chain\": 8453, \"wallet\": \"0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2\", \"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"positionId\": \"42\", \"tickLower\": 0, \"tickUpper\": 100, \"startedAt\": 5, \"balances\": {\"token0\": \"1\"}, \"phases\": [{\"name\": \"withdraw\", \"executionId\": \"00000000-0000-4000-8000-000000000001\"}], \"status\": {\"kind\": \"active\"}}}}"
+  },
+  "steps": [
+   [
+    "alm",
+    "recover",
+    "--id",
+    "00000000-0000-4000-8000-000000000001"
+   ],
+   [
+    "alm",
+    "recover",
+    "--id",
+    "00000000-0000-4000-8000-000000000001"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\"}]}",
+   "wallet/alm-state.json": "{broken"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "recover",
+    "--id",
+    "00000000-0000-4000-8000-000000000001"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{broken"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\"}], \"chain\": 1}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "status",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\"}], \"pollSeconds\": 0.2}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"slippage\": \"a\"}]}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once",
+    "--wallet",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\"}], \"safe\": {\"address\": \"0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2\", \"rolesModifier\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\"}}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once"
+   ],
+   [
+    "serve",
+    "--once",
+    "--execute"
+   ],
+   [
+    "alm",
+    "status"
+   ]
+  ]
+ },
+ {
+  "files": {
+   "wallet/alm.json": "{\"version\": 1, \"positions\": [{\"pool\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\"}], \"safe\": {\"address\": \"0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2\", \"rolesModifier\": \"0xB5F0b4aE66C14F7EFaA9aA1468E8FC536A3E288c\", \"roleKey\": \"kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\"}}"
+  },
+  "steps": [
+   [
+    "serve",
+    "--once"
+   ]
+  ]
+ },
+ {
+  "steps": [
+   [
+    "alm",
+    "safe-setup",
+    "--safe",
+    "0x13b3c8e2b5CDbd59E182822Bd9DF403f936D1Be2"
+   ],
+   [
+    "alm",
+    "safe-setup"
+   ],
+   [
+    "alm",
+    "safe-setup",
+    "--safe",
+    "x",
+    "--keeper",
+    "y",
+    "--out",
+    "/nowhere/x"
+   ],
+   [
+    "alm"
+   ],
+   [
+    "alm",
+    "recover"
+   ],
+   [
+    "alm",
+    "resolve",
+    "--id",
+    "x"
+   ]
+  ]
+ }
+]

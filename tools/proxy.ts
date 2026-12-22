@@ -43,6 +43,7 @@ Bun.serve({
     const path = new URL(request.url).pathname.slice(1)
     if (path === 'log') { const out = log; log = []; return Response.json(out) }
     const body: any = await request.json()
+    body.params ??= []
     const key = `${path}:${body.method}:${JSON.stringify(body.params.map((p: any) => (p && typeof p === 'object' ? { to: p.to, data: p.data } : p))).toLowerCase()}`
     let answer = store.get(key)
     log.push(`${answer ? 'hit' : 'miss'} ${key.slice(0, 160)} ${Bun.hash(key)}`)

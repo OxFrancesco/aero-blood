@@ -1,8 +1,6 @@
 namespace aero
 
 
-priv fn default_alm_config() -> str needs { std.sys.Env } { std.sys.Env.var("AERO_ALM_CONFIG") ?? wallet_file("alm.json") }
-
 /// Turns parsed flags into request parameters.
 priv fn params_from(action: Action, m: Matches) -> Params {
     let p = Params.new()
@@ -73,7 +71,7 @@ priv fn run_action(action: Action, move p: Params, yes: bool, dry_run: bool)
     say_line(j.text())
 }
 
-priv fn run_command(m: Matches) needs { Rpc, Curve, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Error } {
+priv fn run_command(m: Matches) needs { AlmHost, std.sys.Tty } fails { Error } {
     let top = m.path[1].clone()
     let sub = if m.path.len() > 2 { m.path[2].clone() } else { "" }
     let yes = m.flag("yes")
@@ -98,6 +96,8 @@ priv fn run_command(m: Matches) needs { Rpc, Curve, std.sys.Env, std.sys.Fs, std
         } else { fail bad("aero wallet connect is not ported yet") }
         return
     }
+    if top == "serve" { run_serve(m)?; return }
+    if top == "alm" { run_alm(sub, m)?; return }
     if top == "executions" {
         let id = m.text("id") ?? ""
         if sub == "list" { say_line(executions_json()?); return }
@@ -141,7 +141,7 @@ priv fn run_command(m: Matches) needs { Rpc, Curve, std.sys.Env, std.sys.Fs, std
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    let tree = command_tree(default_alm_config())
+    let tree = command_tree(alm_config_path())
     let args = std.os.args()
     if parse_command_line(tree, args) is .Wizard { path } {
         let typed: Vec<str> = [tree.name.clone()]

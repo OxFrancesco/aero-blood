@@ -1,0 +1,176 @@
+namespace aero
+
+// The ALM's configuration, `alm.json`. People edit it by hand, so every field but `pool` has a
+// default and each mistake is reported with its place in the file.
+
+/// One managed pool. Unset strategy fields fall back to the position and then to Mellow's defaults.
+@derive(Copy)
+pub struct AlmPosition {
+    pub pool: Address
+    pub position_id: Option<uint.U256> = .None
+    pub strategy: Strategy = .Original
+    pub width: Option<i64> = .None
+    pub neighborhood: Option<i64> = .None
+    pub expand_step: Option<i64> = .None
+    pub max_width: Option<i64> = .None
+    /// The least time between two rebalances of the position.
+    pub cooldown_minutes: f64 = 60.0
+    /// Over any 24 hours.
+    pub max_rebalances_per_day: i64 = 4
+    pub slippage: f64 = 0.01
+    pub swap_slippage: f64 = 0.005
+    pub twap_seconds: i64 = 300
+    /// How far the price may be from its average before a rebalance is refused.
+    pub max_twap_deviation: i64 = 50
+    /// Whether to claim emissions and add them to the position.
+    pub compound: bool = true
+    pub min_compound_emissions: f64 = 1.0
+}
+
+/// A Safe that owns the positions. Only a dry run can use one.
+pub struct AlmSafe { pub address: Address, pub roles_modifier: Address, pub role_key: str }
+
+pub struct AlmConfig {
+    pub chain: u64 = DEFAULT_CHAIN
+    pub poll_seconds: f64 = 30.0
+    pub telegram: bool = false
+    pub safe: Option<AlmSafe> = .None
+    pub positions: Vec<AlmPosition>
+}
+
+pub fn alm_config_path() -> str needs { std.sys.Env } { std.sys.Env.var("AERO_ALM_CONFIG") ?? wallet_file("alm.json") }
+
+/// A JSON object and where it is in the file, such as `["positions"][0]`.
+priv struct Section { value: std.json.Value, at: str }
+
+priv fn expected(what: str, at: str) -> Error { bad(if at.is_empty() { "Expected $what" } else { "Expected $what\n  at $at" }) }
+
+priv fn section(v: std.json.Value, at: str) -> Section fails { Error } {
+    if !v.is_object() { fail expected("object", at) }
+    Section { value: v.clone(), at: at.clone() }
+}
+
+priv fn Section.place(s: Section, key: str) -> str { "${s.at}[\"$key\"]" }
+
+priv fn Section.require(s: Section, key: str) -> std.json.Value fails { Error } {
+    if s.value.get_view(key) is .Some(v) { return v.to_owned() }
+    fail bad("Missing key\n  at ${s.place(key)}")
+}
+
+priv fn Section.text(s: Section, key: str) -> str fails { Error } { s.require(key)?.as_str() ?? fail expected("string", s.place(key)) }
+
+priv fn Section.num(s: Section, key: str) -> Option<f64> fails { Error } {
+    let .Some(v) = s.value.get_view(key) else { return .None }
+    .Some(v.as_f64() ?? fail expected("number", s.place(key)))
+}
+
+priv fn Section.int(s: Section, key: str) -> Option<i64> fails { Error } {
+    let .Some(x) = s.num(key)? else { return .None }
+    if std.f64.floor(x) != x || std.f64.abs(x) > 9007199254740991.0 { fail expected("an integer", s.place(key)) }
+    .Some(x.to_i64())
+}
+
+priv fn Section.flag(s: Section, key: str, fallback: bool) -> bool fails { Error } {
+    let .Some(v) = s.value.get_view(key) else { return fallback }
+    v.as_bool() ?? fail expected("boolean", s.place(key))
+}
+
+/// A positive NFT id in plain digits.
+pub fn is_nft_id(text: str) -> bool { is_digits(text) && text.byte(0) != '0' }
+
+priv fn read_position(s: Section) -> AlmPosition fails { Error } {
+    let pool = s.text("pool")?
+    let id: Option<uint.U256> = if s.value.get_view("positionId").is_some() {
+        let text = s.text("positionId")?
+        if !is_nft_id(text) { fail expected("a string matching the RegExp ^[1-9]\\d*$$", s.place("positionId")) }
+        .Some(big_to_u256(js_bigint(text)?)?)
+    } else { .None }
+    let strategy: Strategy = if s.value.get_view("strategy") is .Some(v) {
+        let names: Vec<str> = []
+        for name in ALM_STRATEGIES { names.push("\"$name\"") }
+        Strategy.parse(v.as_str() ?? "") ?? fail expected(join(names, " | "), s.place("strategy"))
+    } else { .Original }
+    let p = AlmPosition { pool: ADDRESS_ZERO, position_id: id, strategy }
+    p.width = s.int("widthTicks")?
+    p.neighborhood = s.int("tickNeighborhood")?
+    p.expand_step = s.int("expandStepTicks")?
+    p.max_width = s.int("maxWidthTicks")?
+    p.cooldown_minutes = s.num("cooldownMinutes")? ?? p.cooldown_minutes
+    p.max_rebalances_per_day = s.int("maxRebalancesPerDay")? ?? p.max_rebalances_per_day
+    p.slippage = s.num("slippage")? ?? p.slippage
+    p.swap_slippage = s.num("swapSlippage")? ?? p.swap_slippage
+    p.twap_seconds = s.int("twapSeconds")? ?? p.twap_seconds
+    p.max_twap_deviation = s.int("maxTwapDeviationTicks")? ?? p.max_twap_deviation
+    p.compound = s.flag("compound", true)?
+    p.min_compound_emissions = s.num("minCompoundEmissionsDecimal")? ?? p.min_compound_emissions
+    p.pool = Address.parse(pool)?
+    p
+}
+
+priv fn check_position(p: AlmPosition) fails { Error } {
+    let pool = p.pool.text()
+    if p.slippage <= 0.0 || p.slippage > 0.5 { fail bad("slippage for $pool must be in (0, 0.5]") }
+    if p.swap_slippage <= 0.0 || p.swap_slippage > 0.5 { fail bad("swapSlippage for $pool must be in (0, 0.5]") }
+    if p.cooldown_minutes < 0.0 { fail bad("cooldownMinutes for $pool must be >= 0") }
+    if p.max_rebalances_per_day < 1 { fail bad("maxRebalancesPerDay for $pool must be >= 1") }
+    if p.twap_seconds < 1 { fail bad("twapSeconds for $pool must be >= 1") }
+    if p.max_twap_deviation < 1 { fail bad("maxTwapDeviationTicks for $pool must be >= 1") }
+    if p.min_compound_emissions < 0.0 { fail bad("minCompoundEmissionsDecimal for $pool must be >= 0") }
+}
+
+pub fn parse_alm_config(raw: std.json.Value) -> AlmConfig fails { Error } {
+    let file = section(raw, "")?
+    let version = file.require("version")?
+    if (version.as_f64() ?? 0.0) != 1.0 { fail expected("1", file.place("version")) }
+    let chain = file.int("chain")? ?? DEFAULT_CHAIN.to_i64()
+    let poll_seconds = file.num("pollSeconds")? ?? 30.0
+    let telegram = file.flag("telegram", false)?
+    let owner: Option<(str, str, str)> = if file.value.get_view("safe") is .Some(v) {
+        let s = section(v, file.place("safe"))?
+        let address = s.text("address")?
+        let modifier = s.text("rolesModifier")?
+        .Some((address, modifier, if s.value.get_view("roleKey").is_some() { s.text("roleKey")? } else { "aero-alm" }))
+    } else { .None }
+    let list = file.require("positions")?
+    if !list.is_array() { fail expected("array", file.place("positions")) }
+    let positions: Vec<AlmPosition> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(v) { positions.push(read_position(section(v, "${file.place("positions")}[$i]")?)?) }
+    }
+    for i in 0..positions.len() {
+        for k in 0..i { if positions[k].pool == positions[i].pool { fail bad("duplicate pool in ALM config: ${positions[i].pool.text()}") } }
+        check_position(positions[i])?
+    }
+    if positions.is_empty() { fail bad("ALM config has no positions; run: aero alm init") }
+    if chain < 0 || !is_supported_chain(chain.to_u64()) { fail bad("chain $chain is not supported") }
+    if poll_seconds < 1.0 { fail bad("pollSeconds must be >= 1") }
+    let safe: Option<AlmSafe> = if owner is .Some(o) {
+        .Some(AlmSafe { address: Address.parse(o.0)?, roles_modifier: Address.parse(o.1)?, role_key: o.2.clone() })
+    } else { .None }
+    AlmConfig { chain: chain.to_u64(), poll_seconds, telegram, safe, positions }
+}
+
+pub fn load_alm_config(path: str) -> AlmConfig needs { std.sys.Fs } fails { Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail bad("no ALM config at $path; run: aero alm init") }
+    let raw: Option<std.json.Value> = try { std.json.Value.parse(read_file(path)?)? }
+    let .Some(value) = raw else { fail bad("ALM config at $path is not valid JSON") }
+    try { parse_alm_config(value)? } catch { Error { message, .. } => fail bad("invalid ALM config at $path: $message") }
+}
+
+/// Writes a file only its owner can read, in a directory that is private if it's new.
+pub fn save_private(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { private_dir(dir)? }
+    write_private(path, text, true)?
+}
+
+/// The settings for a position in a pool with this tick spacing. `current_width` stands in for an
+/// unset width, except for `Expand`: its own widening would otherwise become the new base width.
+pub fn strategy_settings_for(p: AlmPosition, spacing: i64, current_width: i64) -> StrategySettings {
+    let defaults = default_strategy_settings(spacing, p.strategy)
+    let width = p.width ?? (if p.strategy is .Expand { defaults.width } else { current_width })
+    StrategySettings {
+        strategy: p.strategy, width, neighborhood: p.neighborhood ?? defaults.neighborhood, expand_step: p.expand_step ?? defaults.expand_step,
+        max_width: p.max_width ?? std.num.max(width * 2, defaults.max_width),
+    }
+}

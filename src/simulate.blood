@@ -1,0 +1,69 @@
+namespace aero
+
+// Runs a phase through `eth_simulateV1` before anything is signed. All its transactions are
+// simulated in one block, so an approval counts for the action after it.
+
+pub enum Simulation {
+    Passed
+    Reverted { step: u64, reason: str }
+    /// The RPC has no `eth_simulateV1`.
+    Unsupported { reason: str }
+}
+
+/// Whether a node's error says it doesn't know the method.
+priv fn is_missing_method(detail: str) -> bool {
+    let text = std.text.lower(detail)
+    for part in ["method", "support", "not found", "not available", "unknown"] { if text.contains(part) { return true } }
+    false
+}
+
+pub fn simulate_plan(url: str, account: Address, txs: [Tx]) -> Simulation needs { Rpc } {
+    let j = Json.compact()
+    j.arr()
+    j.obj()
+    j.key("blockStateCalls")
+    j.arr()
+    j.obj()
+    j.key("calls")
+    j.arr()
+    for t in txs {
+        j.obj()
+        j.f_str("data", hex(t.data))
+        j.f_addr("from", account)
+        j.f_addr("to", t.to)
+        j.f_str("value", hex_quantity(t.value))
+        j.end_obj()
+    }
+    j.end_arr()
+    j.end_obj()
+    j.end_arr()
+    j.end_obj()
+    j.str("latest")
+    j.end_arr()
+    let reply = call_once(url, "eth_simulateV1", j.text())
+    if reply is .Failed { detail, retryable, .. } {
+        let reason = std.text.lines(detail).get_cloned(0) ?? ""
+        // An outage says nothing about the method, so it counts as a failed simulation.
+        if !retryable && is_missing_method(detail) { return .Unsupported("RPC does not support eth_simulateV1: $reason") }
+        return .Reverted { step: 0, reason: if reason.is_empty() { "simulation failed" } else { reason } }
+    }
+    read_simulation(reply.text(), txs.len())
+}
+
+pub fn read_simulation(text: str, count: u64) -> Simulation {
+    let incomplete = "RPC returned an incomplete simulation"
+    let raw: Option<std.json.Value> = try { std.json.Value.parse(text)? }
+    let .Some(blocks) = raw else { return .Reverted { step: 0, reason: incomplete } }
+    let .Some(block) = blocks.at_view(0) else { return .Reverted { step: 0, reason: incomplete } }
+    let .Some(calls) = block.get_view("calls") else { return .Reverted { step: 0, reason: incomplete } }
+    if calls.len() != count { return .Reverted { step: 0, reason: incomplete } }
+    for i in 0..count {
+        let .Some(call) = calls.at_view(i) else { return .Reverted { step: i, reason: incomplete } }
+        let passed = if call.get_view("status") is .Some(s) { (s.as_str() ?? "") == "0x1" } else { false }
+        if passed { continue }
+        let reason = "execution reverted"
+        if call.get_view("error") is .Some(e) { if e.get_view("message") is .Some(m) { reason = m.as_str() ?? reason } }
+        return .Reverted { step: i, reason }
+    }
+    .Passed
+}

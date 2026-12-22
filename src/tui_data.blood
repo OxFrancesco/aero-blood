@@ -154,7 +154,7 @@ pub fn human_lines(action: Action, json: str) -> (Vec<str>, bool) {
 
 const SNAPSHOT_MAX_AGE_MS: u64 = 86_400_000
 
-pub struct Snapshot { pub data: str, pub saved_ms: u64 }
+pub struct SavedAnswer { pub data: str, pub saved_ms: u64 }
 
 priv fn snapshot_path(key: str) -> str needs { std.sys.Env } {
     let root = if std.sys.Env.var("AERO_CACHE_DIR") is .Some(dir) { dir.clone() }
@@ -165,13 +165,13 @@ priv fn snapshot_path(key: str) -> str needs { std.sys.Env } {
     std.path.join(root, "snapshots/$label-$name.json")
 }
 
-pub fn read_snapshot(key: str) -> Option<Snapshot> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn read_saved(key: str) -> Option<SavedAnswer> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let text: Option<str> = try { read_file(snapshot_path(key))? }
     let .Some(body) = text else { return .None }
-    let found: Option<Snapshot> = try {
+    let found: Option<SavedAnswer> = try {
         let doc = std.json.Cursor.new(std.bytes.of_str(body))
         if doc.u64_or("v", 0)? != 1 { return .None }
-        Snapshot { saved_ms: doc.field("savedAt")?.as_u64()?, data: std.text.from_utf8_lossy(doc.field("data")?.raw()?) }
+        SavedAnswer { saved_ms: doc.field("savedAt")?.as_u64()?, data: std.text.from_utf8_lossy(doc.field("data")?.raw()?) }
     }
     if found is .Some(s) { if now_ms() <= s.saved_ms + SNAPSHOT_MAX_AGE_MS { return .Some(s.clone()) } }
     .None

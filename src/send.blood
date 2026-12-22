@@ -50,7 +50,7 @@ pub fn Execution.new(chain_id: u64, sender: Address, txs: [Tx]) -> Execution nee
     Execution { id: id.text(), chain_id, sender, created_ms, expires_ms: created_ms + 600_000, steps }
 }
 
-priv fn Execution.steps_json(e: Execution, mut j: Json) {
+pub fn Execution.steps_json(e: Execution, mut j: Json) {
     j.arr()
     for s in e.steps {
         j.obj()
@@ -250,6 +250,14 @@ priv fn wait_for_receipt(url: str, hash: str) -> (bool, uint.U256) needs { Rpc, 
 pub fn send_plan(mut e: Execution, url: str, key: [u8; 32]) -> Vec<str>
     needs { Rpc, Curve, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error }
 {
+    send_guarded_plan(mut e, url, key, { => Option<Error>.None }, { line => std.sys.Stdio.eprintln(line) })?
+}
+
+/// Like `send_plan`, but asks `guard` before each new transaction and stops at its error. The
+/// step then stays ready. Progress goes to `log`.
+pub fn send_guarded_plan(mut e: Execution, url: str, key: [u8; 32], guard: () -> Option<Error>, log: (str) -> ()) -> Vec<str>
+    needs { Rpc, Curve, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error }
+{
     if address_of_key(key)? != e.sender { fail bad("Signing wallet differs from plan sender") }
     let lock = lock_wallet(e.chain_id, e.sender)?
     defer unlock_wallet(lock)
@@ -271,7 +279,8 @@ pub fn send_plan(mut e: Execution, url: str, key: [u8; 32]) -> Vec<str>
             .Reverted => fail bad("Transaction reverted: ${e.steps[i].hash}")
             .Submitted => {}
             .Ready => {
-                std.sys.Stdio.eprintln("$label: sending via local wallet...")
+                if guard() is .Some(blocked) { fail bad(blocked.message) }
+                log("$label: sending via local wallet...")
                 let raw = try { sign_step(mut e, i, url, key)? } catch {
                     Error { message, .. } => {
                         // Nothing left this machine. A plan with no sent step doesn't block the wallet.
@@ -288,13 +297,13 @@ pub fn send_plan(mut e: Execution, url: str, key: [u8; 32]) -> Vec<str>
             }
         }
         let hash = e.steps[i].hash.clone()
-        std.sys.Stdio.eprintln("$label: $hash (waiting for confirmation)")
+        log("$label: $hash (waiting for confirmation)")
         let receipt = try { wait_for_receipt(url, hash)? } catch { Error { message, .. } => fail bad("Execution outcome unknown ($message); resume ${e.id} to check $hash without resending") }
         e.steps[i].state = if receipt.0 { .Confirmed } else { .Reverted }
         if !receipt.0 { e.status = .Failed }
         save_execution(e)?
         if !receipt.0 { fail bad("$label reverted on-chain: $hash") }
-        std.sys.Stdio.eprintln("$label: confirmed in block ${dec(receipt.1)}")
+        log("$label: confirmed in block ${dec(receipt.1)}")
         hashes.push(hash)
     }
     e.status = .Complete

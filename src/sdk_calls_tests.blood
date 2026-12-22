@@ -1,7 +1,8 @@
 namespace aero
 
-// A second entry point for comparing SDK methods the CLI doesn't reach with the TypeScript SDK.
-// `tools/sdk_calls.ts` makes the same calls. Both print one line per call. Nothing is signed or sent.
+// Compares SDK methods the CLI doesn't reach with the TypeScript SDK. `tools/sdk_calls.ts` makes the
+// same calls, and both print one line per call. Nothing is signed or sent. It reads the chain, so it
+// only runs when AERO_SDK_CALLS is set: AERO_SDK_CALLS=1 blood test src/sdk_calls_tests.blood --show-output
 
 priv fn txs_text(txs: [Tx]) -> str {
     let out: Vec<str> = []
@@ -17,26 +18,19 @@ priv fn show_text(name: str, r: Result<str, Error>) needs { std.sys.Stdio } {
     match r { .Ok(text) => say_line("$name: $text"), .Err(e) => say_line("$name: error ${e.message}") }
 }
 
-priv fn need(t: Option<Token>, name: str) -> Token fails { Error } {
+priv fn found_token(t: Option<Token>, name: str) -> Token fails { Error } {
     let .Some(x) = t else { fail bad("no token $name") }
-    x
+    x.clone()
 }
 
 priv fn superswap_case(from_chain: u64, to_chain: u64, from_ref: str, to_ref: str, amount: uint.U256, who: Address) -> str needs { Rpc, std.sys.Env, std.sys.Clock } fails { Error } {
     let s = Superswap.new(from_chain, to_chain, .Some(who))?
-    let from = need(s.from.get_token(from_ref)?, from_ref)?
-    let to = need(s.to.get_token(to_ref)?, to_ref)?
+    let from = found_token(s.from.get_token(from_ref)?, from_ref)?
+    let to = found_token(s.to.get_token(to_ref)?, to_ref)?
     let .Some(q) = s.get_quote(from, to, amount)? else { return "no quote" }
     let salt = [7u8; 32]
     let r = s.swap_from_quote(q, .Some(0.01), salt)?
     "out ${dec(q.amount_out)} bridged ${dec(q.bridged_amount)} relay ${r.swap_data.is_some()} ${txs_text(r.transactions)}"
-}
-
-pub fn sdk_calls() -> u8 needs { std.sys.Host } {
-    let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
-    provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(config), Rpc.Http([]) } {
-        try { run_sdk_calls()?; 0 } catch { Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 } }
-    }
 }
 
 priv fn run_sdk_calls() needs { Rpc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
@@ -80,9 +74,9 @@ priv fn run_sdk_calls() needs { Rpc, std.sys.Env, std.sys.Clock, std.sys.Stdio }
     show_txs("claim rebase", try c.claim_ve_nft_rebase(id))
     show_txs("claim rebases", try c.claim_ve_nft_rebases([id, u(1)]))
     show_txs("claim rewards of pool", try c.claim_ve_nft_rewards(id, .Some(pool_id)))
-    let usdc = need(c.get_token("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")?, "USDC")?
-    let weth = need(c.get_token("0x4200000000000000000000000000000000000006")?, "WETH")?
-    let eth = need(c.get_token("ETH")?, "ETH")?
+    let usdc = found_token(c.get_token("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")?, "USDC")?
+    let weth = found_token(c.get_token("0x4200000000000000000000000000000000000006")?, "WETH")?
+    let eth = found_token(c.get_token("ETH")?, "ETH")?
     for at in [pool_id, basic_id] {
         let .Some(pool) = c.get_pool_by_address(at)? else { say_line("pool ${at.text()}: none"); continue }
         show_text("reward contracts ${pool.symbol}", try { let x = c.get_pool_reward_contracts(pool)?; "${x.gauge.text()} ${x.fee_voting_reward.text()} ${x.incentive_voting_reward.text()}" })
@@ -111,4 +105,12 @@ priv fn run_sdk_calls() needs { Rpc, std.sys.Env, std.sys.Clock, std.sys.Stdio }
     show_text("superswap in", try superswap_case(10, 1135, "ETH", there.address.text(), u(10_000_000_000_000_000), who))
     show_text("superswap out", try superswap_case(10, 1135, held.address.text(), "ETH", u(3_000_000), who))
     show_text("superswap both", try superswap_case(10, 1135, "ETH", "ETH", u(10_000_000_000_000_000), who))
+}
+
+test "SDK calls beyond the CLI print one line each" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("AERO_SDK_CALLS").is_none() { return }
+        let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+        provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(config), Rpc.Http([]) } { run_sdk_calls()? }
+    }
 }
