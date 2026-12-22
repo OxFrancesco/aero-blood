@@ -1,0 +1,152 @@
+namespace aero
+
+// The terminal, the clock and the workers around the TUI's state.
+
+/// The TUI's name for a terminal event, or `None` for one it has no use for.
+priv fn press_of(ev: terminal.Event, input: [u8]) -> Option<Press> {
+    match ev {
+        .Paste { span } => .Some(.Paste(std.text.from_utf8_lossy(input[span.off..(span.off + span.len)])))
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            let ctrl = (mods & terminal.MOD_CTRL) != 0
+            let shift = (mods & terminal.MOD_SHIFT) != 0
+            if code == terminal.KEY_ENTER { return .Some(.Enter) }
+            if code == terminal.KEY_ESCAPE { return .Some(.Escape) }
+            if code == terminal.KEY_UP { return .Some(.Up) }
+            if code == terminal.KEY_DOWN { return .Some(.Down) }
+            if code == terminal.KEY_LEFT { return .Some(.Left) }
+            if code == terminal.KEY_RIGHT { return .Some(.Right) }
+            if code == terminal.KEY_PAGE_UP { return .Some(.PageUp) }
+            if code == terminal.KEY_PAGE_DOWN { return .Some(.PageDown) }
+            if code == terminal.KEY_HOME { return .Some(.Home) }
+            if code == terminal.KEY_END { return .Some(.End) }
+            if code == terminal.KEY_BACKSPACE { return .Some(.Backspace) }
+            if code == terminal.KEY_DELETE { return .Some(.Delete) }
+            if code == terminal.KEY_TAB { return .Some(if shift { .BackTab } else { .Tab }) }
+            if ctrl {
+                if code == 'j' || code == 'm' { return .Some(.Enter) }
+                if code == 'h' { return .Some(.Backspace) }
+                if code >= 'a' && code <= 'z' { return .Some(.Ctrl(code.to_u8())) }
+                return .None
+            }
+            if (mods & (terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 || code < 0x20 || code == 0x7f || (code >= 0xe000 && code <= 0xf8ff) || code > 0x10ffff { return .None }
+            let .Some(c) = std.text.Char.check(code) else { return .None }
+            let text = ""
+            text.push_char(c)
+            .Some(.Char(text))
+        }
+        _ => .None
+    }
+}
+
+/// Draws, reads keys and passes work along until the person quits. Returns whether a worker is
+/// still in the middle of something.
+priv fn pump(mut h: terminal.Host, mut a: App, one: std.sync.Channel<Task>, two: std.sync.Channel<Task>, three: std.sync.Channel<Task>, answers: std.sync.Channel<Message>, meter: std.sync.Shared<std.sync.Mutex<Meter>>) -> bool
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Curve, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock }
+{
+    let size = h.size()
+    let g = terminal.new_grid(std.num.max(size.ws_col.to_u64(), 20), std.num.max(size.ws_row.to_u64(), 6))
+    let enc = terminal.new_encoder(true)
+    let out = std.bytes.Bytes.new()
+    let keys = terminal.input_stream()
+    let rx = std.bytes.Bytes.new()
+    let dirty = true
+    let wallet_at: u64 = 0
+    a.now = now_ms()
+    let _ = a.refresh_wallet()
+    a.warm()
+    loop {
+        a.now = now_ms()
+        while answers.try_recv() is .Ok(m) { a.receive(m); dirty = true }
+        if a.quit { break }
+        for t in a.dispatch() { let _ = (if t.0 == 0 { one.try_send(t.1.clone()) } else if t.0 == 1 { two.try_send(t.1.clone()) } else { three.try_send(t.1.clone()) }) }
+        let working = (for x in a.idle { if !x { break true } } else { false })
+        let log: Vec<str> = []
+        let reads = std.sync.Shared.with_mutex(meter) { mut m =>
+            m.stopped = a.stop
+            m.generation = a.generation
+            for l in m.log { log.push(l.clone()) }
+            m.log.clear()
+            m.reads
+        }
+        a.reads = reads
+        if !log.is_empty() { a.log_lines(log); dirty = true }
+        if a.expire() { dirty = true }
+        // Another `aero` may have connected or removed a wallet.
+        if a.now >= wallet_at + 2000 { wallet_at = a.now; if a.refresh_wallet() { dirty = true } }
+        if dirty || working || a.counting_down() {
+            a.draw(mut g)
+            out.clear()
+            let _ = terminal.diff(mut g, mut enc, mut out)
+            if out.len() > 0 { if !h.write(out) { break } }
+            dirty = false
+        }
+        terminal.compact_input(mut keys, mut rx)
+        let tick = std.perf.now_ns() + (if working { 80_000_000 } else { 500_000_000 })
+        let buffer: [u8; 1024] = [0; 1024]
+        h.sync_input_deadline(keys.deadline)
+        let got = h.read(keys.wait_deadline(tick), mut buffer)
+        if got < 0 { break }
+        if got > 0 { rx.push_bytes(buffer[0..got.to_u64()]) }
+        let report = h.last_read_was_report()
+        loop {
+            let ev = if report { terminal.decode_host_report(mut keys, rx, std.perf.now_ns()) } else { terminal.decode(mut keys, rx, std.perf.now_ns()) }
+            if ev is .None { break }
+            if ev is .Resize { cols, rows, .. } {
+                terminal.resize(mut g, std.num.max(cols.to_u64(), 20), std.num.max(rows.to_u64(), 6))
+                terminal.redraw(mut g, mut enc)
+                dirty = true
+                continue
+            }
+            if press_of(ev, rx) is .Some(k) { a.press(k.clone()); dirty = true }
+        }
+    }
+    (for x in a.idle { if !x { break true } } else { false })
+}
+
+/// Puts a broadcast's progress lines on the form that sent it.
+pub fn App.log_lines(mut a: App, lines: [str]) {
+    for i in 0..a.screens.len() { if a.screens[i].stage is .Sending { for l in lines { a.screens[i].log.push(hide_urls(l)) } } }
+}
+
+/// Whether the screen shows a time that changes by itself.
+pub fn App.counting_down(a: App) -> bool { a.screens[a.top()].stage is .Plan }
+
+/// Runs the full-screen interface.
+pub fn run_tui() -> u8
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, Rpc, http.Client, Curve, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false })
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        fail bad("aero tui needs a terminal")
+    }
+    let meter = std.sync.Shared.new_mutex<Meter>(Meter {})
+    let answers = std.sync.Channel.unbounded<Message>()
+    let one = std.sync.Channel.unbounded<Task>()
+    let two = std.sync.Channel.unbounded<Task>()
+    let three = std.sync.Channel.unbounded<Task>()
+    let status = scope {
+        let w0 = fork { run_worker(0, one, answers, meter) }
+        let w1 = fork { run_worker(1, two, answers, meter) }
+        let w2 = fork { run_worker(2, three, answers, meter) }
+        let a = App {}
+        let working = pump(mut h, mut a, one, two, three, answers, meter)
+        let code = terminal.Host.close(move h)
+        // A network call can take many seconds to give up, and nobody waits for its answer now.
+        if working { std.os.exit(code.to_u8()) }
+        one.close()
+        two.close()
+        three.close()
+        let _ = std.tasks.Task.join(move w0)
+        let _ = std.tasks.Task.join(move w1)
+        let _ = std.tasks.Task.join(move w2)
+        code
+    }
+    one.release()
+    two.release()
+    three.release()
+    answers.release()
+    std.sync.Shared.release_mutex(move meter)
+    status.to_u8()
+}

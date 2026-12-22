@@ -1,0 +1,397 @@
+namespace aero
+
+// Work the screens hand to other threads, so drawing and typing never wait for the network.
+
+/// The lists a screen can show.
+@derive(Copy, Eq)
+pub enum List { Pools, Positions, Epochs, Stocks }
+
+pub fn List.action(l: List) -> Action {
+    match l { .Pools => .Pools, .Positions => .Positions, .Epochs => .EpochsLatest, .Stocks => .Stocks }
+}
+
+pub enum Job {
+    /// Loads what quotes need, so the first one is quick.
+    Warm
+    /// The last saved answer of a list.
+    Saved(List)
+    Load { list: List, fresh: bool }
+    Tokens { saved: bool }
+    Run { action: Action, params: Params }
+    Send { plan: Execution, passphrase: str }
+    Seal { phrase: str, passphrase: str, address: Address }
+    Onchain { fresh: bool }
+    Llama { fresh: bool }
+    Dune { fresh: bool }
+}
+
+pub struct Task { pub id: u64, pub generation: u64, pub chain: u64, pub wallet: str, pub job: Job }
+
+/// A finished action: its JSON, readable lines and, for transactions, the plan to review.
+pub struct ActionView { pub json: str, pub lines: Vec<str>, pub header: bool, pub summary: Vec<str>, pub plan: Option<Execution> }
+
+pub enum Answer {
+    Pools(Vec<PoolRow>)
+    Positions(Vec<PositionRow>)
+    Epochs(Vec<EpochRow>)
+    Stocks(Vec<StockRow>)
+    Tokens(Vec<Token>)
+    Ran(ActionView)
+    Sent(Vec<str>)
+    Sealed(Address)
+    Onchain(Onchain)
+    Llama(Option<Llama>)
+    Dune(Option<Dune>)
+    Nothing
+    Failed(str)
+}
+
+/// `saved_ms` is set when the answer came from disk. Every task ends with one `last` message.
+pub struct Message { pub worker: u64, pub id: u64, pub generation: u64, pub saved_ms: u64, pub last: bool, pub answer: Answer }
+
+/// State the drawing thread and the workers share.
+pub struct Meter {
+    pub reads: u64 = 0
+    /// Chain reads of this task stop.
+    pub stopped: u64 = 0
+    /// Chain reads of tasks from before this generation stop.
+    pub generation: u64 = 0
+    /// Progress lines of the running broadcast.
+    pub log: Vec<str> = []
+}
+
+/// Counts chain reads for the spinner, and refuses those of a task that was given up.
+pub layer Rpc.Metered(move meter: std.sync.Shared<std.sync.Mutex<Meter>>, id: u64, generation: u64): Rpc needs { Rpc } {
+    fn send(url: str, bodies: [str], max_in_flight: u64, timeout_ms: u64) -> Vec<Reply> {
+        let stopped = std.sync.Shared.with_mutex(meter) { mut m => m.stopped == id || generation < m.generation }
+        if stopped {
+            let out: Vec<Reply> = []
+            for _ in bodies { out.push(.Failed { code: .ReadFailed, retryable: false, revert: false, retry_after_ms: 0, detail: "stopped" }) }
+            return out
+        }
+        let out = Rpc.send(url, bodies, max_in_flight, timeout_ms)
+        std.sync.Shared.with_mutex(meter) { mut m => m.reads += bodies.len() }
+        out
+    }
+}
+
+/// Keeps the progress lines a broadcast prints, so they show on the screen instead of over it.
+pub layer std.sys.Stdio.ToMeter(move meter: std.sync.Shared<std.sync.Mutex<Meter>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(s: str) { std.sync.Shared.with_mutex(meter) { mut m => for l in s.lines() { m.log.push(l.clone()) } } }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+/// Workers never prompt, and the real terminal belongs to the drawing thread.
+layer std.sys.Tty.Refused: std.sys.Tty {
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "<terminal>") }
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "<terminal>") }
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } {}
+}
+
+/// The key of a list's snapshot, as the TypeScript TUI writes it.
+pub fn list_key(list: List, chain: u64, wallet: str) -> str {
+    match list {
+        .Pools => "pools:{\"chain\":$chain,\"full\":true}"
+        .Epochs => "epochs_latest:{\"chain\":$chain}"
+        .Positions => "positions:{\"chain\":$chain,\"wallet\":\"$wallet\"}"
+        .Stocks => "stocks:{\"chain\":$chain}"
+    }
+}
+
+priv fn list_answer(list: List, json: str) -> Answer fails { Error } {
+    try {
+        match list {
+            .Pools => .Pools(pool_rows(json)?)
+            .Positions => .Positions(position_rows(json)?)
+            .Epochs => { let rows = epoch_rows(json)?; rows.sort_by { a, b => descending(a.votes, b.votes) }; .Epochs(rows) }
+            .Stocks => .Stocks(stock_rows(json)?)
+        }
+    } catch { std.json.Bad { .. } => fail bad("The answer could not be read") }
+}
+
+priv fn tokens_json(tokens: [Token]) -> str {
+    let j = Json.compact()
+    j.arr()
+    for t in tokens {
+        j.obj()
+        j.f_int("chainId", t.chain_id.to_i64())
+        j.f_str("chainName", t.chain_name)
+        j.f_str("tokenAddress", t.id_text())
+        j.f_str("symbol", t.symbol)
+        j.f_int("decimals", t.decimals.to_i64())
+        j.f_bool("listed", t.listed)
+        j.f_bool("emerging", t.emerging)
+        if t.native { j.f_addr("wrappedTokenAddress", t.address) }
+        j.end_obj()
+    }
+    j.end_arr()
+    j.text()
+}
+
+priv fn read_tokens(json: str) -> Vec<Token> fails { std.json.Bad, Error } {
+    let out: Vec<Token> = []
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(x) {
+        let id = x.field("tokenAddress")?.as_str()?
+        let wrapped = x.opt_str("wrappedTokenAddress")?
+        let native = !id.starts_with("0x")
+        if native && wrapped.is_none() { continue }
+        out.push(Token {
+            chain_id: x.field("chainId")?.as_u64()?, chain_name: x.str_or("chainName", "")?, symbol: x.field("symbol")?.as_str()?,
+            address: Address.parse(if native { wrapped ?? "" } else { id })?, native, decimals: x.field("decimals")?.as_u64()?,
+            listed: x.bool_or("listed", true)?, emerging: x.bool_or("emerging", false)?,
+        })
+    }
+    out
+}
+
+/// Chain settings with the TUI's own limits, unless the environment sets them.
+priv fn tuned_client(chain: u64) -> Client needs { std.sys.Env } fails { Error } {
+    let s = get_chain_settings(chain)?
+    if std.sys.Env.var("SUGAR_QUOTE_MAX_PATHS").is_none() { s.quote_max_paths = 128.0 }
+    if std.sys.Env.var("SUGAR_QUOTE_BATCH_SIZE").is_none() { s.quote_batch_size = 32.0 }
+    if std.sys.Env.var("SUGAR_PRICING_CACHE_TIMEOUT_SECONDS").is_none() { s.pricing_cache_seconds = 30.0 }
+    let own_rpc = std.sys.Env.var("SUGAR_RPC_URI").is_some() || std.sys.Env.var("SUGAR_RPC_URI_$chain").is_some()
+    if own_rpc && std.sys.Env.var("SUGAR_REQUEST_CONCURRENCY").is_none() { s.request_concurrency = 16.0 }
+    Client.with_settings(move s, .None)
+}
+
+priv fn load_ve(mut c: Client) -> Option<VeStats> needs { Rpc, std.sys.Clock } fails { Error } {
+    let .Some(address) = c.settings.token else { return .None }
+    if !(c.settings.chain_id == 8453 || c.settings.chain_id == 10) { return .None }
+    let ve = c.read_address("ve", c.settings.voter, "ve()", [])?
+    let price = if c.get_token(address.text())? is .Some(t) { price_of(c.get_prices([t.clone()])?, t) ?? 0.0 } else { 0.0 }
+    .Some(VeStats {
+        locked: units_to_f64(c.read_word("supply", ve, "supply()", [])?, 18),
+        votes: units_to_f64(c.read_word("totalSupply", ve, "totalSupply()", [])?, 18),
+        nfts: units_to_f64(c.read_word("tokenId", ve, "tokenId()", [])?, 0),
+        supply: units_to_f64(c.read_word("totalSupply", address, "totalSupply()", [])?, 18),
+        price,
+    })
+}
+
+priv fn fetch(move requests: Vec<http.ClientRequest>, who: str) -> Vec<Vec<u8>> needs { http.Client } fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    for r in http.Client.execute_all(requests, 4) {
+        match r {
+            .Ok(response) => {
+                if !response.is_ok() { fail bad("$who answered HTTP ${response.status}") }
+                out.push(response.body.clone())
+            }
+            .Err(_) => fail bad("$who can't be reached")
+        }
+    }
+    out
+}
+
+priv fn limited(move r: http.ClientRequest, ms: u64) -> http.ClientRequest {
+    r.with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }).with_max_response_bytes(134_217_728)
+}
+
+priv fn load_llama(chain: u64) -> Option<Llama> needs { http.Client, std.sys.Clock } fails { Error } {
+    let slug = if chain == 8453 { "aerodrome" } else if chain == 10 { "velodrome" } else { return .None }
+    let base = "https://api.llama.fi"
+    let requests: Vec<http.ClientRequest> = []
+    for path in ["summary/fees/$slug", "summary/dexs/$slug", "protocol/$slug"] { requests.push(limited(http.ClientRequest.get("$base/$path"), 20_000)) }
+    let bodies = fetch(move requests, "DefiLlama")?
+    try { .Some(parse_llama(bodies[0], bodies[1], bodies[2], now_ms() / 1000)?) } catch { std.json.Bad { .. } => fail bad("DefiLlama's answer could not be read") }
+}
+
+const SHARE_SQL: str = "SELECT CASE WHEN lower(project) LIKE 'aerodrome%' THEN 'Aerodrome' WHEN lower(project) LIKE 'uniswap%' THEN 'Uniswap' WHEN lower(project) LIKE 'pancake%' THEN 'PancakeSwap' ELSE project END AS name, SUM(amount_usd) AS volume24h FROM dex.trades WHERE blockchain = 'base' AND block_time >= NOW() - INTERVAL '1' DAY AND amount_usd IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
+// Weeks start on Thursday, as voting epochs do.
+const WEEKLY_SQL: str = "SELECT CAST(floor(to_unixtime(block_time) / 604800) * 604800 AS bigint) AS ts, SUM(amount_usd) AS volume FROM dex.trades WHERE blockchain = 'base' AND lower(project) LIKE 'aerodrome%' AND block_time >= NOW() - INTERVAL '112' DAY AND amount_usd IS NOT NULL GROUP BY 1 ORDER BY 1"
+
+priv fn with_key(move r: http.ClientRequest, key: str) -> http.ClientRequest fails { Error } {
+    try { r.with_header("X-Dune-API-Key", key)? } catch { _ => fail bad("The Dune API key has characters a key can't have") }
+}
+
+priv fn dune_get(path: str, key: str) -> http.ClientRequest fails { Error } {
+    with_key(limited(http.ClientRequest.get("https://api.dune.com/api/v1/$path"), 20_000), key)?
+}
+
+/// Runs both queries on Dune and waits for them, for at most 45 seconds.
+priv fn run_sql(key: str) -> (Vec<u8>, Vec<u8>) needs { http.Client, std.sys.Clock } fails { Error } {
+    let starts: Vec<http.ClientRequest> = []
+    for sql in [SHARE_SQL, WEEKLY_SQL] {
+        let request = limited(http.ClientRequest.post("https://api.dune.com/api/v1/sql/execute"), 20_000)
+            .with_json_body("{\"sql\":${json_quote(sql)},\"performance\":\"medium\"}")
+        starts.push(with_key(move request, key)?)
+    }
+    let ids: Vec<str> = []
+    for body in fetch(move starts, "Dune")? {
+        let id: Option<str> = try { std.json.Cursor.new(body).field("execution_id")?.as_str()? }
+        ids.push(id ?? "")
+    }
+    let done: Vec<Vec<u8>> = [[], []]
+    let settled: Vec<bool> = [ids[0].is_empty(), ids[1].is_empty()]
+    let deadline = std.sys.Clock.now() + 45_000_000_000
+    while !(settled[0] && settled[1]) && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(1500))
+        for i in 0..2 {
+            if settled[i] { continue }
+            let bodies = fetch([dune_get("execution/${ids[i]}/results?limit=50", key)?], "Dune")?
+            let body = bodies.pop() ?? []
+            let state: Option<str> = try { std.json.Cursor.new(body).str_or("state", "")? }
+            let name = state ?? ""
+            if name == "QUERY_STATE_COMPLETED" { done[i] = body; settled[i] = true }
+            else if name == "QUERY_STATE_FAILED" || name == "QUERY_STATE_CANCELLED" { settled[i] = true }
+        }
+    }
+    let weekly = done.pop() ?? []
+    (done.pop() ?? [], weekly)
+}
+
+priv fn load_dune(chain: u64) -> Option<Dune> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if chain != 8453 { return .None }
+    let .Some(key) = dune_key() else { fail bad("Set DUNE_API_KEY to load Dune Analytics") }
+    let voters: Result<Vec<Vec<u8>>, Error> = try fetch([dune_get("query/7907454/results?limit=80&filters=is_partial%20%3D%20false&sort_by=e%20desc", key)?], "Dune")
+    let sql: Result<(Vec<u8>, Vec<u8>), Error> = try run_sql(key)
+    let empty: (Vec<u8>, Vec<u8>) = ([], [])
+    let failed: Option<str> = if voters is .Err(e) { if sql is .Err(_) { .Some(e.message.clone()) } else { .None } } else { .None }
+    if failed is .Some(message) { fail bad(message) }
+    let boards = voters.ok() ?? []
+    let board = boards.pop() ?? []
+    let tables = sql.ok() ?? empty
+    try { .Some(parse_dune(tables.0, tables.1, board, now_ms() / 1000)?) } catch { std.json.Bad { .. } => fail bad("Dune's answer could not be read") }
+}
+
+/// An answer kept on disk for up to a day. `ttl_ms` is how old it may be before it's loaded again.
+priv fn saved_answer(key: str, ttl_ms: u64) -> Option<(str, u64, bool)> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if read_snapshot(key) is .Some(s) { return .Some((s.data.clone(), s.saved_ms, now_ms() < s.saved_ms + ttl_ms)) }
+    .None
+}
+
+/// The passphrase opens the wallet here, off the drawing thread, because that takes a while on purpose.
+priv fn broadcast(mut c: Client, mut plan: Execution, passphrase: str) -> Vec<str>
+    needs { Rpc, Curve, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error }
+{
+    let .Some(record) = local_wallet_json()? else { fail bad("no local wallet is stored") }
+    let key = derive_key(open_wallet(record, passphrase)?)?
+    let hashes = send_plan(mut plan, c.settings.rpc_url, key)?
+    c.invalidate()
+    hashes
+}
+
+priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64) -> Answer
+    needs { Rpc, http.Client, Curve, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Error }
+{
+    match t.job {
+        .Warm => {
+            let _ = c.get_pools_for_swaps()?
+            let anchors: Vec<Token> = []
+            for name in [c.settings.native_symbol.clone(), c.settings.stable_token.text()] { if c.get_token(name)? is .Some(x) { anchors.push(x.clone()) } }
+            let _ = c.get_prices(anchors)?
+            .Nothing
+        }
+        .Saved(list) => {
+            if read_snapshot(list_key(list, t.chain, t.wallet)) is .Some(s) {
+                let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: s.saved_ms, last: false, answer: list_answer(list, s.data)? })
+            }
+            .Nothing
+        }
+        .Load { list, fresh } => {
+            if fresh { c.invalidate() }
+            let p = Params.new()
+            p.set("chain", .Num(t.chain.to_f64()))
+            if !t.wallet.is_empty() { p.set("wallet", .Text(t.wallet.clone())) }
+            if list is .Pools { p.set("full", .Flag(true)) }
+            let result = execute_action(mut c, list.action(), p)?
+            let answer = list_answer(list, result.json)?
+            if !(list is .Stocks) { write_snapshot(list_key(list, t.chain, t.wallet), result.json) }
+            answer
+        }
+        .Tokens { saved } => {
+            let key = "token_catalog:{\"chain\":${t.chain}}"
+            if saved {
+                if read_snapshot(key) is .Some(s) {
+                    let tokens: Option<Vec<Token>> = try { read_tokens(s.data)? }
+                    if tokens is .Some(list) { let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: s.saved_ms, last: false, answer: .Tokens(dedupe_tokens(list)) }) }
+                }
+                return .Nothing
+            }
+            let list = dedupe_tokens(c.get_all_tokens(true)?)
+            write_snapshot(key, tokens_json(list))
+            .Tokens(list)
+        }
+        .Run { action, params } => {
+            let p = params.clone()
+            resolve_tokens(mut c, action, mut p, false)?
+            let result = execute_action(mut c, action, p)?
+            let shown = human_lines(action, result.json)
+            let plan: Option<Execution> = if result.transactions.is_empty() { .None }
+                else { .Some(Execution.new(t.chain, Address.parse(p.text("wallet") ?? "")?, result.transactions)?) }
+            let empty = action.is_tx() && plan.is_none()
+            .Ran(ActionView { json: result.json, lines: if empty { ["Already balanced. No transactions needed."] } else { shown.0 }, header: shown.1, summary: result.summary, plan })
+        }
+        .Send { plan, passphrase } => { let mine = plan.clone(); .Sent(broadcast(mut c, mut mine, passphrase)?) }
+        .Seal { phrase, passphrase, address } => {
+            let record = seal_wallet(phrase, passphrase, address)?
+            private_dir(wallet_dir())?
+            write_private(wallet_file("wallet.enc"), base64(std.bytes.of_str(record)), true)?
+            .Sealed(address)
+        }
+        .Onchain { fresh } => {
+            let key = "aero_onchain:${t.chain}"
+            if saved_answer(key, 0) is .Some(s) {
+                let old: Option<Onchain> = try { std.json.decode<Onchain>(s.0)? }
+                if old is .Some(o) { let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: s.1, last: false, answer: .Onchain(o.clone()) }) }
+            }
+            if fresh { c.invalidate() }
+            let pools = c.get_pools()?
+            let epochs = c.get_latest_pool_epochs()?
+            // Lock figures are extra. The rest still shows when they can't be read.
+            let ve: Result<Option<VeStats>, Error> = try load_ve(mut c)
+            let o = build_onchain(pools, epochs, ve.ok() ?? .None)
+            write_snapshot(key, std.json.encode<Onchain>(o))
+            .Onchain(o)
+        }
+        .Llama { fresh } => {
+            let key = "aero_llama:${t.chain}"
+            if saved_answer(key, 300_000) is .Some(s) {
+                let old: Option<Llama> = try { std.json.decode<Llama>(s.0)? }
+                if old is .Some(o) {
+                    if s.2 && !fresh { return .Llama(.Some(o.clone())) }
+                    let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: s.1, last: false, answer: .Llama(.Some(o.clone())) })
+                }
+            }
+            let report = load_llama(t.chain)?
+            if report is .Some(x) { write_snapshot(key, std.json.encode<Llama>(x)) }
+            .Llama(report)
+        }
+        .Dune { fresh } => {
+            let key = "aero_dune:${t.chain}"
+            if saved_answer(key, 300_000) is .Some(s) {
+                let old: Option<Dune> = try { std.json.decode<Dune>(s.0)? }
+                if old is .Some(o) {
+                    if s.2 && !fresh { return .Dune(.Some(o.clone())) }
+                    let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: s.1, last: false, answer: .Dune(.Some(o.clone())) })
+                }
+            }
+            let report = load_dune(t.chain)?
+            if report is .Some(x) { write_snapshot(key, std.json.encode<Dune>(x)) }
+            .Dune(report)
+        }
+    }
+}
+
+/// Takes tasks until the channel closes. One client per worker keeps its reads between tasks.
+pub fn run_worker(worker: u64, tasks: std.sync.Channel<Task>, out: std.sync.Channel<Message>, meter: std.sync.Shared<std.sync.Mutex<Meter>>)
+    needs { Rpc, http.Client, Curve, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let kept: Option<Client> = .None
+    loop {
+        let t = try { tasks.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let answer: Answer = try {
+            let same = if kept is .Some(old) { old.settings.chain_id == t.chain } else { false }
+            let c = if same { std.mem.take(mut kept) ?? tuned_client(t.chain)? } else { tuned_client(t.chain)? }
+            c.account = if t.wallet.is_empty() { .None } else { .Some(Address.parse(t.wallet)?) }
+            let result: Result<Answer, Error> = provide { Rpc.Metered(meter.share(), t.id, t.generation), std.sys.Stdio.ToMeter(meter.share()), std.sys.Tty.Refused } { try work(mut c, t, out, worker) }
+            kept = .Some(move c)
+            match move result { .Ok(a) => a, .Err(e) => .Failed(hide_urls(e.message)) }
+        } catch { Error { message, .. } => .Failed(message) }
+        let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: 0, last: true, answer: move answer })
+    }
+}

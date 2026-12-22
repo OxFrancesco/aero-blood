@@ -1,0 +1,1346 @@
+namespace aero
+
+// The TUI's state and what every key does to it. Nothing here draws or waits.
+
+pub enum Press { Char(str), Ctrl(u8), Enter, Escape, Up, Down, Left, Right, PageUp, PageDown, Home, End, Tab, BackTab, Backspace, Delete, Paste(str) }
+
+/// One line of editable text.
+pub struct Field { pub text: str = "", pub at: u64 = 0 }
+
+pub fn Field.of(text: str) -> Field { Field { text: text.clone(), at: text.len() } }
+
+priv fn Field.insert(mut f: Field, piece: str) {
+    f.text = "${cut(f.text, 0, f.at)}$piece${cut(f.text, f.at, f.text.len())}"
+    f.at += piece.len()
+}
+
+priv fn before(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 { i -= 1; if s.is_char_boundary(i) { break } }
+    i
+}
+
+priv fn after(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() { i += 1; if s.is_char_boundary(i) { break } }
+    i
+}
+
+/// Applies an editing key. Returns whether the key was one.
+pub fn Field.press(mut f: Field, k: Press) -> bool {
+    match k {
+        .Char(c) => f.insert(c)
+        // A pasted line break would end a passphrase in a character nobody sees.
+        .Paste(p) => f.insert(p.replace("\r\n", "\n").replace("\r", "\n").trim().replace("\n", " "))
+        .Backspace => { let from = before(f.text, f.at); f.text = "${cut(f.text, 0, from)}${cut(f.text, f.at, f.text.len())}"; f.at = from }
+        .Delete => { f.text = "${cut(f.text, 0, f.at)}${cut(f.text, after(f.text, f.at), f.text.len())}" }
+        .Left => { f.at = before(f.text, f.at) }
+        .Right => { f.at = after(f.text, f.at) }
+        .Home | .Ctrl('a') => { f.at = 0 }
+        .End | .Ctrl('e') => { f.at = f.text.len() }
+        .Ctrl('u') => { f.text = cut(f.text, f.at, f.text.len()); f.at = 0 }
+        .Ctrl('w') => {
+            let from = f.at
+            while from > 0 && f.text.byte(from - 1) == ' ' { from -= 1 }
+            while from > 0 && f.text.byte(from - 1) != ' ' { from -= 1 }
+            f.text = "${cut(f.text, 0, from)}${cut(f.text, f.at, f.text.len())}"
+            f.at = from
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Rows from a worker, with where they came from.
+pub struct Feed<T> {
+    pub items: Vec<T> = []
+    pub loaded: bool = false
+    pub busy: bool = false
+    /// When the rows were saved, while they still come from disk.
+    pub saved_ms: u64 = 0
+    pub live_ms: u64 = 0
+    pub error: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Route { Home, Pools, Positions, Epochs, Stocks, Indices, Editor, Analytics, Wallet, Form }
+
+@derive(Copy, Eq)
+pub enum Stage { Edit, Running, Result, Plan, Sending, Sent }
+
+pub struct Screen {
+    pub route: Route
+    pub cursor: u64 = 0
+    pub scroll: u64 = 0
+    pub filter: Field = Field {}
+    /// Positions of the rows that pass the filter, in display order.
+    pub shown: Vec<u64> = []
+    /// Analytics: the open tab and how pools are sorted.
+    pub tab: u64 = 0
+    pub lens: u64 = 0
+    /// Stocks: only held ones, and the order.
+    pub held: bool = false
+    pub sort: u64 = 0
+    // Forms
+    pub action: Action = .Swap
+    pub params: Vec<Param> = []
+    pub values: Vec<Field> = []
+    pub flags: Vec<bool> = []
+    pub more: bool = false
+    pub pool_is_cl: bool = false
+    pub stage: Stage = .Edit
+    /// The task this form waits for. Answers to any other task are ignored.
+    pub task: u64 = 0
+    pub result: Option<ActionView> = .None
+    pub raw: bool = false
+    pub log: Vec<str> = []
+    pub hashes: Vec<str> = []
+    // Index editor
+    pub name: str = ""
+    pub existing: bool = false
+    pub weights: Vec<Option<u64>> = []
+}
+
+pub struct Item { pub label: str, pub detail: str = "", pub hint: str = "", pub value: str, pub search: str = "" }
+
+@derive(Copy, Eq)
+pub enum DialogKind { Select, Confirm, Prompt, Words }
+
+pub enum Purpose {
+    Command
+    Chain
+    PoolMenu { lp: str, is_cl: bool }
+    PositionMenu { lp: str, id: str, is_cl: bool }
+    PickToken(u64)
+    PickPool(u64)
+    PickPosition
+    StockSort
+    StockFind
+    Lens
+    IndexName
+    Weight(u64)
+    DropIndex(str)
+    Overwrite(bool)
+    Phrase
+    UseAddress
+    ShowWords
+    PassNew
+    PassAgain
+    Unlock
+    DropWallet
+    Disconnect
+}
+
+pub struct Dialog {
+    pub kind: DialogKind
+    pub title: str
+    pub purpose: Purpose
+    pub message: str = ""
+    pub items: Vec<Item> = []
+    pub shown: Vec<u64> = []
+    pub cursor: u64 = 0
+    pub field: Field = Field {}
+    pub mask: bool = false
+    pub yes: bool = false
+    pub yes_label: str = "Confirm"
+    pub danger: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Tone { Info, Success, Warning, Error }
+
+pub struct Toast { pub tone: Tone, pub title: str, pub message: str, pub until_ms: u64 }
+
+pub struct App {
+    pub now: u64 = 0
+    pub chain: u64 = 8453
+    pub wallet: Option<ActiveWallet> = .None
+    pub local: Option<Address> = .None
+    pub wallet_error: str = ""
+    pub screens: Vec<Screen> = [Screen { route: .Home }]
+    pub dialogs: Vec<Dialog> = []
+    pub toasts: Vec<Toast> = []
+    /// A broadcast is running. Leaving needs two presses of ctrl+c.
+    pub busy: bool = false
+    pub armed_ms: u64 = 0
+    pub quit: bool = false
+    pub reads: u64 = 0
+    // Work for other threads
+    pub generation: u64 = 1
+    pub last_task: u64 = 0
+    pub stop: u64 = 0
+    pub queue: Vec<(u64, bool, Task)> = []
+    pub idle: Vec<bool> = [true, true, true]
+    /// Tasks without a last answer yet, and what they load.
+    pub sent: Vec<(u64, str)> = []
+    // Data of the current chain and wallet
+    pub pools: Feed<PoolRow> = Feed<PoolRow> {}
+    pub positions: Feed<PositionRow> = Feed<PositionRow> {}
+    pub epochs: Feed<EpochRow> = Feed<EpochRow> {}
+    pub stocks: Feed<StockRow> = Feed<StockRow> {}
+    pub tokens: Vec<Token> = []
+    pub tokens_error: str = ""
+    pub onchain: Option<Onchain> = .None
+    pub onchain_busy: bool = false
+    pub onchain_error: str = ""
+    pub llama: Option<Llama> = .None
+    pub llama_busy: bool = false
+    pub llama_error: str = ""
+    pub dune: Option<Dune> = .None
+    pub dune_busy: bool = false
+    pub dune_error: str = ""
+    pub indices: Vec<StockIndex> = []
+    // A wallet being created or restored
+    pub phrase: str = ""
+    pub passphrase: str = ""
+    pub address: Address = ADDRESS_ZERO
+    pub sealing: bool = false
+}
+
+pub fn App.top(a: App) -> u64 { a.screens.len() - 1 }
+
+pub fn App.wallet_text(a: App) -> str { if a.wallet is .Some(w) { w.address().text() } else { "" } }
+
+pub fn App.toast(mut a: App, tone: Tone, title: str, message: str) {
+    a.toasts.push(Toast { tone, title: title.clone(), message: message.clone(), until_ms: a.now + 5000 })
+    if a.toasts.len() > 4 { let _ = try a.toasts.remove(0) }
+}
+
+/// Drops toasts that have had their time. Returns whether any went.
+pub fn App.expire(mut a: App) -> bool {
+    let kept: Vec<Toast> = []
+    for t in a.toasts { if t.until_ms > a.now { kept.push(t.clone()) } }
+    let gone = kept.len() != a.toasts.len()
+    a.toasts = kept
+    gone
+}
+
+// Work
+
+/// Queues a task and returns its number. `urgent` work goes before anything loaded in advance.
+priv fn App.ask(mut a: App, worker: u64, urgent: bool, move job: Job) -> u64 {
+    a.last_task += 1
+    let name = match job {
+        .Load { list: .Pools, .. } => "pools", .Load { list: .Positions, .. } => "positions", .Load { list: .Epochs, .. } => "epochs", .Load { list: .Stocks, .. } => "stocks"
+        .Onchain { .. } => "onchain", .Llama { .. } => "llama", .Dune { .. } => "dune", .Tokens { saved: false } => "tokens", .Seal { .. } => "seal", _ => ""
+    }
+    if !name.is_empty() { a.sent.push((a.last_task, name)) }
+    a.queue.push((worker, urgent, Task { id: a.last_task, generation: a.generation, chain: a.chain, wallet: a.wallet_text(), job: move job }))
+    a.last_task
+}
+
+/// Tasks for workers that have nothing to do. Each worker gets one at a time.
+pub fn App.dispatch(mut a: App) -> Vec<(u64, Task)> {
+    let out: Vec<(u64, Task)> = []
+    for w in 0..a.idle.len() {
+        if !a.idle[w] { continue }
+        let pick: Option<u64> = .None
+        for i in 0..a.queue.len() {
+            if a.queue[i].0 != w { continue }
+            if a.queue[i].1 { pick = .Some(i); break }
+            if pick.is_none() { pick = .Some(i) }
+        }
+        if pick is .Some(i) {
+            let q = try a.queue.remove(i)
+            if q is .Ok(entry) { a.idle[w] = false; out.push((w, entry.2.clone())) }
+        }
+    }
+    out
+}
+
+priv fn App.busy_list(a: App, l: List) -> bool {
+    match l { .Pools => a.pools.busy, .Positions => a.positions.busy, .Epochs => a.epochs.busy, .Stocks => a.stocks.busy }
+}
+
+priv fn App.set_busy(mut a: App, l: List, on: bool) {
+    match l { .Pools => { a.pools.busy = on }, .Positions => { a.positions.busy = on }, .Epochs => { a.epochs.busy = on }, .Stocks => { a.stocks.busy = on } }
+}
+
+priv fn App.list_age(a: App, l: List) -> Option<u64> {
+    let live = match l { .Pools => a.pools.live_ms, .Positions => a.positions.live_ms, .Epochs => a.epochs.live_ms, .Stocks => a.stocks.live_ms }
+    if live == 0 { .None } else { .Some(a.now - std.num.min(live, a.now)) }
+}
+
+/// Loads a list unless it's fresh or already on its way.
+pub fn App.want(mut a: App, l: List, urgent: bool, fresh: bool) {
+    if l is .Positions && a.wallet.is_none() { return }
+    if l is .Stocks && a.chain != 8453 { return }
+    if a.busy_list(l) {
+        // It may be waiting behind work done in advance.
+        if urgent { for i in 0..a.queue.len() { if a.queue[i].2.job is .Load { list, .. } { if list == l { a.queue[i].1 = true } } } }
+        return
+    }
+    let age = a.list_age(l)
+    if !fresh { if age is .Some(ms) { if ms < 60_000 { return } } }
+    a.set_busy(l, true)
+    if age.is_none() && !(l is .Stocks) { let _ = a.ask(2, urgent, .Saved(l)) }
+    let _ = a.ask(1, urgent, .Load { list: l, fresh })
+}
+
+priv fn App.want_analytics(mut a: App, fresh: bool) {
+    if !a.onchain_busy && (fresh || a.onchain.is_none()) { a.onchain_busy = true; a.onchain_error = ""; let _ = a.ask(1, true, .Onchain { fresh }) }
+    a.want_llama(fresh)
+    // Every Dune load spends the user's Dune credits, so it waits until this screen opens.
+    if a.chain == 8453 && !a.dune_busy && (fresh || a.dune.is_none()) { a.dune_busy = true; a.dune_error = ""; let _ = a.ask(2, true, .Dune { fresh }) }
+}
+
+priv fn App.want_llama(mut a: App, fresh: bool) {
+    if !(a.chain == 8453 || a.chain == 10) || a.llama_busy || (a.llama.is_some() && !fresh) { return }
+    a.llama_busy = true
+    a.llama_error = ""
+    let _ = a.ask(2, true, .Llama { fresh })
+}
+
+/// Starts loading what people usually open first.
+pub fn App.warm(mut a: App) {
+    let _ = a.ask(2, true, .Tokens { saved: true })
+    a.want_llama(false)
+    let _ = a.ask(0, false, .Warm)
+    let _ = a.ask(0, false, .Tokens { saved: false })
+    a.want(.Pools, false, false)
+    a.want(.Positions, false, false)
+    a.want(.Epochs, false, false)
+}
+
+/// Forgets everything that belongs to the previous chain. Its tasks stop.
+priv fn App.reset_data(mut a: App) {
+    a.generation += 1
+    a.queue.clear()
+    a.sent.clear()
+    a.pools = Feed<PoolRow> {}
+    a.positions = Feed<PositionRow> {}
+    a.epochs = Feed<EpochRow> {}
+    a.stocks = Feed<StockRow> {}
+    a.tokens.clear()
+    a.tokens_error = ""
+    a.onchain = .None
+    a.onchain_busy = false
+    a.onchain_error = ""
+    a.llama = .None
+    a.llama_busy = false
+    a.llama_error = ""
+    a.dune = .None
+    a.dune_busy = false
+    a.dune_error = ""
+}
+
+pub fn chain_title(id: u64) -> str {
+    match id {
+        10 => "OP Mainnet", 130 => "Unichain", 252 => "Fraxtal", 1135 => "Lisk", 1868 => "Soneium", 5330 => "Superseed"
+        8453 => "Base", 34443 => "Mode", 42220 => "Celo", 57073 => "Ink", _ => "Chain $id"
+    }
+}
+
+pub fn App.set_chain(mut a: App, id: u64) {
+    if id == a.chain { return }
+    a.chain = id
+    a.reset_data()
+    // Plans, results and picked pools belong to one chain.
+    let at = a.top()
+    if a.screens[at].route is .Form {
+        let action = a.screens[at].action
+        a.screens[at] = form_screen(action)
+    }
+    a.warm()
+    a.enter()
+    a.toast(.Info, "Chain switched", chain_title(id))
+}
+
+/// Reads the stored wallets again. Returns whether the active one changed.
+pub fn App.refresh_wallet(mut a: App) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let old = a.wallet_text()
+    let found: Result<Option<ActiveWallet>, Error> = try active_wallet()
+    a.wallet_error = ""
+    match found {
+        .Ok(w) => { a.wallet = w.clone() }
+        .Err(e) => { a.wallet = .None; a.wallet_error = e.message.clone() }
+    }
+    let local: Result<Option<Address>, Error> = try local_wallet_address()
+    match local {
+        .Ok(x) => { a.local = x }
+        .Err(e) => { a.local = .None; a.wallet_error = e.message.clone() }
+    }
+    if a.wallet_text() == old { return false }
+    a.positions = Feed<PositionRow> {}
+    a.stocks = Feed<StockRow> {}
+    a.want(.Positions, false, false)
+    true
+}
+
+// Navigation
+
+pub fn form_screen(action: Action) -> Screen {
+    let s = Screen { route: .Form, action, params: action.spec().params }
+    for p in s.params {
+        s.values.push(Field.of(if p.required && !p.choices.is_empty() { p.choices[0] } else { "" }))
+        s.flags.push(p.default_on || p.form_on)
+    }
+    s
+}
+
+/// Opens a screen with some form values filled in.
+priv fn App.push_form(mut a: App, action: Action, preset: [(str, str)], is_cl: bool) {
+    let s = form_screen(action)
+    s.pool_is_cl = is_cl
+    for i in 0..s.params.len() { for p in preset { if s.params[i].name == p.0 { s.values[i] = Field.of(p.1) } } }
+    a.screens.push(s)
+    // Start at the first row that still needs an answer.
+    let at = a.top()
+    let rows = a.screens[at].rows()
+    for i in 0..rows.len() {
+        if rows[i] < a.screens[at].params.len() { if a.screens[at].values[rows[i]].text.is_empty() && !(a.screens[at].params[rows[i]].kind is .Boolean) { a.screens[at].cursor = i; break } }
+    }
+}
+
+priv fn App.push(mut a: App, route: Route) needs { std.sys.Env, std.sys.Fs } {
+    a.screens.push(Screen { route })
+    if route is .Wallet { let _ = a.refresh_wallet() }
+    if route is .Indices { a.load_indices() }
+    a.enter()
+}
+
+priv fn App.pop(mut a: App) {
+    if a.screens.len() > 1 { let _ = try a.screens.pop(); a.refilter() }
+}
+
+/// Loads what the screen on top shows.
+priv fn App.enter(mut a: App) {
+    match a.screens[a.top()].route {
+        .Pools => a.want(.Pools, true, false)
+        .Positions => a.want(.Positions, true, false)
+        .Epochs => a.want(.Epochs, true, false)
+        .Stocks => a.want(.Stocks, true, false)
+        .Analytics => a.want_analytics(false)
+        _ => {}
+    }
+    a.refilter()
+}
+
+priv fn App.load_indices(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    let found: Result<Vec<StockIndex>, Error> = try list_indices()
+    match found { .Ok(list) => { a.indices = list.clone() }, .Err(e) => a.toast(.Error, "Can't read the indices", e.message) }
+}
+
+/// The home menu: what it says and where it goes.
+pub const MENU: [(str, str, str); 11] = [
+    ("Swap", "trade tokens through the best route", "swap"), ("Quote", "check a price without a transaction", "quote"),
+    ("Pools", "browse pools by TVL", "pools"), ("Add liquidity", "deposit into a pool or create one", "deposit"),
+    ("Positions", "your liquidity and rewards", "positions"), ("Stocks", "tokenized stocks on Base", "stocks"),
+    ("Indices", "weighted baskets of stocks", "indices"), ("Epochs", "votes, fees and incentives", "epochs"),
+    ("Analytics", "protocol health and yields", "analytics"), ("Lock veNFT", "lock AERO or VELO for votes", "create_venft"),
+    ("Wallet", "connect, create or restore", "wallet"),
+]
+
+/// Opens a screen or an action's form by name.
+pub fn App.go(mut a: App, name: str) needs { std.sys.Env, std.sys.Fs } {
+    match name {
+        "pools" => a.push(.Pools)
+        "positions" => a.push(.Positions)
+        "stocks" => a.push(.Stocks)
+        "indices" => a.push(.Indices)
+        "epochs" => a.push(.Epochs)
+        "analytics" => a.push(.Analytics)
+        "wallet" => a.push(.Wallet)
+        "home" => { a.screens = [Screen { route: .Home }] }
+        "chain" => a.open_chains()
+        "quit" => a.ask_quit()
+        "epoch_history" => a.push_form(.Epochs, [], false)
+        _ => { if Action.parse(name) is .Some(action) { a.push_form(action, [], false) } }
+    }
+}
+
+/// Quits, but not in the middle of a broadcast unless asked twice within three seconds.
+pub fn App.ask_quit(mut a: App) {
+    if a.busy && !(a.armed_ms > 0 && a.now < a.armed_ms + 3000) {
+        a.armed_ms = a.now
+        a.toast(.Warning, "Broadcast in progress", "Press ctrl+c again within 3s to quit anyway")
+        return
+    }
+    a.quit = true
+}
+
+// Lists
+
+/// Works out which rows pass the filter.
+pub fn App.refilter(mut a: App) {
+    let at = a.top()
+    let query = a.screens[at].filter.text.clone()
+    let hits: Vec<(u64, u64)> = []
+    match a.screens[at].route {
+        .Pools => { for i in 0..a.pools.items.len() { if row_score(query, "${a.pools.items[i].symbol} ${a.pools.items[i].kind} ${a.pools.items[i].lp}") is .Some(s) { hits.push((s, i)) } } }
+        .Positions => { for i in 0..a.positions.items.len() { if row_score(query, "${a.positions.items[i].symbol} ${a.positions.items[i].id} ${a.positions.items[i].lp}") is .Some(s) { hits.push((s, i)) } } }
+        .Epochs => { for i in 0..a.epochs.items.len() { if row_score(query, "${a.epochs.items[i].symbol} ${a.epochs.items[i].lp}") is .Some(s) { hits.push((s, i)) } } }
+        .Stocks => {
+            let all = stock_catalog()
+            for i in 0..all.len() {
+                if !query.is_empty() && !std.text.lower("${all[i].symbol} ${all[i].name}").contains(std.text.lower(query)) { continue }
+                let found = a.stock_row(all[i].symbol)
+                let held = if found is .Some(r) { r.balance ?? 0.0 } else { 0.0 }
+                if a.screens[at].held && held <= 0.0 { continue }
+                let worth = if found is .Some(r) { held * (r.price ?? 0.0) } else { 0.0 }
+                // The largest value sorts first, so values are counted down from the top.
+                let order = if a.screens[at].sort == 2 { 1_000_000_000_000_000 - std.num.min(worth * 100.0, 1.0e15).to_u64() } else { 0 }
+                hits.push((order, i))
+            }
+            if a.screens[at].sort == 1 { hits.sort_by { x, y => std.text.lower(all[x.1].name).cmp(std.text.lower(all[y.1].name)) } }
+        }
+        _ => return
+    }
+    if !query.is_empty() || a.screens[at].sort == 2 { hits.sort_by { x, y => x.0.cmp(y.0) } }
+    let shown: Vec<u64> = []
+    for h in hits { shown.push(h.1) }
+    a.screens[at].cursor = std.num.min(a.screens[at].cursor, if shown.is_empty() { 0 } else { shown.len() - 1 })
+    a.screens[at].shown = shown
+}
+
+priv fn row_score(query: str, text: str) -> Option<u64> { if query.is_empty() { .Some(0) } else { fuzzy_score(query, text) } }
+
+pub fn App.stock_row(a: App, symbol: str) -> Option<StockRow> {
+    for r in a.stocks.items { if r.symbol == symbol { return .Some(r.clone()) } }
+    .None
+}
+
+/// Moves a cursor by `by` in a list of `n`, stopping at the ends.
+priv fn moved(at: u64, n: u64, by: i64) -> u64 {
+    if n == 0 { return 0 }
+    let to = at.to_i64() + by
+    if to < 0 { 0 } else { std.num.min(to.to_u64(), n - 1) }
+}
+
+/// Moves by one, going round at the ends.
+priv fn turned(at: u64, n: u64, down: bool) -> u64 { if n == 0 { 0 } else { (at + (if down { 1 } else { n - 1 })) % n } }
+
+priv fn App.open(mut a: App, move d: Dialog) {
+    let x = move d
+    x.refilter()
+    a.dialogs.push(x)
+}
+
+pub fn Dialog.refilter(mut d: Dialog) {
+    let hits: Vec<(u64, u64)> = []
+    for i in 0..d.items.len() {
+        if row_score(if d.kind is .Select { d.field.text } else { "" }, "${d.items[i].label} ${d.items[i].detail} ${d.items[i].search}") is .Some(s) { hits.push((s, i)) }
+    }
+    if !d.field.text.is_empty() { hits.sort_by { x, y => x.0.cmp(y.0) } }
+    d.shown.clear()
+    for h in hits { d.shown.push(h.1) }
+    d.cursor = std.num.min(d.cursor, if d.shown.is_empty() { 0 } else { d.shown.len() - 1 })
+}
+
+priv fn App.open_chains(mut a: App) {
+    let items: Vec<Item> = []
+    for id in SUPPORTED_CHAIN_IDS { items.push(Item { label: chain_title(id), detail: "chain $id", hint: if id == a.chain { "current" } else { "" }, value: "$id" }) }
+    a.open(Dialog { kind: .Select, title: "Switch chain", purpose: .Chain, items })
+}
+
+priv fn App.open_commands(mut a: App) {
+    let items: Vec<Item> = []
+    for m in MENU { items.push(Item { label: m.0.clone(), detail: m.1.clone(), value: m.2.clone() }) }
+    for name in ["withdraw", "stake", "unstake", "claim_emissions", "claim_fees", "stock_buy", "stock_sell", "index_rebalance"] {
+        if Action.parse(name) is .Some(x) { let spec = x.spec(); items.push(Item { label: spec.title, detail: spec.description, hint: "tx", value: name.clone() }) }
+    }
+    items.push(Item { label: "Epoch history", detail: "voting epochs of one pool", hint: "read", value: "epoch_history" })
+    items.push(Item { label: "Switch chain", detail: chain_title(a.chain), value: "chain" })
+    items.push(Item { label: "Home", value: "home" })
+    items.push(Item { label: "Quit", value: "quit" })
+    a.open(Dialog { kind: .Select, title: "Commands", purpose: .Command, items })
+}
+
+// Forms
+
+/// The row that shows or hides the advanced fields sits after the last parameter.
+pub fn Screen.rows(s: Screen) -> Vec<u64> {
+    let pool = ""
+    let kind = ""
+    let advanced = false
+    for i in 0..s.params.len() {
+        if s.params[i].name == "pool" { pool = s.values[i].text.trim().clone() }
+        if s.params[i].name == "pool_type" { kind = s.values[i].text.clone() }
+        if s.params[i].group is .Advanced { advanced = true }
+    }
+    let new_pool = pool.is_empty()
+    let new_cl = new_pool && kind == "cl"
+    let out: Vec<u64> = []
+    for i in 0..s.params.len() {
+        let on = match s.params[i].group {
+            .Always => true
+            .NewPool => new_pool
+            .NewClPool => new_cl
+            .Cl => s.more || new_cl || (!new_pool && s.pool_is_cl)
+            .Advanced => s.more
+        }
+        if on { out.push(i) }
+    }
+    if advanced { out.push(s.params.len()) }
+    out
+}
+
+/// The request the visible rows make, or what's wrong with them.
+pub fn Screen.request(s: Screen, chain: u64) -> Params fails { Error } {
+    let p = Params.new()
+    p.set("chain", .Num(chain.to_f64()))
+    for i in s.rows() {
+        if i == s.params.len() { continue }
+        let spec = s.params[i].clone()
+        let text = s.values[i].text.trim().clone()
+        match spec.kind {
+            .Boolean => { if s.flags[i] || spec.default_on || spec.form_on { p.set(spec.name, .Flag(s.flags[i])) } }
+            _ => {
+                if text.is_empty() { if spec.required { fail bad("${spec.label} is required") }; continue }
+                if spec.kind is .Number | .Integer {
+                    let x = js_number(text)
+                    if !x.is_finite() { fail bad("${spec.label} must be a number") }
+                    p.set(spec.name, .Num(x))
+                } else { p.set(spec.name, .Text(text)) }
+            }
+        }
+    }
+    p
+}
+
+priv fn App.submit(mut a: App, _again: bool) {
+    let at = a.top()
+    let action = a.screens[at].action
+    let made: Result<Params, Error> = try a.screens[at].request(a.chain)
+    let checked: Result<Params, Error> = match move made {
+        .Ok(p) => {
+            let request = move p
+            if action.accepts_wallet() && !request.has("owner") {
+                if a.wallet.is_some() { request.set("wallet", .Text(a.wallet_text())) }
+                else if action.is_tx() { a.toast(.Warning, "No wallet", "Connect or create a wallet first"); return }
+            }
+            // The same rules as the CLI, before anything goes to the network.
+            let ok: Result<(), Error> = try validate_request(action, request)
+            match ok { .Ok(_) => .Ok(move request), .Err(e) => .Err(Error { message: e.message.clone() }) }
+        }
+        .Err(e) => .Err(Error { message: e.message.clone() })
+    }
+    match move checked {
+        .Ok(p) => {
+            // A second request replaces the first one.
+            if a.screens[at].stage is .Running { a.stop = a.screens[at].task }
+            a.screens[at].task = a.ask(0, true, .Run { action, params: move p })
+            a.screens[at].stage = .Running
+            a.screens[at].raw = false
+            a.screens[at].scroll = 0
+        }
+        .Err(e) => a.toast(.Error, "Check the form", e.message)
+    }
+}
+
+/// Asks for the passphrase. The plan on screen is the one that gets signed.
+priv fn App.sign(mut a: App) {
+    let at = a.top()
+    let .Some(shown) = a.screens[at].result else { return }
+    let .Some(plan) = shown.plan else { return }
+    if a.busy || !(a.screens[at].stage is .Plan) { return }
+    if plan.chain_id != a.chain || plan.sender.text() != a.wallet_text() {
+        a.toast(.Error, "Plan is for another wallet", "Go back and build it again")
+        return
+    }
+    if a.now >= plan.expires_ms { a.toast(.Warning, "Plan expired", "Go back and build it again"); return }
+    if a.wallet is .Some(w) {
+        if !(w is .Local(_)) { a.toast(.Warning, "Wallet not supported here", "Use the CLI to sign with this wallet"); return }
+    }
+    a.open(Dialog { kind: .Prompt, title: "Unlock wallet", message: "Passphrase to sign ${plan.steps.len()} transaction${if plan.steps.len() == 1 { "" } else { "s" }}", purpose: .Unlock, mask: true })
+}
+
+priv fn App.send(mut a: App, passphrase: str) {
+    let at = a.top()
+    // One broadcast per plan, whatever keys arrive together.
+    if a.busy || !(a.screens[at].stage is .Plan) { return }
+    let .Some(shown) = a.screens[at].result else { return }
+    let .Some(plan) = shown.plan else { return }
+    a.busy = true
+    a.screens[at].stage = .Sending
+    a.screens[at].log.clear()
+    a.screens[at].task = a.ask(0, true, .Send { plan: plan.clone(), passphrase: passphrase.clone() })
+}
+
+priv fn token_items(tokens: [Token]) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for t in tokens { out.push(Item { label: t.symbol.clone(), detail: describe_token(t), value: t.id_text(), search: t.id_text() }) }
+    out
+}
+
+/// Opens the list a form row picks from.
+priv fn App.pick(mut a: App, i: u64) {
+    let at = a.top()
+    let spec = a.screens[at].params[i].clone()
+    let typed = a.screens[at].values[i].text.clone()
+    if spec.kind is .Token {
+        if a.tokens.is_empty() {
+            a.toast(.Info, "Tokens are loading", if a.tokens_error.is_empty() { "Try again in a moment, or type an address" } else { a.tokens_error.clone() })
+            if !a.tokens_error.is_empty() { a.tokens_error = ""; let _ = a.ask(0, true, .Tokens { saved: false }) }
+            return
+        }
+        let start = if typed.starts_with("0x") { "" } else { typed }
+        a.open(Dialog { kind: .Select, title: spec.label, purpose: .PickToken(i), items: token_items(a.tokens), field: Field.of(start) })
+        return
+    }
+    if spec.picker is .Pool {
+        a.want(.Pools, true, false)
+        if a.pools.items.is_empty() { a.toast(.Info, "Pools are loading", "Try again in a moment, or paste an address"); return }
+        let items: Vec<Item> = []
+        for p in a.pools.items { items.push(Item { label: p.symbol.clone(), detail: "${p.kind} · ${format_usd(p.tvl)}", value: p.lp.clone(), search: p.lp.clone(), hint: if p.is_cl { "CL" } else { "" } }) }
+        a.open(Dialog { kind: .Select, title: "Choose a pool", purpose: .PickPool(i), items })
+        return
+    }
+    if a.wallet.is_none() { a.toast(.Warning, "No wallet", "Positions need a wallet"); return }
+    a.want(.Positions, true, false)
+    if !a.positions.loaded { a.toast(.Info, "Positions are loading", "Try again in a moment, or paste the values"); return }
+    if a.positions.items.is_empty() { a.toast(.Info, "No positions", "This wallet has none on ${chain_title(a.chain)}"); return }
+    let items: Vec<Item> = []
+    for p in a.positions.items { items.push(Item { label: p.symbol.clone(), detail: "#${p.id} · ${if p.staked { "staked" } else { "unstaked" }}", value: "${p.lp} ${p.id}", hint: if p.is_cl { "CL" } else { "" }, search: p.lp.clone() }) }
+    a.open(Dialog { kind: .Select, title: "Choose a position", purpose: .PickPosition, items })
+}
+
+priv fn Screen.set_value(mut s: Screen, name: str, value: str) {
+    for i in 0..s.params.len() { if s.params[i].name == name { s.values[i] = Field.of(value) } }
+}
+
+priv fn cycle(s: Param, current: str, forward: bool) -> str {
+    let all: Vec<str> = []
+    if !s.required { all.push("") }
+    for c in s.choices { all.push(c.clone()) }
+    for i in 0..all.len() { if all[i] == current { return all[turned(i, all.len(), forward)].clone() } }
+    all[0].clone()
+}
+
+priv fn App.press_form(mut a: App, k: Press) {
+    let at = a.top()
+    match a.screens[at].stage {
+        .Edit => {}
+        .Running => {
+            // The reads behind it stop too.
+            if k is .Escape { a.stop = a.screens[at].task; a.screens[at].task = 0; a.screens[at].stage = .Edit }
+            return
+        }
+        .Sending => return
+        .Sent => { if k is .Escape | .Enter { a.pop() }; return }
+        .Result | .Plan => {
+            let plan = a.screens[at].stage is .Plan
+            match k {
+                .Escape => { if a.screens[at].raw && plan { a.screens[at].raw = false } else { a.screens[at].stage = .Edit }; a.screens[at].scroll = 0 }
+                .Char("j") => { a.screens[at].raw = !a.screens[at].raw; a.screens[at].scroll = 0 }
+                .Enter => { if plan { if !a.screens[at].raw { a.sign() } } else { a.submit(true) } }
+                .Ctrl('r') => a.submit(true)
+                .Up => { if a.screens[at].scroll > 0 { a.screens[at].scroll -= 1 } }
+                .Down => { a.screens[at].scroll += 1 }
+                .PageUp => { a.screens[at].scroll -= std.num.min(a.screens[at].scroll, 10) }
+                .PageDown => { a.screens[at].scroll += 10 }
+                _ => {}
+            }
+            return
+        }
+    }
+    let rows = a.screens[at].rows()
+    let cursor = std.num.min(a.screens[at].cursor, rows.len() - 1)
+    let i = rows[cursor]
+    let more = i == a.screens[at].params.len()
+    match k {
+        .Escape => { a.pop(); return }
+        .Up | .BackTab => { a.screens[at].cursor = turned(cursor, rows.len(), false); return }
+        .Down | .Tab => { a.screens[at].cursor = turned(cursor, rows.len(), true); return }
+        .Ctrl('r') => { a.submit(false); return }
+        _ => {}
+    }
+    let side = k is .Left | .Right | .Char(" ")
+    if more {
+        if side || k is .Enter {
+            a.screens[at].more = !a.screens[at].more
+            a.screens[at].cursor = a.screens[at].rows().len() - 1
+        }
+        return
+    }
+    let spec = a.screens[at].params[i].clone()
+    if k is .Enter {
+        if spec.kind is .Token || !(spec.picker is .None) { a.pick(i) }
+        else if cursor + 1 == rows.len() { a.submit(false) }
+        // "More options" is last; Enter on the row before it submits.
+        else if rows[cursor + 1] == a.screens[at].params.len() { a.submit(false) }
+        else { a.screens[at].cursor = cursor + 1 }
+        return
+    }
+    if spec.kind is .Boolean { if side { a.screens[at].flags[i] = !a.screens[at].flags[i] }; return }
+    if !spec.choices.is_empty() { if side { a.screens[at].values[i] = Field.of(cycle(spec, a.screens[at].values[i].text, !(k is .Left))) }; return }
+    if a.screens[at].values[i].press(k) && spec.name == "pool" { a.screens[at].pool_is_cl = a.known_cl(a.screens[at].values[i].text) }
+}
+
+/// Whether a typed pool address belongs to a concentrated pool in the loaded list.
+priv fn App.known_cl(a: App, lp: str) -> bool {
+    if lp.len() != 42 { return false }
+    let want = std.text.lower(lp)
+    for p in a.pools.items { if std.text.lower(p.lp) == want { return p.is_cl } }
+    false
+}
+
+// Index editor
+
+pub fn editor_screen(index: Option<StockIndex>) -> Screen {
+    let s = Screen { route: .Editor }
+    for _ in stock_catalog() { s.weights.push(.None) }
+    if index is .Some(x) {
+        s.name = x.name.clone()
+        s.existing = true
+        let list: Option<Vec<Allocation>> = try { parse_allocations(x.allocations)? }
+        let all = stock_catalog()
+        for a in list ?? [] { for i in 0..all.len() { if all[i].symbol == a.stock.symbol { s.weights[i] = .Some(a.weight_bps) } } }
+    }
+    s
+}
+
+pub fn Screen.allocated(s: Screen) -> u64 {
+    let n: u64 = 0
+    for w in s.weights { n += w ?? 0 }
+    n
+}
+
+/// The weights as `NVDAc=50,AAPLc=50`. A stock set to 0% stays, so a rebalance sells it.
+pub fn Screen.allocations(s: Screen) -> str {
+    let all = stock_catalog()
+    let out: Vec<str> = []
+    for i in 0..all.len() { if s.weights[i] is .Some(w) { out.push("${all[i].symbol}=${js_num(w.to_f64() / 100.0)}") } }
+    join(out, ",")
+}
+
+priv fn App.save_editor(mut a: App) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let at = a.top()
+    if a.screens[at].name.is_empty() { a.toast(.Warning, "Name the index first", "Press Enter on the name row"); return false }
+    let saved: Result<StockIndex, Error> = try save_index(a.screens[at].name, a.screens[at].allocations(), a.screens[at].existing)
+    match saved {
+        .Ok(_) => { a.screens[at].existing = true; a.load_indices(); a.toast(.Success, "Index saved", a.screens[at].name.clone()); true }
+        .Err(e) => { a.toast(.Error, "Can't save the index", e.message); false }
+    }
+}
+
+priv fn App.rebalance(mut a: App, allocations: str) {
+    a.set_chain(8453)
+    a.push_form(.IndexRebalance, [("allocations", allocations.clone())], false)
+}
+
+priv fn App.press_editor(mut a: App, k: Press) needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let at = a.top()
+    let count = a.screens[at].weights.len()
+    let i = a.screens[at].cursor
+    match k {
+        .Escape => { a.pop(); return }
+        .Up => { a.screens[at].cursor = turned(i, count + 1, false); return }
+        .Down => { a.screens[at].cursor = turned(i, count + 1, true); return }
+        .Char("s") => { if a.save_editor() { a.pop() }; return }
+        .Char("r") => {
+            let list = a.screens[at].allocations()
+            if a.save_editor() { a.pop(); a.rebalance(list) }
+            return
+        }
+        .Char("e") => {
+            let chosen: Vec<u64> = []
+            for x in 0..count { if (a.screens[at].weights[x] ?? 0) > 0 { chosen.push(x) } }
+            if chosen.is_empty() { a.toast(.Warning, "Nothing chosen", "Choose stocks with Space first"); return }
+            for x in 0..chosen.len() { a.screens[at].weights[chosen[x]] = .Some(10_000 / chosen.len() + (if x < 10_000 % chosen.len() { 1 } else { 0 })) }
+            return
+        }
+        _ => {}
+    }
+    if i == 0 {
+        if k is .Enter && !a.screens[at].existing { a.open(Dialog { kind: .Prompt, title: "Index name", message: "Letters, numbers, - and _", purpose: .IndexName, field: Field.of(a.screens[at].name) }) }
+        return
+    }
+    let w = i - 1
+    let current = a.screens[at].weights[w] ?? 0
+    match k {
+        .Char(" ") => {
+            // A saved stock can't be dropped silently: 0% keeps it in the index until it's sold.
+            a.screens[at].weights[w] = if a.screens[at].weights[w].is_none() || (current == 0) { .Some(100) } else if a.screens[at].existing { .Some(0) } else { .None }
+        }
+        .Left => { a.screens[at].weights[w] = .Some(current - std.num.min(current, 100)) }
+        .Right => { a.screens[at].weights[w] = .Some(std.num.min(current + 100, 10_000)) }
+        .Char("f") => {
+            let others = a.screens[at].allocated() - current
+            a.screens[at].weights[w] = .Some(if others < 10_000 { 10_000 - others } else { 0 })
+        }
+        .Enter => a.open(Dialog { kind: .Prompt, title: "Weight", message: "Percent for ${stock_catalog()[w].symbol}", purpose: .Weight(w), field: Field.of(js_num(current.to_f64() / 100.0)) })
+        _ => {}
+    }
+}
+
+// Wallet
+
+pub fn App.wallet_menu(a: App) -> Vec<Item> {
+    let out: Vec<Item> = [
+        Item { label: "Create local wallet", detail: "new recovery phrase, encrypted with a passphrase", value: "create" },
+        Item { label: "Restore local wallet", detail: "import an existing recovery phrase", value: "restore" },
+    ]
+    if a.wallet is .Some(w) {
+        match w {
+            .Browser { peer, .. } | .WalletConnect { peer, .. } => out.push(Item { label: "Disconnect wallet", detail: peer.clone(), value: "disconnect" })
+            _ => {}
+        }
+    }
+    if a.local is .Some(x) { out.push(Item { label: "Remove local wallet", detail: short_address(x), value: "remove" }) }
+    else if !a.wallet_error.is_empty() { out.push(Item { label: "Remove local wallet", detail: "the stored file can't be read", value: "remove" }) }
+    out
+}
+
+priv fn App.start_wallet(mut a: App, restore: bool) needs { Curve, std.sys.Random } {
+    if restore { a.open(Dialog { kind: .Prompt, title: "Restore wallet", message: "Recovery phrase (input hidden)", purpose: .Phrase, mask: true }); return }
+    let made: Result<str, Error> = try generate_mnemonic()
+    match made {
+        .Ok(phrase) => { if a.take_phrase(phrase) { a.open(Dialog { kind: .Words, title: "Write down your recovery phrase", message: a.phrase.clone(), purpose: .ShowWords }) } }
+        .Err(e) => a.toast(.Error, "Can't create a wallet", e.message)
+    }
+}
+
+priv fn App.take_phrase(mut a: App, text: str) -> bool needs { Curve } {
+    let found: Result<(str, Address), Error> = try { let p = parse_mnemonic(text)?; .Ok((p.clone(), address_of_key(derive_key(p)?)?)) } catch { Error { message, .. } => .Err(bad(message)) }
+    match found {
+        .Ok(x) => { a.phrase = x.0.clone(); a.address = x.1; true }
+        .Err(_) => { a.toast(.Error, "Invalid recovery phrase", "That is not a valid BIP-39 phrase"); false }
+    }
+}
+
+/// Forgets the phrase and passphrase of a wallet that is being set up.
+priv fn App.forget(mut a: App) { a.phrase = ""; a.passphrase = "" }
+
+priv fn App.seal(mut a: App) {
+    a.sealing = true
+    let _ = a.ask(0, true, .Seal { phrase: a.phrase.clone(), passphrase: a.passphrase.clone(), address: a.address })
+    a.forget()
+}
+
+priv fn App.choose_passphrase(mut a: App) needs { std.sys.Env } {
+    if std.sys.Env.var("SUGAR_WALLET_PASSPHRASE") is .Some(p) { a.passphrase = p.clone(); a.seal(); return }
+    a.open(Dialog { kind: .Prompt, title: "Encryption passphrase", message: "Choose a passphrase (min 8 characters)", purpose: .PassNew, mask: true })
+}
+
+priv fn App.wallet_action(mut a: App, name: str) needs { Curve, std.sys.Random } {
+    if a.sealing { a.toast(.Info, "Encrypting the wallet", "This takes a moment"); return }
+    match name {
+        "create" | "restore" => {
+            let restore = name == "restore"
+            if a.local.is_some() || !a.wallet_error.is_empty() {
+                a.open(Dialog { kind: .Confirm, title: "Overwrite wallet?", message: "A local wallet already exists. Without its recovery phrase, its funds are lost.", purpose: .Overwrite(restore), yes_label: "Overwrite", danger: true })
+            } else { a.start_wallet(restore) }
+        }
+        "disconnect" => a.open(Dialog { kind: .Confirm, title: "Disconnect wallet?", message: "A stored local wallet stays untouched.", purpose: .Disconnect, yes_label: "Disconnect" })
+        _ => a.open(Dialog { kind: .Confirm, title: "Delete local wallet?", message: "Without the recovery phrase, its funds are lost.", purpose: .DropWallet, yes_label: "Delete", danger: true })
+    }
+}
+
+// Dialogs
+
+priv fn App.chosen(mut a: App, purpose: Purpose, v: Item) needs { std.sys.Env, std.sys.Fs } {
+    let at = a.top()
+    match purpose {
+        .Command => a.go(v.value)
+        .Chain => { let id: Option<u64> = try { std.num.parse_u64(v.value)? }; a.set_chain(id ?? a.chain) }
+        .PoolMenu { lp, is_cl } => {
+            if v.value == "deposit" { a.push_form(.Deposit, [("pool", lp.clone())], is_cl) }
+            else if v.value == "epochs" { a.push_form(.Epochs, [("lp", lp.clone())], false); a.submit(false) }
+            else { a.toast(.Info, "Pool address", lp) }
+        }
+        .PositionMenu { lp, id, is_cl } => {
+            if v.value == "deposit" { a.push_form(.Deposit, [("pool", lp.clone())], is_cl) }
+            else if Action.parse(v.value) is .Some(action) { a.push_form(action, [("pool", lp.clone()), ("position", id.clone())], is_cl) }
+        }
+        .PickToken(i) => { a.screens[at].values[i] = Field.of(v.value) }
+        .PickPool(i) => {
+            a.screens[at].values[i] = Field.of(v.value)
+            if a.screens[at].action is .Deposit {
+                a.screens[at].pool_is_cl = v.hint == "CL"
+                for name in ["token0", "token1", "pool_type"] { a.screens[at].set_value(name, "") }
+            }
+        }
+        .PickPosition => {
+            let parts = v.value.split(" ")
+            a.screens[at].set_value("pool", parts[0])
+            a.screens[at].set_value("position", parts[1])
+        }
+        .StockSort => { let n: Option<u64> = try { std.num.parse_u64(v.value)? }; a.screens[at].sort = n ?? 0; a.refilter() }
+        .Lens => { let n: Option<u64> = try { std.num.parse_u64(v.value)? }; a.screens[at].lens = n ?? 0; a.screens[at].cursor = 0 }
+        _ => {}
+    }
+}
+
+priv fn App.confirmed(mut a: App, purpose: Purpose) needs { Curve, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    match purpose {
+        .DropIndex(name) => {
+            let done: Result<(), Error> = try delete_index(name)
+            match done { .Ok(_) => a.toast(.Info, "Index deleted", "Wallet holdings are unchanged"), .Err(e) => a.toast(.Error, "Can't delete the index", e.message) }
+            a.load_indices()
+            a.screens[a.top()].cursor = 0
+        }
+        .Overwrite(restore) => a.start_wallet(restore)
+        .UseAddress | .ShowWords => a.choose_passphrase()
+        .DropWallet | .Disconnect => {
+            let files = if purpose is .DropWallet { ["wallet.enc", "wallet.enc"] } else { ["browser-wallet.json", "walletconnect-session.json"] }
+            for f in files {
+                let done: Result<bool, Error> = try remove_wallet_file(f)
+                if done is .Err(e) { a.toast(.Error, "Can't remove the wallet", e.message); return }
+            }
+            let _ = a.refresh_wallet()
+            a.toast(.Info, if purpose is .DropWallet { "Wallet deleted" } else { "Disconnected" }, "")
+        }
+        _ => {}
+    }
+}
+
+priv fn App.typed(mut a: App, purpose: Purpose, text: str) needs { Curve, std.sys.Env } {
+    let at = a.top()
+    match purpose {
+        .StockFind => { a.screens[at].filter = Field.of(text); a.refilter() }
+        .IndexName => { a.screens[at].name = text.trim().clone() }
+        .Weight(i) => {
+            let x = js_number(text)
+            let bps = js_round(x * 100.0)
+            let off = x * 100.0 - bps
+            if text.trim().is_empty() || !x.is_finite() || x < 0.0 || x > 100.0 || off > 0.000001 || off < -0.000001 { a.toast(.Error, "Not a weight", "Enter 0 to 100 with at most two decimals"); return }
+            a.screens[at].weights[i] = .Some(bps.to_u64())
+        }
+        .Phrase => { if a.take_phrase(text) { a.open(Dialog { kind: .Confirm, title: "Confirm restored address", message: "${a.address.text()}. Default Ethereum account, no BIP-39 passphrase. Is this the wallet you expect?", purpose: .UseAddress, yes_label: "Use it" }) } }
+        .PassNew => {
+            if std.text.char_count(text) < 8 { a.forget(); a.toast(.Error, "Too short", "The passphrase needs at least 8 characters"); return }
+            a.passphrase = text.clone()
+            a.open(Dialog { kind: .Prompt, title: "Repeat passphrase", purpose: .PassAgain, mask: true })
+        }
+        .PassAgain => { if text == a.passphrase { a.seal() } else { a.forget(); a.toast(.Error, "Mismatch", "The passphrases do not match") } }
+        .Unlock => { if !text.is_empty() { a.send(text) } }
+        _ => {}
+    }
+}
+
+priv fn App.press_dialog(mut a: App, k: Press) needs { Curve, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let at = a.dialogs.len() - 1
+    let kind = a.dialogs[at].kind
+    let purpose = a.dialogs[at].purpose.clone()
+    if k is .Escape {
+        let _ = try a.dialogs.pop()
+        if purpose is .UseAddress | .ShowWords | .PassNew | .PassAgain | .Phrase { a.forget() }
+        return
+    }
+    match kind {
+        .Select => {
+            let n = a.dialogs[at].shown.len()
+            match k {
+                .Up | .Ctrl('p') => { a.dialogs[at].cursor = turned(a.dialogs[at].cursor, n, false) }
+                .Down | .Ctrl('n') => { a.dialogs[at].cursor = turned(a.dialogs[at].cursor, n, true) }
+                .PageUp => { a.dialogs[at].cursor = moved(a.dialogs[at].cursor, n, -10) }
+                .PageDown => { a.dialogs[at].cursor = moved(a.dialogs[at].cursor, n, 10) }
+                .Enter => {
+                    if n == 0 { return }
+                    let v = a.dialogs[at].items[a.dialogs[at].shown[a.dialogs[at].cursor]].clone()
+                    let _ = try a.dialogs.pop()
+                    a.chosen(purpose, v)
+                }
+                _ => { if a.dialogs[at].field.press(k) { a.dialogs[at].cursor = 0; a.dialogs[at].refilter() } }
+            }
+        }
+        .Confirm => {
+            let yes = match k {
+                .Char("y") => true
+                .Char("n") => { let _ = try a.dialogs.pop(); if purpose is .UseAddress { a.forget() }; return }
+                .Left | .Right | .Tab | .BackTab => { a.dialogs[at].yes = !a.dialogs[at].yes; return }
+                .Enter => a.dialogs[at].yes
+                _ => return
+            }
+            let _ = try a.dialogs.pop()
+            if yes { a.confirmed(purpose) } else if purpose is .UseAddress { a.forget() }
+        }
+        .Words => { if k is .Enter { let _ = try a.dialogs.pop(); a.confirmed(purpose) } }
+        .Prompt => {
+            if k is .Enter {
+                let text = a.dialogs[at].field.text.clone()
+                let _ = try a.dialogs.pop()
+                a.typed(purpose, text)
+            } else { let _ = a.dialogs[at].field.press(k) }
+        }
+    }
+}
+
+// Screens
+
+priv fn App.open_row(mut a: App) {
+    let at = a.top()
+    if a.screens[at].shown.is_empty() { return }
+    let i = a.screens[at].shown[a.screens[at].cursor]
+    match a.screens[at].route {
+        .Pools => {
+            let p = a.pools.items[i].clone()
+            a.open(Dialog { kind: .Select, title: p.symbol, purpose: .PoolMenu { lp: p.lp, is_cl: p.is_cl }, items: pool_menu() })
+        }
+        .Epochs => {
+            let p = a.epochs.items[i].clone()
+            a.open(Dialog { kind: .Select, title: p.symbol, purpose: .PoolMenu { lp: p.lp, is_cl: p.is_cl }, items: pool_menu() })
+        }
+        .Positions => {
+            let p = a.positions.items[i].clone()
+            let items: Vec<Item> = []
+            for name in ["withdraw", "stake", "unstake", "claim_emissions", "claim_fees"] {
+                if Action.parse(name) is .Some(x) { let spec = x.spec(); items.push(Item { label: spec.title, detail: spec.description, value: name.clone() }) }
+            }
+            items.push(Item { label: "Deposit more", detail: "add liquidity to this pool", value: "deposit" })
+            a.open(Dialog { kind: .Select, title: "${p.symbol} #${p.id}", purpose: .PositionMenu { lp: p.lp, id: p.id, is_cl: p.is_cl }, items })
+        }
+        _ => {}
+    }
+}
+
+priv fn pool_menu() -> Vec<Item> {
+    [Item { label: "Deposit liquidity", detail: "open the deposit form", value: "deposit" }, Item { label: "Epoch history", detail: "votes, fees and incentives", value: "epochs" },
+        Item { label: "Pool address", detail: "show the full address", value: "address" }]
+}
+
+priv fn App.press_list(mut a: App, k: Press, list: List) {
+    let at = a.top()
+    let n = a.screens[at].shown.len()
+    match k {
+        .Escape => a.pop()
+        .Up => { a.screens[at].cursor = moved(a.screens[at].cursor, n, -1) }
+        .Down => { a.screens[at].cursor = moved(a.screens[at].cursor, n, 1) }
+        .PageUp => { a.screens[at].cursor = moved(a.screens[at].cursor, n, -10) }
+        .PageDown => { a.screens[at].cursor = moved(a.screens[at].cursor, n, 10) }
+        .Enter => a.open_row()
+        .Ctrl('r') => a.want(list, true, true)
+        .Ctrl('n') => { if list is .Pools { a.push_form(.Deposit, [], false) } }
+        _ => { if a.screens[at].filter.press(k) { a.screens[at].cursor = 0; a.refilter() } }
+    }
+}
+
+priv fn App.press_stocks(mut a: App, k: Press) {
+    let at = a.top()
+    if k is .Escape { a.pop(); return }
+    if a.chain != 8453 { if k is .Enter { a.set_chain(8453) }; return }
+    let n = a.screens[at].shown.len()
+    match k {
+        .Up => { a.screens[at].cursor = turned(a.screens[at].cursor, n, false) }
+        .Down => { a.screens[at].cursor = turned(a.screens[at].cursor, n, true) }
+        .Ctrl('r') => a.want(.Stocks, true, true)
+        .Char("/") => a.open(Dialog { kind: .Prompt, title: "Search stocks", message: "Symbol or company; empty shows all", purpose: .StockFind, field: a.screens[at].filter.clone() })
+        .Char("h") => { if a.wallet.is_none() { a.toast(.Warning, "No wallet", "Holdings need a wallet") } else { a.screens[at].held = !a.screens[at].held; a.refilter() } }
+        .Char("o") => {
+            let items: Vec<Item> = [Item { label: "Catalog order", value: "0" }, Item { label: "Company name", value: "1" }, Item { label: "Holding value, largest first", value: "2" }]
+            a.open(Dialog { kind: .Select, title: "Sort stocks", purpose: .StockSort, items })
+        }
+        .Enter | .Char("b") | .Char("s") => {
+            if n == 0 { return }
+            let symbol = stock_catalog()[a.screens[at].shown[a.screens[at].cursor]].symbol.clone()
+            a.push_form(if k is .Char("s") { .StockSell } else { .StockBuy }, [("stock", symbol)], false)
+        }
+        _ => {}
+    }
+}
+
+priv fn App.press_indices(mut a: App, k: Press) {
+    let at = a.top()
+    let n = a.indices.len()
+    let i = std.num.min(a.screens[at].cursor, if n == 0 { 0 } else { n - 1 })
+    match k {
+        .Escape => { a.pop(); return }
+        .Char("n") => { a.screens.push(editor_screen(.None)); return }
+        _ => {}
+    }
+    if n == 0 { return }
+    match k {
+        .Up => { a.screens[at].cursor = turned(i, n, false) }
+        .Down => { a.screens[at].cursor = turned(i, n, true) }
+        .Enter => a.screens.push(editor_screen(.Some(a.indices[i].clone())))
+        .Char("r") => a.rebalance(a.indices[i].allocations.clone())
+        .Char("d") => a.open(Dialog { kind: .Confirm, title: "Delete ${a.indices[i].name}?", message: "The saved weights go. Your holdings stay as they are.", purpose: .DropIndex(a.indices[i].name.clone()), yes_label: "Delete", danger: true })
+        _ => {}
+    }
+}
+
+pub const TABS: [str; 5] = ["health", "flywheel", "trade", "token", "arena"]
+pub const LENSES: [str; 5] = ["tvl", "volume", "fees", "turnover", "rpv"]
+
+/// The pools the open analytics tab lets you choose from, in order.
+pub fn App.ranked(a: App) -> Vec<Score> {
+    let at = a.top()
+    let .Some(o) = a.onchain else { return [] }
+    let out: Vec<Score> = []
+    let voting = a.screens[at].tab == 1
+    let lens = if voting { 4 } else { a.screens[at].lens }
+    if !voting && a.screens[at].tab != 2 { return [] }
+    for p in o.pools {
+        if voting { if p.rpv() > 0.0 { out.push(p.clone()) } }
+        // Turnover of a tiny or badly priced pool is noise.
+        else if p.tvl >= 100_000.0 && (lens != 3 || sane_turnover(p.tvl, p.volume)) { out.push(p.clone()) }
+    }
+    out.sort_by { x, y => descending(lens_value(x, lens), lens_value(y, lens)) }
+    while out.len() > (if voting { 10 } else { 20 }) { let _ = try out.pop() }
+    out
+}
+
+pub fn lens_value(p: Score, lens: u64) -> f64 {
+    match lens { 0 => p.tvl, 1 => p.volume, 2 => p.fees, 3 => p.turnover(), _ => p.rpv() }
+}
+
+priv fn App.press_analytics(mut a: App, k: Press) {
+    let at = a.top()
+    let rows = a.ranked()
+    let tab = a.screens[at].tab
+    let to: Option<u64> = match k {
+        .Left | .Char("h") | .BackTab => .Some(turned(tab, 5, false))
+        .Right | .Char("l") | .Tab => .Some(turned(tab, 5, true))
+        .Char("1") => .Some(0), .Char("2") => .Some(1), .Char("3") => .Some(2), .Char("4") => .Some(3), .Char("5") => .Some(4)
+        _ => .None
+    }
+    if to is .Some(t) { a.screens[at].tab = t; a.screens[at].cursor = 0; a.screens[at].scroll = 0; return }
+    match k {
+        .Escape => a.pop()
+        .Ctrl('r') => a.want_analytics(true)
+        .Char("o") => {
+            if tab != 2 { return }
+            let items: Vec<Item> = []
+            let names = ["TVL", "Volume", "Fees", "Turnover (volume / TVL)", "Voter income per 10k votes"]
+            for i in 0..names.len() { items.push(Item { label: names[i].clone(), value: "$i" }) }
+            a.open(Dialog { kind: .Select, title: "Sort pools", purpose: .Lens, items })
+        }
+        .PageUp => { a.screens[at].scroll -= std.num.min(a.screens[at].scroll, 10) }
+        .PageDown => { a.screens[at].scroll += 10 }
+        .Up | .Char("k") => {
+            // At the first row, up scrolls the page.
+            if a.screens[at].cursor > 0 && a.screens[at].scroll == 0 { a.screens[at].cursor -= 1 } else { a.screens[at].scroll -= std.num.min(a.screens[at].scroll, 1) }
+        }
+        .Down | .Char("j") => { if a.screens[at].cursor + 1 < rows.len() { a.screens[at].cursor += 1 } else { a.screens[at].scroll += 1 } }
+        .Enter => {
+            if rows.is_empty() { return }
+            a.push_form(.Epochs, [("lp", rows[std.num.min(a.screens[at].cursor, rows.len() - 1)].lp.clone())], false)
+            a.submit(false)
+        }
+        _ => {}
+    }
+}
+
+/// Handles one key.
+pub fn App.press(mut a: App, k: Press) needs { Curve, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if k is .Ctrl('c') { a.ask_quit(); return }
+    if !a.dialogs.is_empty() { a.press_dialog(k); return }
+    if k is .Ctrl('k') | .Ctrl('p') {
+        if a.busy { a.toast(.Warning, "Broadcast in progress", "Wait for it to finish"); return }
+        a.open_commands()
+        return
+    }
+    let at = a.top()
+    match a.screens[at].route {
+        .Home => match k {
+            .Up | .Char("k") => { a.screens[at].cursor = turned(a.screens[at].cursor, MENU.len, false) }
+            .Down | .Char("j") => { a.screens[at].cursor = turned(a.screens[at].cursor, MENU.len, true) }
+            .Enter => a.go(MENU[a.screens[at].cursor].2)
+            .Char("c") => a.open_chains()
+            .Char("q") => a.ask_quit()
+            _ => {}
+        }
+        .Pools => a.press_list(k, .Pools)
+        .Positions => a.press_list(k, .Positions)
+        .Epochs => a.press_list(k, .Epochs)
+        .Stocks => a.press_stocks(k)
+        .Indices => a.press_indices(k)
+        .Editor => a.press_editor(k)
+        .Analytics => a.press_analytics(k)
+        .Form => a.press_form(k)
+        .Wallet => {
+            let items = a.wallet_menu()
+            let i = std.num.min(a.screens[at].cursor, items.len() - 1)
+            match k {
+                .Escape => a.pop()
+                .Up | .Char("k") => { a.screens[at].cursor = turned(i, items.len(), false) }
+                .Down | .Char("j") => { a.screens[at].cursor = turned(i, items.len(), true) }
+                .Enter => a.wallet_action(items[i].value)
+                _ => {}
+            }
+        }
+    }
+}
+
+// Answers
+
+priv fn fill_feed<T>(mut f: Feed<T>, move items: Vec<T>, saved_ms: u64, now: u64) {
+    // Rows from disk never replace live ones.
+    if saved_ms > 0 && f.live_ms > 0 { return }
+    f.items = items
+    f.loaded = true
+    f.saved_ms = saved_ms
+    f.error = ""
+    if saved_ms == 0 { f.live_ms = std.num.max(now, 1); f.busy = false }
+}
+
+/// The form waiting for task `id`, wherever it is in the stack.
+priv fn App.form_of(a: App, id: u64) -> Option<u64> {
+    for i in 0..a.screens.len() { if a.screens[i].route is .Form && a.screens[i].task == id && id > 0 { return .Some(i) } }
+    .None
+}
+
+/// Applies a worker's answer.
+pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
+    let name = ""
+    if m.last {
+        a.idle[m.worker] = true
+        for i in 0..a.sent.len() { if a.sent[i].0 == m.id { name = a.sent[i].1.clone(); let _ = try a.sent.remove(i); break } }
+    }
+    let form = a.form_of(m.id)
+    match m.answer {
+        // A broadcast's outcome matters even if the chain changed since.
+        .Sent(hashes) => {
+            a.busy = false
+            if form is .Some(i) { a.screens[i].hashes = hashes.clone(); a.screens[i].stage = .Sent }
+            a.toast(.Success, "Transactions confirmed", "${hashes.len()} on ${chain_title(a.chain)}")
+            a.pools.live_ms = 0
+            a.epochs.live_ms = 0
+            a.stocks.live_ms = 0
+            a.want(.Positions, false, true)
+            return
+        }
+        .Sealed(address) => {
+            a.sealing = false
+            let _ = a.refresh_wallet()
+            a.toast(.Success, "Wallet saved", "${short_address(address)}, encrypted on this computer")
+            return
+        }
+        .Failed(message) => {
+            if name == "seal" { a.sealing = false; a.toast(.Error, "Can't save the wallet", message); return }
+            if form is .Some(i) {
+                if a.screens[i].stage is .Sending { a.busy = false; a.screens[i].stage = .Plan; a.toast(.Error, "Broadcast failed", message) }
+                else if a.screens[i].stage is .Running { a.screens[i].stage = .Edit; a.toast(.Error, a.screens[i].action.spec().title, message) }
+                a.screens[i].log.push(message.clone())
+                return
+            }
+        }
+        _ => {}
+    }
+    if m.generation != a.generation { return }
+    match m.answer {
+        .Pools(rows) => { fill_feed<PoolRow>(mut a.pools, rows.clone(), m.saved_ms, a.now); a.refilter() }
+        .Positions(rows) => { fill_feed<PositionRow>(mut a.positions, rows.clone(), m.saved_ms, a.now); a.refilter() }
+        .Epochs(rows) => { fill_feed<EpochRow>(mut a.epochs, rows.clone(), m.saved_ms, a.now); a.refilter() }
+        .Stocks(rows) => { fill_feed<StockRow>(mut a.stocks, rows.clone(), m.saved_ms, a.now); a.refilter() }
+        .Tokens(list) => { if m.saved_ms == 0 || a.tokens.is_empty() { a.tokens = list.clone() } }
+        .Onchain(o) => { a.onchain = .Some(o.clone()); if m.last { a.onchain_busy = false } }
+        .Llama(x) => { if m.last { a.llama_busy = false }; if x.is_some() { a.llama = x.clone() } }
+        .Dune(x) => { if m.last { a.dune_busy = false }; if x.is_some() { a.dune = x.clone() } }
+        .Ran(view) => {
+            if form is .Some(i) {
+                a.screens[i].stage = if view.plan.is_some() { .Plan } else { .Result }
+                a.screens[i].result = .Some(view.clone())
+                a.screens[i].scroll = 0
+            }
+        }
+        .Failed(message) => a.lost(name, message)
+        _ => {}
+    }
+}
+
+/// A load failed. Rows that are already on screen stay.
+priv fn App.lost(mut a: App, name: str, message: str) {
+    match name {
+        "pools" => { a.pools.busy = false; a.pools.error = message.clone() }
+        "positions" => { a.positions.busy = false; a.positions.error = message.clone() }
+        "epochs" => { a.epochs.busy = false; a.epochs.error = message.clone() }
+        "stocks" => { a.stocks.busy = false; a.stocks.error = message.clone() }
+        "onchain" => { a.onchain_busy = false; a.onchain_error = message.clone() }
+        "llama" => { a.llama_busy = false; a.llama_error = message.clone() }
+        "dune" => { a.dune_busy = false; a.dune_error = message.clone() }
+        "tokens" => { a.tokens_error = message.clone() }
+        _ => {}
+    }
+}

@@ -153,6 +153,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
         .Run(m) => {
             let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
             provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(config), Rpc.Http([]), Curve } {
+                if m.path[1] == "tui" {
+                    return provide { std.sys.Env.Snapshot, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+                        try { run_tui()? } catch { Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 } }
+                    }
+                }
                 try { run_command(m)?; 0 } catch { Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 } }
             }
         }

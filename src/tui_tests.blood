@@ -1,0 +1,189 @@
+namespace aero
+
+// The TUI is driven here as a person drives it: keys in, rows of text out. No terminal, no network.
+
+const OWNER: str = "0x1111111111111111111111111111111111111111"
+
+priv fn screen_text(mut a: App, cols: u64, rows: u64) -> str {
+    let g = terminal.new_grid(cols, rows)
+    a.draw(mut g)
+    grid_text(g)
+}
+
+priv fn owned_app() -> App {
+    let a = App { now: 1_000_000 }
+    let who: Address = Address.parse(OWNER) ?? ADDRESS_ZERO
+    a.wallet = .Some(.Local(who))
+    a.local = .Some(who)
+    a
+}
+
+priv fn answer(id: u64, generation: u64, move x: Answer) -> Message { Message { worker: 0, id, generation, saved_ms: 0, last: true, answer: move x } }
+
+/// A form that shows a swap plan of `count` transactions.
+priv fn plan_app(count: u64) -> App needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let a = owned_app()
+    a.screens.push(form_screen(.Swap))
+    a.screens[1].task = 7
+    a.screens[1].stage = .Running
+    let who = Address.parse(OWNER)?
+    let txs: Vec<Tx> = []
+    for i in 0..count { txs.push(Tx { from: who, to: who, data: [1, 2, 3, 4, i.to_u8()], value: u(i) }) }
+    let plan = Execution.new(8453, who, txs)?
+    a.now = plan.created_ms
+    a.receive(answer(7, a.generation, .Ran(ActionView { json: "{}", lines: [], header: false, summary: ["swap: 1 A -> 2 B"], plan: .Some(plan) })))
+    a
+}
+
+priv fn queued(a: App) -> u64 {
+    let n: u64 = 0
+    for q in a.queue { if q.2.job is .Send { .. } { n += 1 } }
+    n
+}
+
+test "one plan is signed once, however fast the keys come" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = plan_app(2)?
+        a.press(.Enter)
+        a.press(.Enter)
+        a.press(.Enter)
+        assert(a.dialogs.len() == 1)
+        a.press(.Paste("secret phrase\r\n"))
+        a.press(.Enter)
+        a.press(.Enter)
+        a.press(.Enter)
+        assert(queued(a) == 1)
+        assert(a.busy && a.screens[1].stage is .Sending)
+        for q in a.queue { if q.2.job is .Send { passphrase, .. } { assert(passphrase == "secret phrase") } }
+    }
+}
+
+test "a running broadcast can't be left by accident" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = plan_app(1)?
+        a.press(.Enter)
+        a.press(.Char("x"))
+        a.press(.Enter)
+        a.press(.Ctrl('k'))
+        assert(a.dialogs.is_empty())
+        a.press(.Escape)
+        assert(a.screens[1].stage is .Sending)
+        a.press(.Ctrl('c'))
+        assert(!a.quit)
+        a.now += 3001
+        a.press(.Ctrl('c'))
+        assert(!a.quit)
+        a.press(.Ctrl('c'))
+        assert(a.quit)
+        // A failure returns to the same plan and frees the interface.
+        let id = a.screens[1].task
+        a.receive(answer(id, a.generation, .Failed("wrong passphrase")))
+        assert(!a.busy && a.screens[1].stage is .Plan)
+    }
+}
+
+test "every step of a long plan can be read before signing" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = plan_app(12)?
+        assert(!screen_text(mut a, 80, 24).contains("12. execute"))
+        for _ in 0..40 { a.press(.Down) }
+        let end = screen_text(mut a, 80, 24)
+        assert(end.contains("12. execute"))
+        assert(end.contains("review every step"))
+        a.press(.Down)
+        assert(screen_text(mut a, 80, 24) == end)
+    }
+}
+
+test "leaving a slow request drops its answer" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = plan_app(1)?
+        a.press(.Escape)
+        a.screens[1].stage = .Running
+        a.screens[1].task = 9
+        a.press(.Escape)
+        assert(a.stop == 9 && a.screens[1].stage is .Edit)
+        a.receive(answer(9, a.generation, .Ran(ActionView { json: "{}", lines: ["late"], header: false, summary: [], plan: .None })))
+        assert(a.screens[1].stage is .Edit)
+    }
+}
+
+test "switching chains forgets the old chain's data and plans" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = plan_app(1)?
+        let old = a.generation
+        a.pools.items = [PoolRow { lp: OWNER, symbol: "CL1-A/B", kind: "cl-1", is_cl: true, tvl: 5.0, gauge: true }]
+        a.pools.loaded = true
+        a.onchain = .Some(Onchain { tvl: 7.0 })
+        a.set_chain(10)
+        assert(a.pools.items.is_empty() && a.onchain.is_none())
+        assert(a.screens[1].stage is .Edit && a.screens[1].result.is_none())
+        a.receive(answer(3, old, .Onchain(Onchain { tvl: 7.0 })))
+        assert(a.onchain.is_none())
+    }
+}
+
+test "a concentrated pool shows its range fields" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = owned_app()
+        a.pools.items = [PoolRow { lp: OWNER, symbol: "CL100-WETH/USDC", kind: "cl-100", is_cl: true, tvl: 5.0, gauge: true }]
+        a.pools.loaded = true
+        a.pools.live_ms = a.now
+        a.go("pools")
+        a.press(.Enter)
+        a.press(.Enter)
+        let form = screen_text(mut a, 100, 30)
+        assert(form.contains("Price lower") && !form.contains("Token 0"))
+        let p = a.screens[2].request(8453)?
+        assert((p.text("pool") ?? "") == OWNER)
+    }
+}
+
+test "secrets never show, and a mistyped passphrase saves nothing" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = App { now: 1000 }
+        a.go("wallet")
+        a.press(.Down)
+        a.press(.Enter)
+        a.press(.Paste("test test test test test test test test\ntest test test junk\n"))
+        assert(!screen_text(mut a, 90, 26).contains("junk"))
+        for _ in 0..4 { a.press(.Backspace) }
+        a.press(.Paste("junk"))
+        a.press(.Enter)
+        assert(a.screens[1].route is .Wallet)
+        // 0xf39F… is the first account of this well-known test phrase.
+        assert(screen_text(mut a, 90, 26).contains("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"))
+        a.press(.Char("y"))
+        a.press(.Paste("long enough"))
+        a.press(.Enter)
+        a.press(.Paste("something else"))
+        a.press(.Enter)
+        assert(a.phrase.is_empty() && a.passphrase.is_empty() && !a.sealing)
+    }
+}
+
+test "every screen fits its window" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        for size in [(80u64, 24u64), (60u64, 16u64), (140u64, 45u64), (30u64, 8u64)] {
+            for name in ["home", "pools", "positions", "epochs", "stocks", "indices", "analytics", "wallet", "deposit", "swap"] {
+                let a = owned_app()
+                a.pools.items = [PoolRow { lp: OWNER, symbol: "CL1-日本語\u{202e}/USDC", kind: "cl-1", is_cl: true, tvl: 5.0e9, gauge: true }]
+                a.pools.loaded = true
+                a.onchain = .Some(build_onchain([], [], .None))
+                a.go(name)
+                let text = screen_text(mut a, size.0, size.1)
+                for l in text.lines() { assert(text_cols(l) == size.0) }
+                if name == "pools" && size.0 >= 80 { assert(text.contains("日本語") && text.contains("\\u202e")) }
+            }
+        }
+    }
+}
+
+test "charts label what they draw" {
+    let lines = line_chart([Series { color: C_PRIMARY, values: [0.0, 50.0, 100.0] }], 30, 5)
+    assert(lines[0].text().starts_with("   100│") && lines[4].text().starts_with("     0└"))
+    assert(stack_bar([Slice { value: 1.0, color: 1 }, Slice { value: 1.0, color: 2 }], 11).width() == 11)
+    assert(bar(1.0, 2.0, 10, C_PRIMARY, 0).text == "█████     ")
+    assert(fixed(1.005, 2) == "1.00" || fixed(1.005, 2) == "1.01")
+    assert(format_number(0.0000123) == "1.23e-5" && format_usd(1_234_567.0) == "$$1.23M")
+}

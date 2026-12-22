@@ -1,0 +1,469 @@
+namespace aero
+
+// What the screens show, read from the same JSON the CLI prints.
+
+pub struct PoolRow { pub lp: str, pub symbol: str, pub kind: str, pub is_cl: bool, pub tvl: f64, pub gauge: bool }
+pub struct PositionRow { pub lp: str, pub id: str, pub symbol: str, pub is_cl: bool, pub amount0: f64, pub amount1: f64, pub staked: bool, pub earned: f64 }
+pub struct EpochRow { pub lp: str, pub symbol: str, pub is_cl: bool, pub votes: f64, pub emissions: f64, pub fees: f64, pub incentives: f64 }
+pub struct StockRow { pub symbol: str, pub price: Option<f64>, pub balance: Option<f64>, pub error: str }
+
+pub fn descending(a: f64, b: f64) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+/// A raw integer string as a decimal number.
+priv fn scaled(text: str, decimals: u64) -> f64 {
+    let x = parse_f64(text)
+    for _ in 0..decimals { x = x / 10.0 }
+    if x.is_finite() { x } else { 0.0 }
+}
+
+pub fn pool_rows(json: str) -> Vec<PoolRow> fails { std.json.Bad } {
+    let out: Vec<PoolRow> = []
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(x) {
+        out.push(PoolRow {
+            lp: x.str_or("lp", "")?, symbol: x.str_or("symbol", "?")?, kind: x.str_or("type_label", "?")?,
+            is_cl: x.bool_or("is_cl", false)?, tvl: x.f64_or("tvl", 0.0)?, gauge: x.bool_or("gauge_alive", false)?,
+        })
+    }
+    out.sort_by { a, b => descending(a.tvl, b.tvl) }
+    out
+}
+
+pub fn position_rows(json: str) -> Vec<PositionRow> fails { std.json.Bad } {
+    let out: Vec<PositionRow> = []
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(x) {
+        let pool = x.field("pool")?
+        let d0 = pool.field("token0")?.u64_or("decimals", 18)?
+        let d1 = pool.field("token1")?.u64_or("decimals", 18)?
+        out.push(PositionRow {
+            lp: pool.str_or("lp", "")?, id: x.str_or("id", "0")?, symbol: pool.str_or("symbol", "?")?, is_cl: pool.bool_or("is_cl", false)?,
+            amount0: scaled(x.str_or("amount_token0", "0")?, d0) + scaled(x.str_or("staked_token0", "0")?, d0),
+            amount1: scaled(x.str_or("amount_token1", "0")?, d1) + scaled(x.str_or("staked_token1", "0")?, d1),
+            staked: x.str_or("staked", "0")? != "0", earned: scaled(x.str_or("emissions_earned", "0")?, 18),
+        })
+    }
+    out
+}
+
+pub fn epoch_rows(json: str) -> Vec<EpochRow> fails { std.json.Bad } {
+    let out: Vec<EpochRow> = []
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(x) {
+        let lp = x.str_or("lp", "")?
+        let symbol = lp.clone()
+        let is_cl = false
+        if x.get_field("pool")? is .Some(pool) {
+            if pool.kind()? is .Object { symbol = pool.str_or("symbol", "?")?; is_cl = pool.bool_or("is_cl", false)? }
+        }
+        out.push(EpochRow {
+            lp, symbol, is_cl, votes: scaled(x.str_or("votes", "0")?, 18), emissions: scaled(x.str_or("emissions", "0")?, 18),
+            fees: x.f64_or("total_fees", 0.0)?, incentives: x.f64_or("total_incentives", 0.0)?,
+        })
+    }
+    out
+}
+
+pub fn stock_rows(json: str) -> Vec<StockRow> fails { std.json.Bad } {
+    let out: Vec<StockRow> = []
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(x) {
+        let price: Option<f64> = if x.opt_str("price_usdc")? is .Some(t) { .Some(parse_f64(t)) } else { .None }
+        let balance: Option<f64> = if x.opt_str("balance")? is .Some(t) { .Some(parse_f64(t)) } else { .None }
+        out.push(StockRow { symbol: x.str_or("symbol", "")?, price, balance, error: x.opt_str("error")? ?? "" })
+    }
+    out
+}
+
+// Readable results
+
+/// A price or amount in full: thousands stay digits, since "1.56K" is no price to trade on.
+pub fn precise(x: f64) -> str { if x >= 1000.0 { fixed(x, 2) } else if x >= 1.0 { fixed(x, 4) } else { format_number(x) } }
+
+priv fn quote_lines(json: str) -> Vec<str> fails { std.json.Bad } {
+    let q = std.json.Cursor.new(std.bytes.of_str(json))
+    let from = q.field("from_token")?.str_or("symbol", "?")?
+    let to = q.field("to_token")?.str_or("symbol", "?")?
+    let amount_in = q.f64_or("amount_in_decimal", 0.0)?
+    let amount_out = q.f64_or("amount_out_decimal", 0.0)?
+    let out: Vec<str> = []
+    out.push("${precise(amount_in)} $from → ${precise(amount_out)} $to")
+    out.push("price      1 $from = ${precise(q.opt_f64("price")? ?? 0.0)} $to")
+    if q.opt_f64("price_impact_pct")? is .Some(x) { out.push("impact     ${fixed(x, 3)}%") }
+    if q.opt_f64("from_price_usd")? is .Some(a) {
+        if q.opt_f64("to_price_usd")? is .Some(b) { out.push("value      ${format_usd(amount_in * a)} in → ${format_usd(amount_out * b)} out") }
+    }
+    if q.opt_f64("min_amount_out_decimal")? is .Some(x) { out.push("min out    ${precise(x)} $to (slippage ${js_num(q.f64_or("slippage", 0.0)?)})") }
+    let hops: Vec<str> = [from.clone()]
+    if q.get_field("route")? is .Some(route) {
+        while route.next_elem()? is .Some(hop) { hops.push("${hop.str_or("symbol", "?")?} (${hop.str_or("type_label", "pool")?})") }
+    }
+    out.push("route      ${if hops.len() == 1 { "direct" } else { join(hops, " → ") }}")
+    out
+}
+
+priv fn result_rows(action: Action, json: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    match action {
+        .Quote => return .Some(quote_lines(json)?)
+        .Positions => {
+            out.push("${fit("POOL", 28)} ${fit("ID", 7)} ${fit("AMOUNT0", 10)} ${fit("AMOUNT1", 10)} ${fit("STATE", 8)} EARNED")
+            for p in position_rows(json)? {
+                out.push("${fit(p.symbol, 28)} ${fit(p.id, 7)} ${fit(format_number(p.amount0), 10)} ${fit(format_number(p.amount1), 10)} ${fit(if p.staked { "staked" } else { "unstaked" }, 8)} ${if p.earned > 0.0 { format_number(p.earned) } else { "-" }}")
+            }
+            if out.len() == 1 { return .Some(["No positions on this chain."]) }
+        }
+        .Pools => {
+            let rows = pool_rows(json)?
+            if rows.is_empty() { return .Some(["No pools matched."]) }
+            if rows[0].symbol == "?" {
+                out.push("${fit("POOL ADDRESS", 44)} TYPE")
+                for p in rows { out.push("${fit(p.lp, 44)} ${p.kind}") }
+            } else {
+                out.push("${fit("POOL", 32)} ${fit("TYPE", 9)} ${fit("TVL", 11)} GAUGE")
+                for p in rows { out.push("${fit(p.symbol, 32)} ${fit(p.kind, 9)} ${fit(format_usd(p.tvl), 11)} ${if p.gauge { "● alive" } else { "-" }}") }
+            }
+        }
+        .Epochs | .EpochsLatest => {
+            out.push("${fit("POOL", 26)} ${fit("DATE", 10)} ${fit("VOTES", 10)} ${fit("EMISSIONS", 10)} ${fit("FEES", 9)} INCENTIVES")
+            let dates: Vec<str> = []
+            let list = std.json.Cursor.new(std.bytes.of_str(json))
+            while list.next_elem()? is .Some(x) { let d = x.str_or("epoch_date", "-")?; dates.push(cut(d, 0, std.num.min(d.len(), 10))) }
+            let rows = epoch_rows(json)?
+            for i in 0..rows.len() {
+                let e = rows[i].clone()
+                out.push("${fit(e.symbol, 26)} ${fit(dates[i], 10)} ${fit(format_number(e.votes), 10)} ${fit(format_number(e.emissions), 10)} ${fit(format_usd(e.fees), 9)} ${format_usd(e.incentives)}")
+            }
+            if out.len() == 1 { return .Some(["No epochs returned."]) }
+        }
+        _ => return .None
+    }
+    .Some(out)
+}
+
+/// A result as readable lines, and whether the first one is a table header. Actions without a
+/// readable form come back as their JSON.
+pub fn human_lines(action: Action, json: str) -> (Vec<str>, bool) {
+    let found: Option<Option<Vec<str>>> = try { result_rows(action, json)? }
+    if found is .Some(rows) { if rows is .Some(lines) { return (lines.clone(), !(action is .Quote) && lines.len() > 1) } }
+    (json.lines(), false)
+}
+
+// Snapshots: the last answer of the slow lists, kept on disk so a screen opens with data. The
+// files are shared with the TypeScript TUI.
+
+const SNAPSHOT_MAX_AGE_MS: u64 = 86_400_000
+
+pub struct Snapshot { pub data: str, pub saved_ms: u64 }
+
+priv fn snapshot_path(key: str) -> str needs { std.sys.Env } {
+    let root = if std.sys.Env.var("AERO_CACHE_DIR") is .Some(dir) { dir.clone() }
+        else { std.path.join(std.sys.Env.var("XDG_CACHE_HOME") ?? std.path.join(home_dir(), ".cache"), "aero") }
+    let label = key.split(":")[0].clone()
+    let digest = std.crypto.sha256(std.bytes.of_str(key))
+    let name = cut(hex(digest), 2, 18)
+    std.path.join(root, "snapshots/$label-$name.json")
+}
+
+pub fn read_snapshot(key: str) -> Option<Snapshot> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let text: Option<str> = try { read_file(snapshot_path(key))? }
+    let .Some(body) = text else { return .None }
+    let found: Option<Snapshot> = try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(body))
+        if doc.u64_or("v", 0)? != 1 { return .None }
+        Snapshot { saved_ms: doc.field("savedAt")?.as_u64()?, data: std.text.from_utf8_lossy(doc.field("data")?.raw()?) }
+    }
+    if found is .Some(s) { if now_ms() <= s.saved_ms + SNAPSHOT_MAX_AGE_MS { return .Some(s.clone()) } }
+    .None
+}
+
+/// Saves an answer. A failed write only means the next start waits for live data.
+pub fn write_snapshot(key: str, data: str) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let path = snapshot_path(key)
+    let _ = try {
+        private_dir(std.path.parent(path) ?? ".")?
+        write_private(path, "{\"v\":1,\"savedAt\":${now_ms()},\"data\":${compact_json(data)}}", true)?
+    }
+}
+
+/// JSON without the spaces and line breaks between its parts.
+pub fn compact_json(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let quoted = false
+    let escaped = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if quoted {
+            out.push_byte(b)
+            if escaped { escaped = false } else if b == '\\' { escaped = true } else if b == '"' { quoted = false }
+        } else if !(b == ' ' || b == '\n' || b == '\r' || b == '\t') {
+            out.push_byte(b)
+            if b == '"' { quoted = true }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Analytics
+
+pub const WEEK_SECONDS: u64 = 604_800
+const WEEKS_SHOWN: u64 = 16
+
+@derive(std.Json)
+pub struct Week { pub ts: u64, pub volume: f64 = 0.0, pub fees: f64 = 0.0, pub cl_fees: f64 = 0.0, pub basic_fees: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct Llama {
+    pub mcap: Option<f64> = .None
+    pub tvl: Option<f64> = .None
+    pub fees_24h: Option<f64> = .None
+    pub fees_30d: Option<f64> = .None
+    pub volume_24h: Option<f64> = .None
+    pub weeks: Vec<Week> = []
+}
+
+@derive(std.Json)
+pub struct Rival { pub name: str, pub volume: f64 }
+
+@derive(std.Json)
+pub struct Voter { pub name: str, pub rpv: f64, pub votes: f64 }
+
+@derive(std.Json)
+pub struct Dune { pub weeks: Vec<Week> = [], pub rivals: Vec<Rival> = [], pub voters: Vec<Voter> = [] }
+
+/// A pool's latest epoch in dollars. `rpv` is voter income per 10,000 votes.
+@derive(std.Json)
+pub struct Score {
+    pub lp: str
+    pub symbol: str
+    pub kind: str
+    pub is_cl: bool
+    pub lane: u64
+    pub tvl: f64
+    pub volume: f64
+    pub fees: f64
+    pub incentives: f64
+    pub votes: f64
+    pub emissions: f64
+}
+
+pub fn Score.revenue(s: Score) -> f64 { s.fees + s.incentives }
+pub fn Score.turnover(s: Score) -> f64 { if s.tvl > 0.0 { s.volume / s.tvl } else { 0.0 } }
+pub fn Score.rpv(s: Score) -> f64 { if s.votes >= RPV_MIN_VOTES { s.revenue() / s.votes * 10_000.0 } else { 0.0 } }
+
+/// Below this many votes, income per 10,000 votes says nothing about what a new vote would earn.
+pub const RPV_MIN_VOTES: f64 = 10_000.0
+
+@derive(std.Json)
+pub struct VeStats { pub locked: f64, pub votes: f64, pub nfts: f64, pub supply: f64, pub price: f64 }
+
+@derive(std.Json)
+pub struct Onchain {
+    pub price: f64 = 0.0
+    pub tvl: f64 = 0.0
+    pub fees: f64 = 0.0
+    pub incentives: f64 = 0.0
+    pub emissions: f64 = 0.0
+    /// Slipstream, volatile, stable.
+    pub by_type: Vec<f64> = []
+    /// In the order of `LANES`.
+    pub by_lane: Vec<f64> = []
+    /// All, Slipstream, basic.
+    pub turnover: Vec<f64> = []
+    /// Pools with at least $100k, and every pool that leads a table.
+    pub pools: Vec<Score> = []
+    pub most_voted: Vec<str> = []
+    pub lp_pool: str = ""
+    pub lp_apr: f64 = 0.0
+    pub vote_pool: str = ""
+    pub vote_weekly: f64 = 0.0
+    pub ve: Option<VeStats> = .None
+}
+
+pub fn Onchain.revenue(o: Onchain) -> f64 { o.fees + o.incentives }
+
+pub const LANES: [str; 5] = ["ETH-stable", "BTC", "Stables", "AERO/VELO", "Long-tail"]
+
+priv fn in_list(list: [str], symbol: str) -> bool {
+    for x in list { if x == symbol { return true } }
+    false
+}
+
+pub fn lane_of(symbol0: str, symbol1: str) -> u64 {
+    let a = std.text.upper(symbol0)
+    let b = std.text.upper(symbol1)
+    let btc = ["CBBTC", "WBTC", "TBTC", "BTC"]
+    let stable = ["USDC", "USDT", "DAI", "USDBC", "USD+", "USDS", "USDE", "CRVUSD", "DOLA", "EURC", "EUSD", "USDC.E", "USDT0"]
+    let eth = ["ETH", "WETH"]
+    let own = ["AERO", "VELO"]
+    if in_list(btc, a) || in_list(btc, b) { return 1 }
+    let a_stable = in_list(stable, a)
+    let b_stable = in_list(stable, b)
+    if (in_list(eth, a) || in_list(eth, b)) && (a_stable || b_stable) { return 0 }
+    if a_stable && b_stable { return 2 }
+    if in_list(own, a) || in_list(own, b) { 3 } else { 4 }
+}
+
+/// Volume is worked out from fees, which gives nonsense for tiny or badly priced pools.
+pub fn sane_turnover(tvl: f64, volume: f64) -> bool { tvl >= 1_000_000.0 && volume >= tvl * 0.01 && volume <= tvl * 40.0 }
+
+/// `ve.price` stands in when no pool has a priced emission.
+pub fn build_onchain(pools: [Pool], epochs: [Epoch], ve: Option<VeStats>) -> Onchain {
+    let o = Onchain { by_type: [0.0, 0.0, 0.0], by_lane: [0.0, 0.0, 0.0, 0.0, 0.0] }
+    for p in pools { if p.emissions is .Some(e) { if e.price > 0.0 { o.price = e.price; break } } }
+    if o.price == 0.0 { if ve is .Some(v) { o.price = v.price } }
+    let latest: Map<Address, u64> = Map.new()
+    for i in 0..epochs.len() { latest.insert(epochs[i].lp, i) }
+    let scores: Vec<Score> = []
+    let tvl: Vec<f64> = [0.0, 0.0, 0.0]
+    let volume: Vec<f64> = [0.0, 0.0, 0.0]
+    let best_apr = -1.0
+    let best_any = -1.0
+    let any_pool = ""
+    for p in pools {
+        let s = Score {
+            lp: p.lp.text(), symbol: p.symbol.clone(), kind: if p.is_cl() { "CL" } else if p.is_stable() { "sAMM" } else { "vAMM" }, is_cl: p.is_cl(),
+            lane: lane_of(p.token0.symbol, p.token1.symbol), tvl: p.tvl, volume: p.volume, fees: 0.0, incentives: 0.0, votes: 0.0, emissions: 0.0,
+        }
+        if latest.lookup(p.lp) is .Some(i) {
+            s.fees = epochs[i].total_fees
+            s.incentives = epochs[i].total_incentives
+            s.votes = units_to_f64(epochs[i].votes, 18)
+            s.emissions = units_to_f64(epochs[i].emissions, 18) * o.price
+        }
+        o.tvl += s.tvl
+        o.fees += s.fees
+        o.incentives += s.incentives
+        o.emissions += s.emissions
+        let family: u64 = if p.is_cl() { 0 } else if p.is_stable() { 2 } else { 1 }
+        o.by_type[family] = o.by_type[family] + s.tvl
+        o.by_lane[s.lane] = o.by_lane[s.lane] + s.tvl
+        if sane_turnover(s.tvl, s.volume) {
+            for k in [0u64, if s.is_cl { 1u64 } else { 2u64 }] { tvl[k] = tvl[k] + s.tvl; volume[k] = volume[k] + s.volume }
+        }
+        if p.apr > best_any { best_any = p.apr; any_pool = p.symbol.clone() }
+        if p.tvl > 1_000_000.0 && p.apr > best_apr { best_apr = p.apr; o.lp_pool = p.symbol.clone() }
+        scores.push(s)
+    }
+    for k in 0..3 { o.turnover.push(if tvl[k] > 0.0 { volume[k] / tvl[k] } else { 0.0 }) }
+    if best_apr < 0.0 { best_apr = std.num.max(best_any, 0.0); o.lp_pool = any_pool }
+    o.lp_apr = best_apr
+    scores.sort_by { a, b => descending(a.votes, b.votes) }
+    for i in 0..std.num.min(scores.len(), 3) { if scores[i].votes > 0.0 { o.most_voted.push(scores[i].symbol.clone()) } }
+    scores.sort_by { a, b => descending(a.rpv(), b.rpv()) }
+    if !scores.is_empty() && scores[0].rpv() > 0.0 && o.price > 0.0 {
+        // A $10,000 lock joins the pool's voters, so its own votes thin out the income per vote.
+        let votes = 10_000.0 / o.price
+        o.vote_pool = scores[0].symbol.clone()
+        o.vote_weekly = scores[0].revenue() * votes / (scores[0].votes + votes)
+    }
+    for i in 0..scores.len() { if i < 12 || scores[i].tvl >= 100_000.0 || scores[i].incentives > 0.0 { o.pools.push(scores[i].clone()) } }
+    if ve is .Some(v) { o.ve = .Some(v.clone()) }
+    o
+}
+
+priv fn empty_weeks(now_s: u64) -> Vec<Week> {
+    let end = now_s - now_s % WEEK_SECONDS
+    let out: Vec<Week> = []
+    for i in 0..WEEKS_SHOWN { out.push(Week { ts: end - (WEEKS_SHOWN - 1 - i) * WEEK_SECONDS }) }
+    out
+}
+
+/// The position of the week that holds `ts`.
+priv fn week_at(weeks: [Week], ts: u64) -> Option<u64> {
+    let first = weeks[0].ts
+    if ts < first { return .None }
+    let i = (ts - first) / WEEK_SECONDS
+    if i < weeks.len() { .Some(i) } else { .None }
+}
+
+/// DefiLlama's fee, volume and protocol pages as one report.
+pub fn parse_llama(fees: [u8], volume: [u8], protocol: [u8], now_s: u64) -> Llama fails { std.json.Bad } {
+    let out = Llama { weeks: empty_weeks(now_s) }
+    let f = std.json.Cursor.new(fees)
+    out.fees_24h = f.opt_f64("total24h")?
+    out.fees_30d = f.opt_f64("total30d")?
+    if f.get_field("totalDataChart")? is .Some(chart) {
+        while chart.next_elem()? is .Some(p) {
+            if week_at(out.weeks, p.index(0)?.as_u64()?) is .Some(i) { out.weeks[i].fees = out.weeks[i].fees + p.index(1)?.as_f64()? }
+        }
+    }
+    if f.get_field("totalDataChartBreakdown")? is .Some(chart) {
+        while chart.next_elem()? is .Some(p) {
+            let .Some(i) = week_at(out.weeks, p.index(0)?.as_u64()?) else { continue }
+            let chains = p.index(1)?
+            while chains.next_field()? is .Some(chain) {
+                let parts = chain.value
+                while parts.next_field()? is .Some(part) {
+                    let x = part.value.as_f64()?
+                    if std.text.lower(std.text.from_utf8_lossy(part.key_raw)).contains("slipstream") { out.weeks[i].cl_fees = out.weeks[i].cl_fees + x } else { out.weeks[i].basic_fees = out.weeks[i].basic_fees + x }
+                }
+            }
+        }
+    }
+    let v = std.json.Cursor.new(volume)
+    out.volume_24h = v.opt_f64("total24h")?
+    if v.get_field("totalDataChart")? is .Some(chart) {
+        while chart.next_elem()? is .Some(p) {
+            if week_at(out.weeks, p.index(0)?.as_u64()?) is .Some(i) { out.weeks[i].volume = out.weeks[i].volume + p.index(1)?.as_f64()? }
+        }
+    }
+    let t = std.json.Cursor.new(protocol)
+    out.mcap = t.opt_f64("mcap")?
+    if t.get_field("tvl")? is .Some(chart) {
+        while chart.next_elem()? is .Some(p) { if p.opt_f64("totalLiquidityUSD")? is .Some(x) { out.tvl = .Some(x) } }
+    }
+    out
+}
+
+/// The rows of a Dune result, or the error it reports.
+priv fn dune_rows(body: [u8]) -> std.json.Cursor fails { std.json.Bad } { std.json.Cursor.new(body).field("result")?.field("rows")? }
+
+pub fn parse_dune(share: [u8], weekly: [u8], voters: [u8], now_s: u64) -> Dune fails { std.json.Bad } {
+    let out = Dune { weeks: empty_weeks(now_s) }
+    if !share.is_empty() {
+        let rows = dune_rows(share)?
+        while rows.next_elem()? is .Some(r) { out.rivals.push(Rival { name: r.str_or("name", "?")?, volume: r.opt_f64("volume24h")? ?? 0.0 }) }
+        out.rivals.sort_by { a, b => descending(a.volume, b.volume) }
+    }
+    if !weekly.is_empty() {
+        let rows = dune_rows(weekly)?
+        while rows.next_elem()? is .Some(r) {
+            if week_at(out.weeks, r.field("ts")?.as_u64()?) is .Some(i) { out.weeks[i].volume = r.opt_f64("volume")? ?? 0.0 }
+        }
+    }
+    if !voters.is_empty() {
+        let latest: i64 = -1
+        let rows = dune_rows(voters)?
+        while rows.next_elem()? is .Some(r) {
+            let epoch = r.i64_or("e", 0)?
+            let votes = r.opt_f64("veaero")? ?? 0.0
+            if votes < 100.0 || epoch < latest { continue }
+            if epoch > latest { latest = epoch; out.voters.clear() }
+            out.voters.push(Voter { name: r.opt_str("display_name")? ?? r.str_or("wallet", "unknown")?, rpv: (r.opt_f64("rpv")? ?? 0.0) * 10_000.0, votes })
+        }
+        out.voters.sort_by { a, b => descending(a.rpv, b.rpv) }
+    }
+    out
+}
+
+/// The Dune key from the environment, or from `dune.env` in the wallet folder.
+pub fn dune_key() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for name in ["SUGAR_DUNE_API_KEY", "DUNE_API_KEY"] {
+        if std.sys.Env.var(name) is .Some(v) { if !v.is_empty() { return .Some(v.clone()) } }
+    }
+    let text: Option<str> = try { read_file(wallet_file("dune.env"))? }
+    let .Some(body) = text else { return .None }
+    let found: Option<str> = .None
+    for l in body.lines() {
+        let clean = l.trim()
+        let at: Option<u64> = (try clean.find("=")).ok()
+        let .Some(eq) = at else { continue }
+        let name = cut(clean, 0, eq)
+        let value = cut(clean, eq + 1, clean.len()).trim().replace("\"", "").replace("'", "")
+        if value.is_empty() { continue }
+        if name.trim() == "SUGAR_DUNE_API_KEY" { return .Some(value.clone()) }
+        if name.trim() == "DUNE_API_KEY" { found = .Some(value.clone()) }
+    }
+    found
+}

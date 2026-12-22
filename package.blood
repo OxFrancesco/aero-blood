@@ -10,6 +10,7 @@ Package {
     deps: [
         Dep { name: "uint", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "terminal", source: .Blood, caps: [.Env, .Tty], allow_ffi: true }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
