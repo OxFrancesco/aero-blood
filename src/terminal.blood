@@ -57,6 +57,9 @@ priv fn read_keys(step: (Key) -> bool) needs { std.sys.Stdio, std.sys.Tty } fail
     }
 }
 
+/// Reads the keys of one burst of input.
+pub fn read_one(step: (Key) -> ()) needs { std.sys.Stdio, std.sys.Tty } fails { Error } { read_keys({ key => step(key); true })? }
+
 pub fn enter_raw() -> std.sys.TtyMode needs { std.sys.Tty } fails { Error } {
     let stdin: std.os.Fd = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move stdin) }

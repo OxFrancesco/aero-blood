@@ -1,0 +1,125 @@
+namespace aero
+
+// `--wizard`: asks for a command and its flags one by one, shows the command line, and runs it.
+
+priv fn shell_word(s: str) -> str {
+    let plain = !s.is_empty()
+    for c in s.chars() {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !ok && !(c < 128 && "_./:@%+=,-".contains(std.text.from_utf8_lossy([c.to_u8()]))) { plain = false }
+    }
+    if plain { s.clone() } else { "'${s.replace("'", "'\"'\"'")}'" }
+}
+
+/// The command line, broken at 88 columns as a shell accepts it.
+pub fn command_block(title: str, words: [str]) -> str {
+    let out = "$title\n"
+    let current = "  $$"
+    for w in words {
+        let word = shell_word(w)
+        if current.len() + 1 + word.len() > 88 { out.push("$current \\\n"); current = "   " }
+        current.push(" ")
+        current.push(word)
+    }
+    "$out$current\n"
+}
+
+priv fn flag_label(f: Flag, dashes: bool) -> str {
+    let words = f.name.replace("-", " ").replace("_", " ")
+    let title = "${std.text.upper(cut(words, 0, 1))}${cut(words, 1, words.len())}"
+    if !dashes { return title }
+    "${if !f.description.is_empty() && f.description.len() <= 32 { f.description } else { title }} (--${f.name})"
+}
+
+/// Lets a person choose one row with the arrow keys. `None` means Escape.
+priv fn choose(label: str, titles: [str], notes: [str]) -> Option<u64> needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
+    let at: u64 = 0
+    let done = false
+    let gone = false
+    let width = terminal_size().0
+    let page = std.num.min(titles.len, 10)
+    let first = true
+    let show = true
+    while !done {
+        if show {
+            if !first { say("\u{1b}[${page}A\r\u{1b}[J") } else { say("? $label (↑↓ move, enter select, esc cancel)\n") }
+            first = false
+            let from = if at < page { 0 } else { at + 1 - page }
+            for i in from..(from + page) {
+                let text = "${if i == at { "❯" } else { " " }} ${titles[i]}${if notes[i].is_empty() || i != at { "" } else { " - ${notes[i]}" }}"
+                say("${if i == at { "\u{1b}[36m" } else { "" }}${fit(text, width - 1).trim_end()}${if i == at { "\u{1b}[0m" } else { "" }}\n")
+            }
+        }
+        read_one({ key =>
+            match key {
+                .Up | .BackTab => { at = if at == 0 { titles.len - 1 } else { at - 1 } }
+                .Down | .Tab => { at = (at + 1) % titles.len }
+                .Enter => { done = true }
+                .Escape => { done = true; gone = true }
+                _ => {}
+            }
+        })?
+    }
+    say("\u{1b}[${page + 1}A\r\u{1b}[J")
+    say_line("✔ $label … ${if gone { "cancelled" } else { titles[at] }}")
+    if gone { .None } else { .Some(at) }
+}
+
+/// Asks for one value until it fits the flag's type.
+priv fn ask_value(f: Flag, dashes: bool) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
+    if !f.choices.is_empty() {
+        let notes: Vec<str> = []
+        for _ in f.choices { notes.push("") }
+        let .Some(i) = choose(flag_label(f, dashes), f.choices, notes)? else { fail bad("Wizard cancelled.") }
+        return f.choices[i].clone()
+    }
+    loop {
+        let text = prompt_line("? ${flag_label(f, dashes)} › ", false)?.trim().clone()
+        let x = js_number(text)
+        let ok = match f.kind {
+            .Int => !text.is_empty() && x.is_finite() && js_round(x) == x
+            .Finite => !text.is_empty() && x.is_finite()
+            _ => !text.is_empty()
+        }
+        if ok { return text }
+        say_line(if f.kind is .Int { "  Enter a whole number." } else if f.kind is .Finite { "  Enter a number." } else { "  Enter a value." })
+    }
+}
+
+/// Builds a command line from answers. `words` starts as what was already typed.
+pub fn run_wizard(tree: Command, path: [str], move typed: Vec<str>) -> Option<Vec<str>> needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
+    if !is_interactive() { fail bad("--wizard needs an interactive terminal") }
+    let words = move typed
+    say_line("${tree.name} v$VERSION · Command wizard\n${tree.description}\nBuild a command interactively. Press Ctrl+C to cancel.\n")
+    let at: Vec<str> = []
+    for p in path { at.push(p.clone()) }
+    loop {
+        let c = find_command(tree, at)
+        say_line(command_block("Current command", words))
+        if c.commands.is_empty() {
+            for f in c.flags {
+                if words.contains("--${f.name}") { continue }
+                if f.kind is .Boolean {
+                    if confirm("? ${flag_label(f, true)}")? { words.push("--${f.name}") }
+                    continue
+                }
+                if !f.required { if !confirm("? Set ${flag_label(f, true)}?")? { continue } }
+                let value = ask_value(f, true)?
+                // A value that starts with a dash would read as another flag.
+                if value.starts_with("-") { words.push("--${f.name}=$value") } else { words.push("--${f.name}"); words.push(value) }
+            }
+            if c.arg is .Some(a) { if confirm("? Set ${flag_label(a, false)}?")? { words.push(ask_value(a, false)?) } }
+            break
+        }
+        let titles: Vec<str> = []
+        let notes: Vec<str> = []
+        for s in c.commands { titles.push(s.name.clone()); notes.push(s.description.clone()) }
+        let .Some(i) = choose("Command", titles, notes)? else { fail bad("Wizard cancelled.") }
+        at.push(titles[i].clone())
+        words.push(titles[i].clone())
+    }
+    say_line("\n${command_block("Command ready", words)}")
+    if !confirm("Run this command?")? { return .None }
+    say("\n")
+    .Some(words.slice(1, words.len()))
+}

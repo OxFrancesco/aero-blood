@@ -142,14 +142,24 @@ priv fn run_command(m: Matches) needs { Rpc, Curve, std.sys.Env, std.sys.Fs, std
 
 pub fn main() -> u8 needs { std.sys.Host } {
     let tree = command_tree(default_alm_config())
-    match parse_command_line(tree, std.os.args()) {
+    let args = std.os.args()
+    if parse_command_line(tree, args) is .Wizard { path } {
+        let typed: Vec<str> = [tree.name.clone()]
+        for a in args { if a != "--wizard" && !a.starts_with("--wizard=") { typed.push(a.clone()) } }
+        let made: Result<Option<Vec<str>>, Error> = try run_wizard(tree, path, move typed)
+        match made {
+            .Ok(words) => { let .Some(w) = words else { return 0 }; args = w.clone() }
+            .Err(e) => { say_line(e.message); return if e.message.starts_with("Wizard cancelled") || e.message == "cancelled" { 0 } else { 1 } }
+        }
+    }
+    match parse_command_line(tree, args) {
         .Print(text) => { say_line(text); 0 }
         .Usage { path, errors } => {
             say_line(help_text(tree, path))
             if !errors.is_empty() { std.sys.Stdio.eprintln(errors_text(errors)) }
             1
         }
-        .Wizard { .. } => { std.sys.Stdio.eprintln("--wizard is not ported yet"); 1 }
+        .Wizard { .. } => 1
         .Run(m) => {
             let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
             provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(config), Rpc.Http([]), Curve } {
