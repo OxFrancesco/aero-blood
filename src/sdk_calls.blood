@@ -1,0 +1,114 @@
+namespace aero
+
+// A second entry point for comparing SDK methods the CLI doesn't reach with the TypeScript SDK.
+// `tools/sdk_calls.ts` makes the same calls. Both print one line per call. Nothing is signed or sent.
+
+priv fn txs_text(txs: [Tx]) -> str {
+    let out: Vec<str> = []
+    for t in txs { out.push("${t.from.text()} ${t.to.text()} ${hex(t.data)} ${dec(t.value)}") }
+    "[${join(out, " | ")}]"
+}
+
+priv fn show_txs(name: str, r: Result<Vec<Tx>, Error>) needs { std.sys.Stdio } {
+    match r { .Ok(list) => say_line("$name: ${txs_text(list)}"), .Err(e) => say_line("$name: error ${e.message}") }
+}
+
+priv fn show_text(name: str, r: Result<str, Error>) needs { std.sys.Stdio } {
+    match r { .Ok(text) => say_line("$name: $text"), .Err(e) => say_line("$name: error ${e.message}") }
+}
+
+priv fn need(t: Option<Token>, name: str) -> Token fails { Error } {
+    let .Some(x) = t else { fail bad("no token $name") }
+    x
+}
+
+priv fn superswap_case(from_chain: u64, to_chain: u64, from_ref: str, to_ref: str, amount: uint.U256, who: Address) -> str needs { Rpc, std.sys.Env, std.sys.Clock } fails { Error } {
+    let s = Superswap.new(from_chain, to_chain, .Some(who))?
+    let from = need(s.from.get_token(from_ref)?, from_ref)?
+    let to = need(s.to.get_token(to_ref)?, to_ref)?
+    let .Some(q) = s.get_quote(from, to, amount)? else { return "no quote" }
+    let salt = [7u8; 32]
+    let r = s.swap_from_quote(q, .Some(0.01), salt)?
+    "out ${dec(q.amount_out)} bridged ${dec(q.bridged_amount)} relay ${r.swap_data.is_some()} ${txs_text(r.transactions)}"
+}
+
+pub fn sdk_calls() -> u8 needs { std.sys.Host } {
+    let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(config), Rpc.Http([]) } {
+        try { run_sdk_calls()?; 0 } catch { Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 } }
+    }
+}
+
+priv fn run_sdk_calls() needs { Rpc, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let who = Address.parse("0x1111111111111111111111111111111111111111")?
+    let c = Client.new(8453, .Some(who))?
+    let id = u(70_000)
+    let one = u(1_000_000_000_000_000_000)
+    let pool_id = Address.parse("0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59")?
+    let basic_id = Address.parse("0x6cDcb1C4A4D1C3C6d054b27AC5B77e89eAFb971d")?
+    let week: u64 = 604_800
+    show_text("contracts", try { let x = c.get_ve_nft_contracts()?; "${x.voter.text()} ${x.voting_escrow.text()} ${x.governance_token.text()} ${x.rewards_distributor.text()}" })
+    for n in [70_000u64, 1u64, 999_999_999u64] {
+        show_text("ve $n", try {
+            if c.get_ve_nft(u(n))? is .Some(v) {
+                let votes: Vec<str> = []
+                for x in v.votes { votes.push("${x.pool.text()}=${dec(x.weight)}") }
+                "${v.owner.text()} ${dec(v.locked_amount)} ${dec(v.voting_power)} ${dec(v.governance_power)} ${dec(v.claimable_rebase)} ${v.expires_at} ${v.voted_at} ${v.permanent} ${dec(v.delegate_id)} ${dec(v.managed_id)} [${join(votes, ",")}]"
+            } else { "none" }
+        })
+    }
+    show_txs("create", try c.create_ve_nft(one, week * 52))
+    show_txs("create short", try c.create_ve_nft(one, 100))
+    show_txs("create zero", try c.create_ve_nft(U256_ZERO, week))
+    show_txs("increase", try c.increase_ve_nft_amount(id, one))
+    show_txs("extend", try c.extend_ve_nft_lock(id, week * 208))
+    show_txs("withdraw", try c.withdraw_ve_nft(id))
+    show_txs("merge", try c.merge_ve_nfts(id, u(70_001)))
+    show_txs("merge same", try c.merge_ve_nfts(id, id))
+    show_txs("split", try c.split_ve_nft(id, one))
+    show_txs("permanent", try c.set_ve_nft_permanent(id, true))
+    show_txs("unpermanent", try c.set_ve_nft_permanent(id, false))
+    show_txs("delegate", try c.delegate_ve_nft(id, u(5)))
+    show_txs("vote", try c.vote_ve_nft(id, [VeNftVote { pool: pool_id, weight: u(60) }, VeNftVote { pool: basic_id, weight: u(40) }]))
+    show_txs("vote none", try c.vote_ve_nft(id, []))
+    show_txs("vote twice", try c.vote_ve_nft(id, [VeNftVote { pool: pool_id, weight: u(60) }, VeNftVote { pool: pool_id, weight: u(40) }]))
+    show_txs("reset", try c.reset_ve_nft_votes(id))
+    show_txs("poke", try c.poke_ve_nft_votes(id))
+    show_txs("managed in", try c.deposit_ve_nft_into_managed(id, u(10_298)))
+    show_txs("managed out", try c.withdraw_ve_nft_from_managed(id))
+    show_text("rebase", try { dec(c.get_ve_nft_rebase(id)?) })
+    show_txs("claim rebase", try c.claim_ve_nft_rebase(id))
+    show_txs("claim rebases", try c.claim_ve_nft_rebases([id, u(1)]))
+    show_txs("claim rewards of pool", try c.claim_ve_nft_rewards(id, .Some(pool_id)))
+    let usdc = need(c.get_token("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")?, "USDC")?
+    let weth = need(c.get_token("0x4200000000000000000000000000000000000006")?, "WETH")?
+    let eth = need(c.get_token("ETH")?, "ETH")?
+    for at in [pool_id, basic_id] {
+        let .Some(pool) = c.get_pool_by_address(at)? else { say_line("pool ${at.text()}: none"); continue }
+        show_text("reward contracts ${pool.symbol}", try { let x = c.get_pool_reward_contracts(pool)?; "${x.gauge.text()} ${x.fee_voting_reward.text()} ${x.incentive_voting_reward.text()}" })
+        show_txs("incentivize ${pool.symbol}", try c.incentivize_pool(pool, usdc, u(5_000_000)))
+        show_txs("incentivize native ${pool.symbol}", try c.incentivize_pool(pool, eth, one))
+    }
+    show_text("allowance", try { dec(c.check_token_allowance(usdc, c.settings.swapper)?) })
+    show_txs("allow", try { let x = c.set_token_allowance(usdc, c.settings.swapper, u(77))?; if x is .Some(t) { [t.clone()] } else { [] } })
+    show_txs("revoke", try c.revoke_token_allowance(usdc, c.settings.swapper))
+    show_txs("revoke permit2", try c.revoke_permit2_allowance(usdc))
+    let quotes: Vec<Quote> = []
+    for amount in [u(1_000_000), u(2_500_000)] { if c.get_quote(usdc, weth, amount)? is .Some(q) { quotes.push(q.clone()) } }
+    show_txs("basket", try c.swap_basket_from_quotes(quotes, 0.01))
+    let op = Client.new(10, .Some(who))?
+    let domain = get_domain(op, 1135)?
+    say_line("domain: $domain")
+    show_text("bridge fee", try { dec(op.get_bridge_fee(domain)?) })
+    show_text("xchain fee", try { dec(op.get_xchain_fee(domain)?) })
+    show_text("remote account", try { op.get_remote_interchain_account(domain)?.text() })
+    show_text("hook", try { op.get_ica_hook()?.text() })
+    let held = op.get_bridge_token()?
+    show_txs("bridge", try op.bridge(held, u(3_000_000), domain))
+    let away = Client.new(1135, .None)?
+    let there = away.get_bridge_token()?
+    show_text("superswap bridge", try superswap_case(10, 1135, held.address.text(), there.address.text(), u(3_000_000), who))
+    show_text("superswap in", try superswap_case(10, 1135, "ETH", there.address.text(), u(10_000_000_000_000_000), who))
+    show_text("superswap out", try superswap_case(10, 1135, held.address.text(), "ETH", u(3_000_000), who))
+    show_text("superswap both", try superswap_case(10, 1135, "ETH", "ETH", u(10_000_000_000_000_000), who))
+}
