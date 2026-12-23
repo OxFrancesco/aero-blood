@@ -1,0 +1,26 @@
+{
+ "TypeScript": {
+  "code": {
+   "files": 103,
+   "code": 15904,
+   "comments": 1070
+  },
+  "tests": {
+   "files": 54,
+   "code": 6687,
+   "comments": 52
+  }
+ },
+ "Blood": {
+  "code": {
+   "files": 51,
+   "code": 13146,
+   "comments": 856
+  },
+  "tests": {
+   "files": 10,
+   "code": 1891,
+   "comments": 66
+  }
+ }
+}

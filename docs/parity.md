@@ -1,6 +1,6 @@
 # Parity with the TypeScript version
 
-The TypeScript version is `packages/sugar` in OxFrancesco/BeeGreat, with the review fixes on its `fix/sugar-review` branch. **Same** means the command corpus or a harness compared both versions exactly. **Works** means it was tested, but not compared output for output.
+The TypeScript version is `packages/sugar` in OxFrancesco/BeeGreat, with the review fixes of December 2026. **Same** means the command corpus or a harness compared both versions exactly. **Works** means it was tested, but not compared output for output.
 
 ## Commands
 
@@ -62,6 +62,12 @@ The TypeScript version is `packages/sugar` in OxFrancesco/BeeGreat, with the rev
 - Negative numbers can follow a flag with a space: `--tick-lower -196000`. TypeScript only takes `--tick-lower=-196000`.
 - Failed pool reads in the ALM name the read instead of printing viem's text.
 - Blood refuses a wallet folder that is a symlink. TypeScript does so for WalletConnect only.
+
+## Known differences in output
+
+- `--completions tcsh` and an unknown `--log-level`: TypeScript exits silently, Blood says what is accepted.
+- A chain read that the RPC refuses: both fail with exit code 1. TypeScript sometimes prints the RPC's own message with the request body, Blood prints `RPC read <name> failed`.
+- Lisk was not compared. No free public RPC answered for it in December 2026.
 
 ## Terminal interface
 
