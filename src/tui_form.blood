@@ -1,0 +1,606 @@
+namespace aero
+
+// Forms: what they ask, how they check it and what they ask the chain for.
+
+@derive(Copy, Eq)
+pub enum Asks { Token, Amount, Choice, Price, Toggle, Flip, Go }
+
+/// One row of a form.
+pub struct Input {
+    pub name: str
+    pub ask: Asks
+    pub label: str = ""
+    pub value: Field = Field {}
+    /// Choices as shown, and what each stands for.
+    pub choices: Vec<str> = []
+    pub worths: Vec<str> = []
+    pub at: u64 = 0
+    /// The last choice is typed into `value`.
+    pub typed: bool = false
+    pub unit: str = ""
+    pub on: bool = false
+    pub help: str = ""
+    pub error: str = ""
+}
+
+/// The answer as text: the chosen or typed value.
+pub fn Input.answer(x: Input) -> str {
+    if x.ask is .Choice { if x.typed && x.at + 1 == x.choices.len() { return x.value.text.trim().clone() }; return if x.at < x.worths.len() { x.worths[x.at].clone() } else { "" } }
+    if x.ask is .Toggle { return if x.on { "yes" } else { "" } }
+    x.value.text.trim().clone()
+}
+
+pub fn Input.is_custom(x: Input) -> bool { x.typed && x.at + 1 == x.choices.len() }
+
+priv fn token_input(name: str, label: str, id: str) -> Input { Input { name: name.clone(), ask: .Token, label: label.clone(), value: Field.of(id) } }
+priv fn amount_input(name: str, label: str) -> Input { Input { name: name.clone(), ask: .Amount, label: label.clone() } }
+priv fn go_input(label: str) -> Input { Input { name: "go", ask: .Go, label: label.clone() } }
+priv fn slippage_input() -> Input {
+    Input { name: "slippage", ask: .Choice, label: "Slippage", choices: ["0.5%", "1%", "2%", "Custom"], worths: ["0.5", "1", "2", ""], at: 1, typed: true, unit: "%",
+        help: "The most the price may move against you before the transaction fails." }
+}
+priv fn range_input() -> Input {
+    Input { name: "range", ask: .Choice, label: "Price range", choices: ["Full", "±5%", "±10%", "±25%", "Custom"], worths: ["full", "5", "10", "25", "custom"], at: 2,
+        help: "You earn fees while the price is inside the range. A narrow range earns more but is left sooner." }
+}
+
+/// The chain's own currency and its usual dollar token.
+pub fn native_of(chain: u64) -> str { if raw_chain(chain) is .Some(r) { r.native_symbol.clone() } else { "ETH" } }
+
+pub fn usual_stable(chain: u64) -> str {
+    // The price anchor of OP Mainnet isn't what people hold there.
+    let text = if chain == 10 { "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85" } else if raw_chain(chain) is .Some(r) { r.stable_token.clone() } else { "" }
+    let a: Option<Address> = try { Address.parse(text)? }
+    if a is .Some(x) { x.text() } else { "" }
+}
+
+pub fn swap_form(chain: u64) -> Screen {
+    Screen { route: .Form, tab: T_SWAP, action: .Swap, cursor: 1, inputs: [token_input("from", "You pay", native_of(chain)), amount_input("amount", "Amount"),
+        Input { name: "flip", ask: .Flip, label: "Switch direction" }, token_input("to", "You receive", usual_stable(chain)), slippage_input(), go_input("Review swap")] }
+}
+
+/// Which currency pays the wrapped side of a pool.
+priv fn native_choice(own: str, wrapped: str) -> Input {
+    Input { name: "native", ask: .Choice, label: "Pay with", choices: [own.clone(), wrapped.clone()], worths: ["yes", ""], help: "The pool holds $wrapped. Paying in $own wraps it for you." }
+}
+
+pub fn deposit_form(p: PoolInfo, own: str) -> Screen {
+    let inputs: Vec<Input> = []
+    if p.is_cl() {
+        inputs.push(range_input())
+        inputs.push(Input { name: "low", ask: .Price, label: "Lowest price", unit: "${p.counter()} per ${p.base()}" })
+        inputs.push(Input { name: "high", ask: .Price, label: "Highest price", unit: "${p.counter()} per ${p.base()}" })
+    }
+    if p.wrapped < 2 { inputs.push(native_choice(own, if p.wrapped == 0 { p.t0 } else { p.t1 })) }
+    inputs.push(amount_input("amount0", p.t0))
+    inputs.push(amount_input("amount1", p.t1))
+    inputs.push(slippage_input())
+    inputs.push(go_input("Review deposit"))
+    let s = Screen { route: .Form, action: .Deposit, title: "Add liquidity to ${p.pair()}", pool: .Some(p.clone()), inputs }
+    if s.row_of("amount0") is .Some(i) { s.cursor = i }
+    s
+}
+
+pub fn new_pool_form(chain: u64) -> Screen {
+    Screen { route: .Form, action: .Deposit, title: "Create a pool", inputs: [
+        Input { name: "type", ask: .Choice, label: "Type", choices: ["Volatile", "Stable", "Concentrated"], worths: ["volatile", "stable", "cl"], help: "Stable is for two tokens worth the same. Concentrated lets you pick a price range." },
+        token_input("token0", "First token", native_of(chain)), token_input("token1", "Second token", usual_stable(chain)),
+        Input { name: "spacing", ask: .Choice, label: "Tick spacing", choices: ["1", "50", "100", "200"], worths: ["1", "50", "100", "200"], at: 2, help: "Wider steps come with higher fees. 1 suits stable pairs, 200 volatile ones." },
+        Input { name: "initial", ask: .Price, label: "Starting price", help: "How much of the second token one of the first is worth." },
+        range_input(), Input { name: "low", ask: .Price, label: "Lowest price" }, Input { name: "high", ask: .Price, label: "Highest price" },
+        amount_input("amount0", "First amount"), amount_input("amount1", "Second amount"), slippage_input(), go_input("Review new pool")] }
+}
+
+pub fn withdraw_form(p: PositionInfo, own: str) -> Screen {
+    let inputs: Vec<Input> = [Input { name: "share", ask: .Choice, label: "Take out", choices: ["25%", "50%", "75%", "100%", "Custom"], worths: ["25", "50", "75", "100", ""], at: 3, typed: true, unit: "%" }]
+    if p.pool.wrapped < 2 && p.pool.is_cl() { inputs.push(Input { name: "native", ask: .Choice, label: "Receive", choices: [own.clone(), if p.pool.wrapped == 0 { p.pool.t0.clone() } else { p.pool.t1.clone() }], worths: ["yes", ""] }) }
+    if p.pool.is_cl() { inputs.push(Input { name: "close", ask: .Toggle, label: "Close position", help: "Removes the empty position from your wallet. Leave it off to add to it later." }) }
+    inputs.push(slippage_input())
+    inputs.push(go_input("Review withdrawal"))
+    Screen { route: .Form, action: .Withdraw, title: "Withdraw from ${p.pool.pair()}", pool: .Some(p.pool.clone()), position: .Some(p.clone()), inputs }
+}
+
+/// An action that needs no answers.
+pub fn plain_form(action: Action, p: PositionInfo) -> Screen {
+    let name = match action { .Stake => "Stake", .Unstake => "Unstake", .ClaimEmissions => "Claim rewards", _ => "Claim fees" }
+    Screen { route: .Form, action, title: "$name, ${p.pool.pair()}", pool: .Some(p.pool.clone()), position: .Some(p.clone()), inputs: [go_input("Try again")] }
+}
+
+pub fn lock_form() -> Screen {
+    Screen { route: .Form, action: .CreateVenft, title: "Lock for votes", inputs: [amount_input("amount", "Amount"),
+        Input { name: "time", ask: .Choice, label: "For", choices: ["1 month", "6 months", "1 year", "2 years", "4 years"], worths: ["2419200", "15724800", "31449600", "62899200", "125798400"], at: 4, help: "A longer lock gives more votes. You can't take the tokens back earlier." },
+        go_input("Review lock")] }
+}
+
+pub fn stock_form(action: Action, s: Stock) -> Screen {
+    let buy = action is .StockBuy
+    Screen { route: .Form, action, title: "${if buy { "Buy" } else { "Sell" }} ${s.name}", name: s.symbol.clone(),
+        inputs: [amount_input("amount", if buy { "Spend" } else { "Sell" }), slippage_input(), go_input(if buy { "Review purchase" } else { "Review sale" })] }
+}
+
+pub fn rebalance_form(name: str, allocations: str) -> Screen {
+    Screen { route: .Form, action: .IndexRebalance, title: "Rebalance $name", name: allocations.clone(), inputs: [Input { help: "Added to what you already hold of these stocks. Leave it empty to only rebalance.", ..amount_input("cash", "Add") }, slippage_input(), go_input("Review trades")] }
+}
+
+// Rows
+
+pub fn Screen.input(s: Screen, name: str) -> Option<u64> {
+    for i in 0..s.inputs.len() { if s.inputs[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Screen.text_of(s: Screen, name: str) -> str { if s.input(name) is .Some(i) { s.inputs[i].answer() } else { "" } }
+
+pub fn Screen.set(mut s: Screen, name: str, value: str) { if s.input(name) is .Some(i) { s.inputs[i].value = Field.of(value) } }
+
+/// The rows that apply, given the answers so far.
+pub fn Screen.rows(s: Screen) -> Vec<u64> {
+    let creating = s.input("type").is_some()
+    let cl = !creating || s.text_of("type") == "cl"
+    let custom = s.text_of("range") == "custom"
+    let out: Vec<u64> = []
+    for i in 0..s.inputs.len() {
+        let on = match s.inputs[i].name {
+            "range" | "spacing" | "initial" => cl
+            "low" | "high" => cl && custom
+            "close" => s.text_of("share") == "100"
+            _ => true
+        }
+        if on { out.push(i) }
+    }
+    out
+}
+
+pub fn Screen.row_of(s: Screen, name: str) -> Option<u64> {
+    let rows = s.rows()
+    for r in 0..rows.len() { if s.inputs[rows[r]].name == name { return .Some(r) } }
+    .None
+}
+
+/// Puts the focus on the button.
+pub fn Screen.go_last(mut s: Screen) { let n = s.rows().len(); if n > 0 { s.cursor = n - 1 } }
+
+/// The slippage as a fraction, or `None` when it isn't a usable percentage.
+pub fn Screen.slippage(s: Screen) -> Option<f64> {
+    let text = s.text_of("slippage")
+    let x = js_number(text)
+    if text.is_empty() || !x.is_finite() || x <= 0.0 || x > 50.0 { .None } else { .Some(js_round(x * 10_000.0) / 1_000_000.0) }
+}
+
+/// The ticks the chosen range stands for.
+pub fn Screen.ticks(s: Screen) -> Option<(i64, i64)> {
+    let .Some(p) = s.range_pool() else { return .None }
+    if !p.is_cl() { return .None }
+    let choice = s.text_of("range")
+    if choice == "full" { return range_ticks(p, 0.0, 0.0) }
+    if choice == "custom" {
+        let low = js_number(s.text_of("low"))
+        let high = js_number(s.text_of("high"))
+        if !(low > 0.0) || !(high > low) { return .None }
+        // Typed prices are the way people quote the pair. The pool counts token 1 per token 0.
+        return if p.turned() { range_ticks(p, 1.0 / high, 1.0 / low) } else { range_ticks(p, low, high) }
+    }
+    if p.price <= 0.0 { return .None }
+    let r = range_around(p.price, js_number(choice))
+    range_ticks(p, r.0, r.1)
+}
+
+/// The pool a range is measured on. A new one has only its starting price.
+pub fn Screen.range_pool(s: Screen) -> Option<PoolInfo> {
+    if s.input("type").is_none() { return s.pool.clone() }
+    let spacing: Option<i64> = try { std.num.parse_u64(s.text_of("spacing"))?.to_i64() }
+    let price = js_number(s.text_of("initial"))
+    if s.text_of("type") != "cl" || !(price > 0.0) { return .None }
+    let base = s.pool ?? PoolInfo { lp: "", t0: "", t1: "" }
+    // The starting price is typed as token 1 per token 0, so the range is too.
+    .Some(PoolInfo { kind: spacing ?? 100, price, usd0: 0.0, usd1: 0.0, ..base })
+}
+
+/// Fills in the amount that goes with the one that was typed.
+pub fn Screen.follow(mut s: Screen) {
+    if !(s.action is .Deposit) || s.input("amount0").is_none() { return }
+    let creating = s.input("type").is_some()
+    if creating && s.text_of("type") != "cl" { return }
+    let .Some(p) = s.range_pool() else { return }
+    let names = ["amount0", "amount1"]
+    let lead = names[s.lead].clone()
+    let other = names[1 - s.lead].clone()
+    let x = js_number(s.text_of(lead))
+    if s.text_of(lead).is_empty() || !x.is_finite() { s.set(other, ""); return }
+    let per: Option<f64> = if p.is_cl() {
+        if s.ticks() is .Some(t) { match mix_in_range(p, t) { .Both(m) => .Some(m), .OnlyFirst => .Some(0.0), .OnlySecond => .None } } else { s.set(other, ""); return }
+    } else if p.r0 > 0.0 && p.r1 > 0.0 { .Some(p.r1 / p.r0) } else if p.price > 0.0 { .Some(p.price) } else { return }
+    // `per` is token 1 for each token 0. Without one, the range takes token 1 only.
+    let y = if per is .Some(m) { if s.lead == 0 { x * m } else if m > 0.0 { x / m } else { 0.0 } } else { 0.0 }
+    s.set(other, typed_number(y, if s.lead == 0 { p.d1 } else { p.d0 }))
+}
+
+/// The side a range outside the current price takes, if it takes only one.
+pub fn Screen.only_side(s: Screen) -> Option<u64> {
+    let .Some(p) = s.range_pool() else { return .None }
+    if !p.is_cl() { return .None }
+    let .Some(t) = s.ticks() else { return .None }
+    match mix_in_range(p, t) { .Both(_) => .None, .OnlyFirst => .Some(0), .OnlySecond => .Some(1) }
+}
+
+/// The token an amount row is in.
+pub fn App.token_of(a: App, s: Screen, name: str) -> str {
+    match name {
+        "amount" => match s.action { .Swap => s.text_of("from"), .CreateVenft => a.vote_token(), .StockSell => { let t: Option<Stock> = try { resolve_stock(s.name)? }; if t is .Some(x) { own_id(x.address) } else { "" } }, _ => usual_stable(a.chain) }
+        "cash" => usual_stable(a.chain)
+        "amount0" | "amount1" => {
+            let first = name == "amount0"
+            if s.input("type").is_some() { return s.text_of(if first { "token0" } else { "token1" }) }
+            let .Some(p) = s.pool else { return "" }
+            if s.text_of("native") == "yes" && p.wrapped == (if first { 0 } else { 1 }) { return native_of(a.chain) }
+            if first { p.a0.clone() } else { p.a1.clone() }
+        }
+        _ => ""
+    }
+}
+
+priv fn own_id(text: str) -> str { let a: Option<Address> = try { Address.parse(text)? }; if a is .Some(x) { x.text() } else { text.clone() } }
+
+/// AERO, VELO, or nothing where there are no votes.
+pub fn App.vote_token(a: App) -> str { if raw_chain(a.chain) is .Some(r) { own_id(r.token) } else { "" } }
+
+// Checking
+
+/// Checks every row and marks what's wrong next to it. Moves to the first problem.
+pub fn App.check(mut a: App) -> bool {
+    let at = a.top()
+    let s = a.screens[at].clone()
+    let rows = s.rows()
+    let bad_row: Option<u64> = .None
+    let only = s.only_side()
+    for r in 0..rows.len() {
+        let x: view Input = s.inputs[rows[r]]
+        let text = x.answer()
+        let problem = ""
+        match x.ask {
+            .Token => {
+                if text.is_empty() { problem = "Choose a token" }
+                else if x.name == "to" && text == s.text_of("from") || x.name == "token1" && text == s.text_of("token0") { problem = "Choose a different token" }
+            }
+            .Amount => {
+                let id = a.token_of(s, x.name)
+                let optional = x.name == "cash"
+                let unused = x.name == "amount0" && only is .Some(1) || x.name == "amount1" && only is .Some(0)
+                if text.is_empty() && optional || unused { }
+                else if text.is_empty() { problem = "Enter an amount" }
+                else if raw_amount(text, a.decimals_of(id) ?? 18).is_none() { problem = "Enter a number above zero" }
+                else if a.wallet.is_some() { problem = a.shortfall(id, text) ?? "" }
+            }
+            .Price => { if !(js_number(text) > 0.0) { problem = "Enter a price" } else if x.name == "high" && js_number(text) <= js_number(s.text_of("low")) { problem = "This has to be above the lowest price" } }
+            .Choice => {
+                if x.name == "slippage" && s.slippage().is_none() { problem = "Enter a percentage up to 50" }
+                if x.name == "share" { let n = js_number(text); if text.is_empty() || !(n > 0.0) || n > 100.0 { problem = "Enter a percentage up to 100" } }
+                if x.name == "range" && s.text_of("range") != "custom" && s.ticks().is_none() && (s.input("type").is_none() || js_number(s.text_of("initial")) > 0.0) { problem = "This range is too narrow for the pool" }
+            }
+            _ => {}
+        }
+        a.screens[at].inputs[rows[r]].error = problem.clone()
+        if !problem.is_empty() && bad_row.is_none() { bad_row = .Some(r) }
+    }
+    if bad_row is .Some(r) { a.screens[at].cursor = r; return false }
+    true
+}
+
+/// The request a checked form makes.
+pub fn Screen.request(s: Screen, chain: u64) -> Params {
+    let p = Params.new()
+    p.set("chain", .Num(chain.to_f64()))
+    let put = [("amount", "amount"), ("from", "from_token"), ("to", "to_token"), ("cash", "cash"), ("token0", "token0"), ("token1", "token1"), ("type", "pool_type"), ("amount0", "amount0"), ("amount1", "amount1")]
+    for x in put { let t = s.text_of(x.0); if !t.is_empty() { p.set(x.1, .Text(t)) } }
+    if s.input("slippage").is_some() { p.set("slippage", .Num(s.slippage() ?? 0.01)) }
+    match s.action {
+        .Swap => p.set("use_decimals", .Flag(true))
+        .Deposit => {
+            p.set("use_decimals", .Flag(true))
+            if s.text_of("type") == "cl" {
+                p.set("tick_spacing", .Num(js_number(s.text_of("spacing"))))
+                p.set("initial_price", .Num(js_number(s.text_of("initial"))))
+                if s.ticks() is .Some(t) { p.set("tick_lower", .Num(t.0.to_f64())); p.set("tick_upper", .Num(t.1.to_f64())) }
+                // The chain works out the other amount of a concentrated pool.
+                let _ = p.entries.remove(if s.lead == 0 { "amount1" } else { "amount0" })
+            }
+        }
+        .CreateVenft => { p.set("use_decimals", .Flag(true)); p.set("lock_duration_seconds", .Num(js_number(s.text_of("time")))) }
+        .StockBuy | .StockSell => p.set("stock", .Text(s.name.clone()))
+        .IndexRebalance => { p.set("allocations", .Text(s.name.clone())); if !p.has("cash") { p.set("cash", .Text("0")) } }
+        _ => {}
+    }
+    if s.position is .Some(x) {
+        p.set("pool", .Text(x.pool.lp.clone()))
+        p.set("position", .Text(x.id.clone()))
+        if s.action is .Withdraw {
+            p.set("fraction", .Text(trimmed(js_number(s.text_of("share")) / 100.0, 6)))
+            if s.text_of("close") == "yes" && s.text_of("share") == "100" { p.set("burn", .Flag(true)) }
+            if s.text_of("native") == "yes" { p.set("unwrap_native", .Flag(true)) }
+        }
+    }
+    p
+}
+
+/// Builds the plan for the open form.
+pub fn App.submit(mut a: App) {
+    let at = a.top()
+    if !(a.screens[at].stage is .Edit) { return }
+    a.screens[at].error = ""
+    if !a.check() { return }
+    if a.wallet.is_none() { a.ask_wallet(); return }
+    let s = a.screens[at].clone()
+    let job: Job = if s.action is .Deposit && s.input("type").is_none() {
+        let .Some(pool) = s.pool else { return }
+        let lead = s.only_side() ?? s.lead
+        Job.Deposit { lp: pool.lp.clone(), lead, amount: s.text_of(if lead == 0 { "amount0" } else { "amount1" }), ticks: s.ticks(), slippage: s.slippage() ?? 0.01, native: s.text_of("native") == "yes" }
+    } else {
+        let p = s.request(a.chain)
+        p.set("wallet", .Text(a.wallet_text()))
+        // The same rules as the CLI, before anything goes to the network.
+        let checked: Result<(), Error> = try validate_request(s.action, p)
+        if checked is .Err(e) { a.screens[at].error = e.message.clone(); return }
+        Job.Run { action: s.action, params: move p }
+    }
+    a.cancel(s.task)
+    a.screens[at].task = a.ask(0, true, move job)
+    a.screens[at].stage = .Running
+    a.screens[at].scroll = 0
+}
+
+// Signing
+
+/// Asks for the passphrase. The plan on screen is the one that gets signed.
+pub fn App.sign(mut a: App) {
+    let at = a.top()
+    let .Some(shown) = a.screens[at].result else { return }
+    let .Some(plan) = shown.plan else { return }
+    if a.busy || !(a.screens[at].stage is .Plan) { return }
+    // The Enter that asked for this page may still repeat.
+    if a.now < a.screens[at].plan_ms + 400 { return }
+    if plan.chain_id != a.chain || plan.sender.text() != a.wallet_text() { a.screens[at].error = "This was built for another wallet or network. Go back and build it again."; return }
+    if a.now >= plan.expires_ms { a.screens[at].error = "This plan expired. Go back and build it again with today's price."; return }
+    a.screens[at].error = ""
+    // An external wallet asks for approval itself.
+    if a.wallet is .Some(w) { if !(w is .Local(_)) { a.send(""); return } }
+    a.open(Dialog { kind: .Prompt, title: "Unlock wallet", message: "Your passphrase signs and sends ${plan.steps.len()} transaction${if plan.steps.len() == 1 { "" } else { "s" }}.", purpose: .Unlock, mask: true })
+}
+
+pub fn App.send(mut a: App, passphrase: str) {
+    let at = a.top()
+    // One broadcast per plan, whatever keys arrive together.
+    if a.busy || !(a.screens[at].stage is .Plan) { return }
+    let .Some(shown) = a.screens[at].result else { return }
+    let .Some(plan) = shown.plan else { return }
+    a.busy = true
+    a.screens[at].stage = .Sending
+    a.screens[at].error = ""
+    a.screens[at].log.clear()
+    a.screens[at].task = a.ask(0, true, .Send { plan: plan.clone(), passphrase: passphrase.clone() })
+}
+
+/// Leaves a review or a result. A page without questions has nothing to go back to.
+pub fn App.leave_review(mut a: App) {
+    let at = a.top()
+    a.screens[at].stage = .Edit
+    a.screens[at].error = ""
+    a.screens[at].scroll = 0
+    if a.screens[at].inputs.len() < 2 { a.pop() }
+}
+
+/// Leaves a finished transaction.
+pub fn App.finish(mut a: App) {
+    let at = a.top()
+    if a.screens[at].action is .Swap {
+        let fresh = swap_form(a.chain)
+        fresh.set("from", a.screens[at].text_of("from"))
+        fresh.set("to", a.screens[at].text_of("to"))
+        a.screens[at] = fresh
+        return
+    }
+    a.screens[at].stage = .Edit
+    a.pop()
+    // The position it was about has changed.
+    if a.screens[a.top()].route is .Position { a.pop() }
+}
+
+// Keys
+
+/// Handles a key of a form. Returns whether it was one.
+pub fn App.press_form(mut a: App, k: Press) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let at = a.top()
+    match a.screens[at].stage {
+        .Edit => return a.press_inputs(k)
+        .Running => {
+            // The reads behind it stop too.
+            if k is .Escape { a.cancel(a.screens[at].task); a.screens[at].task = 0; a.leave_review(); return true }
+            return false
+        }
+        .Sending => return true
+        .Sent => {
+            if k is .Escape | .Enter { a.finish(); return true }
+            if k is .Char("y") { if !a.screens[at].hashes.is_empty() { a.to_clipboard(explorer_link(a.chain, a.screens[at].hashes[a.screens[at].hashes.len() - 1]), "the link") }; return true }
+            return false
+        }
+        .Result => { if k is .Escape | .Enter { a.leave_review(); return true }; return false }
+        .Plan => {}
+    }
+    match k {
+        .Escape => { if a.screens[at].raw { a.screens[at].raw = false; a.screens[at].scroll = 0 } else { a.leave_review() } }
+        .Left | .BackTab => { a.screens[at].button = turned(a.screens[at].button, 3, false) }
+        .Right | .Tab => { a.screens[at].button = turned(a.screens[at].button, 3, true) }
+        .Enter => match a.screens[at].button { 0 => a.sign(), 1 => { a.screens[at].details = !a.screens[at].details; a.screens[at].raw = false; a.screens[at].scroll = 0 }, _ => a.leave_review() }
+        .Char("d") => { a.screens[at].details = !a.screens[at].details; a.screens[at].raw = false; a.screens[at].scroll = 0 }
+        .Char("j") => { a.screens[at].raw = !a.screens[at].raw; a.screens[at].scroll = 0 }
+        .Up => { if a.screens[at].scroll > 0 { a.screens[at].scroll -= 1 } else { a.bar = true } }
+        .Down => { a.screens[at].scroll += 1 }
+        .PageUp => { a.screens[at].scroll -= std.num.min(a.screens[at].scroll, 10) }
+        .PageDown => { a.screens[at].scroll += 10 }
+        _ => return false
+    }
+    true
+}
+
+/// An answer changed: its error goes, and what depends on it follows.
+pub fn App.changed(mut a: App, i: u64) {
+    let at = a.top()
+    a.screens[at].error = ""
+    a.screens[at].inputs[i].error = ""
+    let name = a.screens[at].inputs[i].name.clone()
+    if name == "amount0" { a.screens[at].lead = 0 }
+    if name == "amount1" { a.screens[at].lead = 1 }
+    if a.screens[at].action is .Deposit {
+        a.fill_new_pool()
+        if name != "slippage" { a.screens[at].follow() }
+        // Both amounts change together, so an old complaint about either is out of date.
+        for x in 0..a.screens[at].inputs.len() { if a.screens[at].inputs[x].ask is .Amount { a.screens[at].inputs[x].error = "" } }
+    }
+}
+
+/// A pool that doesn't exist yet still needs its tokens' decimals for ranges.
+pub fn App.fill_new_pool(mut a: App) {
+    let at = a.top()
+    if a.screens[at].input("type").is_none() { return }
+    let first = a.screens[at].text_of("token0")
+    let second = a.screens[at].text_of("token1")
+    a.screens[at].pool = .Some(PoolInfo { lp: "", t0: a.symbol_of(first), t1: a.symbol_of(second), d0: a.decimals_of(first) ?? 18, d1: a.decimals_of(second) ?? 18 })
+}
+
+pub fn App.press_inputs(mut a: App, k: Press) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let at = a.top()
+    let rows = a.screens[at].rows()
+    if rows.is_empty() { return false }
+    let cursor = std.num.min(a.screens[at].cursor, rows.len() - 1)
+    let i = rows[cursor]
+    match k {
+        .Up => { if cursor == 0 { a.bar = true } else { a.screens[at].cursor = cursor - 1 }; return true }
+        .Down => { a.screens[at].cursor = moved(cursor, rows.len(), 1); return true }
+        .Tab => { a.screens[at].cursor = turned(cursor, rows.len(), true); return true }
+        .BackTab => { a.screens[at].cursor = turned(cursor, rows.len(), false); return true }
+        .Escape => return false
+        .Char("?") => return false
+        _ => {}
+    }
+    let ask = a.screens[at].inputs[i].ask
+    match ask {
+        .Token => {
+            if k is .Enter | .Char(" ") { a.pick_token_for(i, ""); return true }
+            if k is .Char(c) { a.pick_token_for(i, c); return true }
+            if k is .Paste(p) { a.pick_token_for(i, p.trim()); return true }
+            return false
+        }
+        .Flip => { if k is .Enter | .Char(" ") { a.flip(); return true }; return false }
+        .Go => { if k is .Enter | .Char(" ") { a.submit(); return true }; return false }
+        .Toggle => { if k is .Enter | .Char(" ") | .Left | .Right { a.screens[at].inputs[i].on = !a.screens[at].inputs[i].on; a.changed(i); return true }; return false }
+        .Choice => {
+            let n = a.screens[at].inputs[i].choices.len()
+            let custom = a.screens[at].inputs[i].is_custom()
+            match k {
+                .Left => { if !custom || a.screens[at].inputs[i].value.at == 0 { a.pick_choice(i, turned(a.screens[at].inputs[i].at, n, false)) } else { let _ = a.screens[at].inputs[i].value.press(k) } }
+                .Right | .Char(" ") => { if !custom || a.screens[at].inputs[i].value.at == a.screens[at].inputs[i].value.text.len() { a.pick_choice(i, turned(a.screens[at].inputs[i].at, n, true)) } else { let _ = a.screens[at].inputs[i].value.press(k) } }
+                .Enter => { a.screens[at].cursor = moved(cursor, rows.len(), 1) }
+                _ => {
+                    if !a.screens[at].inputs[i].typed { return false }
+                    // A digit on the presets starts a custom value.
+                    let digit = if k is .Char(c) { number_part(c) } else { false }
+                    if !custom { if !digit { return false }; a.screens[at].inputs[i].at = n - 1; a.screens[at].inputs[i].value = Field {} }
+                    return a.type_number(i, k)
+                }
+            }
+            return true
+        }
+        .Amount | .Price => {
+            if k is .Enter {
+                // The rest has sensible answers, so the button is next once every field is filled.
+                let next: Option<u64> = .None
+                for r in 0..rows.len() { if r > cursor && a.screens[at].inputs[rows[r]].ask is .Amount | .Price | .Token { if a.screens[at].inputs[rows[r]].answer().is_empty() { next = .Some(r); break } } }
+                a.screens[at].cursor = if a.screens[at].inputs[i].answer().is_empty() { moved(cursor, rows.len(), 1) } else { next ?? rows.len() - 1 }
+                return true
+            }
+            if ask is .Amount && k is .Char("m") { a.take_part(i, 100); return true }
+            return a.type_number(i, k)
+        }
+    }
+}
+
+/// A price as someone would type it.
+priv fn plain_number(x: f64) -> str { plain(x).replace(",", "") }
+
+priv fn number_part(c: str) -> bool { c.len() == 1 && (c.byte(0) >= '0' && c.byte(0) <= '9' || c.byte(0) == '.') }
+
+/// Types into a number field. Letters are refused; a comma gets an explanation, since it means
+/// thousands to some people and decimals to others.
+pub fn App.type_number(mut a: App, i: u64, k: Press) -> bool {
+    let at = a.top()
+    if k is .Char(c) {
+        if c == "," { a.screens[at].inputs[i].error = "Use a point for decimals, like 0.5"; return true }
+        if !number_part(c) { return true }
+        if c == "." && a.screens[at].inputs[i].value.text.contains(".") { return true }
+    }
+    if k is .Paste(p) {
+        let text = p.trim()
+        for j in 0..text.len() { if !number_part(cut(text, j, j + 1)) || !text.is_char_boundary(j + 1) { a.screens[at].inputs[i].error = "Paste a plain number, like 1234.5"; return true } }
+        if text.split(".").len() > 2 { a.screens[at].inputs[i].error = "Paste a plain number, like 1234.5"; return true }
+        a.screens[at].inputs[i].value = Field {}
+    }
+    let old = a.screens[at].inputs[i].value.text.clone()
+    if !a.screens[at].inputs[i].value.press(k) { return false }
+    if a.screens[at].inputs[i].value.text != old { a.changed(i) }
+    true
+}
+
+pub fn App.pick_choice(mut a: App, i: u64, to: u64) {
+    let at = a.top()
+    if !a.focus_input(i) { return }
+    // A custom range starts from the one that was chosen.
+    if a.screens[at].inputs[i].name == "range" && a.screens[at].inputs[i].worths[to] == "custom" {
+        if a.screens[at].range_pool() is .Some(p) { if p.price > 0.0 {
+            let around = range_around(p.price, 10.0)
+            let choice = js_number(a.screens[at].text_of("range"))
+            if choice > 0.0 { around = range_around(p.price, choice) }
+            let x = p.shown_price(around.0)
+            let y = p.shown_price(around.1)
+            a.screens[at].set("low", plain_number(std.num.min(x, y)))
+            a.screens[at].set("high", plain_number(std.num.max(x, y)))
+        } }
+    }
+    a.screens[at].inputs[i].at = to
+    a.changed(i)
+}
+
+/// Moves the focus to an input. Returns whether it's on the page.
+pub fn App.focus_input(mut a: App, i: u64) -> bool {
+    let at = a.top()
+    if !(a.screens[at].route is .Form) || !(a.screens[at].stage is .Edit) { return false }
+    let rows = a.screens[at].rows()
+    for r in 0..rows.len() { if rows[r] == i { a.screens[at].cursor = r; return true } }
+    false
+}
+
+pub fn App.click_input(mut a: App, i: u64) needs { std.sys.Env, std.sys.Fs } {
+    if !a.focus_input(i) { return }
+    if a.screens[a.top()].inputs[i].ask is .Token | .Flip | .Go | .Toggle { let _ = a.press_inputs(.Enter) }
+}
+
+pub fn App.flip(mut a: App) {
+    let at = a.top()
+    let from = a.screens[at].text_of("from")
+    let to = a.screens[at].text_of("to")
+    a.screens[at].set("from", to)
+    a.screens[at].set("to", from)
+    // What came out becomes what goes in, as in the web app.
+    if a.screens[at].quote is .Some(q) { a.screens[at].set("amount", typed_number(q.amount_out, a.decimals_of(to) ?? 18)) }
+    for i in 0..a.screens[at].inputs.len() { a.screens[at].inputs[i].error = "" }
+}
+
+/// Puts `percent` of the balance into the amount field `i`.
+pub fn App.take_part(mut a: App, i: u64, percent: u64) {
+    let at = a.top()
+    if !a.focus_input(i) || !(a.screens[at].inputs[i].ask is .Amount) { return }
+    let id = a.token_of(a.screens[at], a.screens[at].inputs[i].name)
+    let .Some(h) = a.balance(id) else { return }
+    let text = part_of(h, percent, a.chain)
+    if text == "0" { a.screens[at].inputs[i].error = if h.amount > 0.0 { "All of it is needed for network fees" } else { "You have no ${h.symbol}" }; return }
+    a.screens[at].inputs[i].value = Field.of(text)
+    a.changed(i)
+}

@@ -17,11 +17,15 @@ pub const C_BORDER_ACTIVE: u32 = 0x3d4660
 /// Means "keep the background that is already there".
 pub const NO_BG: u32 = 0xffffffff
 
-/// A run of text in one colour. `bg` is set only where it differs from the row's.
-pub struct Span { pub text: str, pub fg: u32, pub bold: bool = false, pub bg: u32 = NO_BG }
+/// A run of text in one colour. `bg` is set only where it differs from the row's. `tap` names what
+/// a click on it does.
+pub struct Span { pub text: str, pub fg: u32, pub bold: bool = false, pub bg: u32 = NO_BG, pub tap: str = "" }
 
-/// One row of text. `bg` fills the whole row.
-pub struct Line { pub spans: Vec<Span> = [], pub bg: u32 = NO_BG }
+/// One row of text. `bg` fills the whole row. `tap` covers the parts whose spans have none.
+pub struct Line { pub spans: Vec<Span> = [], pub bg: u32 = NO_BG, pub tap: str = "" }
+
+/// A place on the screen that reacts to a click.
+pub struct Target { pub x: u64, pub y: u64, pub w: u64, pub h: u64 = 1, pub tap: str }
 
 pub fn Line.new() -> Line { Line {} }
 
@@ -34,6 +38,37 @@ pub fn row(text: str, fg: u32) -> Line {
 
 pub fn Line.add(mut l: Line, text: str, fg: u32) { l.spans.push(Span { text: terminal_text(text), fg }) }
 pub fn Line.add_bold(mut l: Line, text: str, fg: u32) { l.spans.push(Span { text: terminal_text(text), fg, bold: true }) }
+
+/// Adds text that does `tap` when clicked.
+pub fn Line.add_tap(mut l: Line, text: str, fg: u32, tap: str) { l.spans.push(Span { text: terminal_text(text), fg, tap: tap.clone() }) }
+
+/// The row with `tap` on all of it.
+pub fn Line.tapping(l: Line, tap: str) -> Line {
+    let out = l.clone()
+    out.tap = tap.clone()
+    out
+}
+
+/// A choice in a row of choices. The chosen one stands out, more so when its row has the focus.
+pub fn Line.add_chip(mut l: Line, text: str, on: bool, focused: bool, tap: str) {
+    let t = " ${terminal_text(text)} "
+    if on && focused { l.spans.push(Span { text: t, fg: C_PAGE, bold: true, bg: C_PRIMARY, tap: tap.clone() }) }
+    else if on { l.spans.push(Span { text: t, fg: C_TEXT, bold: true, bg: C_ELEMENT, tap: tap.clone() }) }
+    else { l.spans.push(Span { text: t, fg: C_MUTED, tap: tap.clone() }) }
+    l.spans.push(Span { text: " ", fg: C_TEXT })
+}
+
+/// A button. The focused one is filled.
+pub fn Line.add_button(mut l: Line, text: str, focused: bool, tap: str) {
+    let t = "  ${terminal_text(text)}  "
+    l.spans.push(if focused { Span { text: t, fg: C_PAGE, bold: true, bg: C_PRIMARY, tap: tap.clone() } } else { Span { text: t, fg: C_TEXT, bg: C_ELEMENT, tap: tap.clone() } })
+    l.spans.push(Span { text: "  ", fg: C_TEXT })
+}
+
+/// Pads the row with spaces up to column `at`.
+pub fn Line.to(mut l: Line, at: u64) { let w = l.width(); if w < at { l.add(spaces(at - w), C_TEXT) } }
+
+pub fn Line.append(mut l: Line, more: Line) { for s in more.spans { l.spans.push(s.clone()) } }
 
 pub fn Line.width(l: Line) -> u64 {
     let n: u64 = 0
@@ -49,8 +84,8 @@ pub fn Line.text(l: Line) -> str {
 
 /// The row in the selection colours.
 pub fn Line.selected(l: Line) -> Line {
-    let out = Line { bg: C_PRIMARY }
-    for s in l.spans { out.spans.push(Span { text: s.text.clone(), fg: C_PAGE, bold: s.bold, bg: C_PRIMARY }) }
+    let out = Line { bg: C_PRIMARY, tap: l.tap.clone() }
+    for s in l.spans { out.spans.push(Span { text: s.text.clone(), fg: C_PAGE, bold: s.bold, bg: C_PRIMARY, tap: s.tap.clone() }) }
     out
 }
 
@@ -191,6 +226,17 @@ pub fn paint(mut g: terminal.Grid, x: u64, y: u64, width: u64, l: Line, under: u
     for s in l.spans {
         if at >= room { break }
         at = terminal.put_str_clipped(mut g, x + at, y, room - at, s.text, style_of(s, if s.bg == NO_BG { bg } else { s.bg })) - x
+    }
+}
+
+/// Notes where the clickable parts of a row are.
+pub fn note_targets(l: Line, x: u64, y: u64, width: u64, mut out: Vec<Target>) {
+    if !l.tap.is_empty() { out.push(Target { x, y, w: width, tap: l.tap.clone() }) }
+    let at: u64 = 0
+    for s in l.spans {
+        let w = text_cols(s.text)
+        if !s.tap.is_empty() && at < width { out.push(Target { x: x + at, y, w: std.num.min(w, width - at), tap: s.tap.clone() }) }
+        at += w
     }
 }
 
