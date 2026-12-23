@@ -1,7 +1,7 @@
 namespace aero
 
 // Direct pool reads for the ALM, and its guard against manipulated prices. One `slot0` call per
-// pass is enough to watch a pool, so the Sugar catalog isn't scanned.
+// pass is enough to watch a pool, so the list of pools isn't read.
 
 pub fn read_pool_tick(c: Client, pool: Address) -> i64 needs { Rpc, std.sys.Clock } fails { Error } {
     let tick = int_at(c.read("slot0", pool, "slot0()", [])?, 32, 24)?

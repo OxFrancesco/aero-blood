@@ -15,7 +15,7 @@ PORT, BLOCK, FILE = int(sys.argv[1]), hex(int(sys.argv[2])), sys.argv[3]
 TRACER, STATE = 'https://mainnet.base.org', 'https://base-mainnet.public.blastapi.io'
 KEPT = {'eth_getStorageAt', 'eth_getCode', 'eth_getBalance', 'eth_getTransactionCount', 'eth_getBlockByNumber', 'eth_getBlockByHash'}
 kept = json.load(open(FILE)) if os.path.exists(FILE) else {}
-kept = {k: v for k, v in kept.items() if not k.startswith('eth_call ')}
+whole = set()
 wanted, lock, turn, last = set(), threading.Lock(), threading.Lock(), [0.0]
 misses, missed, refused, tracing = [0], [], {}, [True]
 
@@ -53,13 +53,15 @@ def answer(call):
         # Which slots the call reads, so a fork that repeats it finds them here.
         traced = post(TRACER, {'jsonrpc': '2.0', 'id': 1, 'method': 'eth_createAccessList', 'params': [{'from': '0x' + '11' * 20, **params[0]}, params[1]]})
         if 'error' in traced: refused['trace: ' + str(traced['error'])[:120]] = refused.get('trace: ' + str(traced['error'])[:120], 0) + 1
+        else: whole.add(k)
         with lock:
             for a in traced.get('result', {}).get('accessList', []):
                 wanted.add((a['address'].lower(), None)); wanted.update((a['address'].lower(), s) for s in a['storageKeys'])
             wanted.add((params[0]['to'].lower(), None))
     elif method != 'eth_call': misses[0] += 1; missed.append(k[:150])
     a = post(STATE if method != 'eth_call' or len(params) < 3 else TRACER, {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params})
-    if 'result' in a and method in KEPT and a['result'] is not None:
+    # A call is kept once its slots are known, so the next run needs neither.
+    if 'result' in a and (method in KEPT or k in whole) and a['result'] is not None:
         with lock: kept[k] = a['result']
     return {x: a[x] for x in ('result', 'error') if x in a}
 

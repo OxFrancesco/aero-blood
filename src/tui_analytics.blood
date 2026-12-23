@@ -4,7 +4,7 @@ namespace aero
 
 const S_SUGAR: u32 = 0x4f8ef7
 const S_DUNE: u32 = 0x9d7cd8
-// DefiLlama merged Aerodrome and Velodrome into Aero, so its figures cover every chain.
+// DefiLlama counts all of Aero together, so its figures cover every chain.
 const S_LLAMA: u32 = 0x56b6c2
 
 priv fn waiting(busy: bool, error: str) -> Vec<Line> {
@@ -70,7 +70,7 @@ pub fn App.health_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     let tvl: (Option<f64>, str) = if a.onchain is .Some(o) { (.Some(o.tvl), "on-chain") } else if a.llama is .Some(l) { (l.tvl, "all of Aero") } else { (.None, "") }
     let aero = 0.0
     let base = 0.0
-    if a.dune is .Some(d) { for r in d.rivals { base += r.volume; if std.text.lower(r.name).contains("aerodrome") { aero += r.volume } } }
+    if a.dune is .Some(d) { for r in d.rivals { base += r.volume; if std.text.lower(r.name).contains("aero") { aero += r.volume } } }
     let volume: (Option<f64>, str) = if a.onchain is .Some(o) { (.Some(o.volume), "on-chain") } else if a.llama is .Some(l) { (l.volume_24h, "all of Aero") } else { (.None, "") }
     let fees: (Option<f64>, str) = if a.onchain is .Some(o) { (.Some(o.fees), "on-chain") } else if a.llama is .Some(l) { (l.fees_24h, "all of Aero") } else { (.None, "") }
     // AERO paid out for each dollar of fees.
@@ -88,7 +88,7 @@ pub fn App.health_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     let share: Vec<Line> = []
     if a.dune is .Some(d) {
         for i in 0..std.num.min(d.rivals.len(), 6) {
-            let own = std.text.lower(d.rivals[i].name).contains("aerodrome")
+            let own = std.text.lower(d.rivals[i].name).contains("aero")
             let l = Line.new()
             l.add("${fit(d.rivals[i].name, 13)} ", if own { C_PRIMARY } else { C_TEXT })
             l.spans.push(bar(d.rivals[i].volume, d.rivals[0].volume, std.num.max(inner, 38) - 26, if own { C_SUCCESS } else { C_MUTED }, i))
@@ -276,7 +276,7 @@ pub fn App.arena_tab(a: App, width: u64) -> Vec<Line> {
         for r in d.rivals { total += r.volume }
         if !d.rivals.is_empty() { body.push(row("${fit("PROTOCOL", 18)} ${fit("VOLUME 24H", 12)} SHARE", C_MUTED)) }
         for i in 0..d.rivals.len() {
-            let own = std.text.lower(d.rivals[i].name).contains("aerodrome")
+            let own = std.text.lower(d.rivals[i].name).contains("aero")
             let l = Line.new()
             l.add("${fit(d.rivals[i].name, 18)} ${fit(format_usd(d.rivals[i].volume), 12)} ${fit(format_percent(d.rivals[i].volume / std.num.max(total, 1.0)), 7)} ", if own { C_PRIMARY } else { C_TEXT })
             l.spans.push(bar(d.rivals[i].volume, d.rivals[0].volume, std.num.min(less(width, 46, 4), 40), if own { C_SUCCESS } else { C_MUTED }, i))

@@ -286,6 +286,9 @@ priv fn stakes_text(s: Style, json: str) -> str fails { std.json.Bad } {
             let usd = p.f64_or("earned_usd", 0.0)?
             earned += usd
             facts.push(("Points at", c_of("${trim_zeros(fixed(p.f64_or("share", 0.0)? * 100.0, 2))}% ${p.str_or("symbol", p.str_or("lp", "?")?)?}${if usd > 0.0 { ", earned ${usd_text(usd)}" } else { "" }}")))
+            let more: Vec<str> = []
+            if p.get_field("extras")? is .Some(list) { while list.next_elem()? is .Some(x) { if x.opt_str("amount")? is .Some(n) { more.push("${amount_text(parse_f64(n))} ${terminal_text(x.str_or("symbol", "?")?)}") } } }
+            if !more.is_empty() { facts.push(("", c_of("including ${join(more, ", ")} on top of the fees"))) }
         }
         if !any { facts.push(("Points at", c_in(YELLOW, "nothing, so it earns nothing"))) }
         let at = x.str_or("can_change_at", "")?

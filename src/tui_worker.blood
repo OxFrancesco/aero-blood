@@ -383,8 +383,9 @@ priv fn limited(move r: http.ClientRequest, ms: u64) -> http.ClientRequest {
     r.with_timeout(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }).with_max_response_bytes(134_217_728)
 }
 
-priv fn load_llama(chain: u64) -> Option<Llama> needs { http.Client, std.sys.Clock } fails { Error } {
-    let slug = if chain == 8453 { "aerodrome" } else if chain == 10 { "velodrome" } else { return .None }
+priv fn load_llama() -> Option<Llama> needs { http.Client, std.sys.Clock } fails { Error } {
+    // DefiLlama kept the old name. The figures are those of Aero on every network.
+    let slug = "aerodrome"
     let base = "https://api.llama.fi"
     let requests: Vec<http.ClientRequest> = []
     for path in ["summary/fees/$slug", "summary/dexs/$slug", "protocol/$slug"] { requests.push(limited(http.ClientRequest.get("$base/$path"), 20_000)) }
@@ -392,9 +393,8 @@ priv fn load_llama(chain: u64) -> Option<Llama> needs { http.Client, std.sys.Clo
     try { .Some(parse_llama(bodies[0], bodies[1], bodies[2], now_ms() / 1000)?) } catch { std.json.Bad { .. } => fail bad("DefiLlama's answer could not be read") }
 }
 
-const SHARE_SQL: str = "SELECT CASE WHEN lower(project) LIKE 'aerodrome%' THEN 'Aerodrome' WHEN lower(project) LIKE 'uniswap%' THEN 'Uniswap' WHEN lower(project) LIKE 'pancake%' THEN 'PancakeSwap' ELSE project END AS name, SUM(amount_usd) AS volume24h FROM dex.trades WHERE blockchain = 'base' AND block_time >= NOW() - INTERVAL '1' DAY AND amount_usd IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
-// Weeks start on Thursday, as voting epochs do.
-const WEEKLY_SQL: str = "SELECT CAST(floor(to_unixtime(block_time) / 604800) * 604800 AS bigint) AS ts, SUM(amount_usd) AS volume FROM dex.trades WHERE blockchain = 'base' AND lower(project) LIKE 'aerodrome%' AND block_time >= NOW() - INTERVAL '112' DAY AND amount_usd IS NOT NULL GROUP BY 1 ORDER BY 1"
+const SHARE_SQL: str = "SELECT CASE WHEN lower(project) LIKE 'aero%' THEN 'Aero' WHEN lower(project) LIKE 'uniswap%' THEN 'Uniswap' WHEN lower(project) LIKE 'pancake%' THEN 'PancakeSwap' ELSE project END AS name, SUM(amount_usd) AS volume24h FROM dex.trades WHERE blockchain = 'base' AND block_time >= NOW() - INTERVAL '1' DAY AND amount_usd IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
+const WEEKLY_SQL: str = "SELECT CAST(floor(to_unixtime(block_time) / 604800) * 604800 AS bigint) AS ts, SUM(amount_usd) AS volume FROM dex.trades WHERE blockchain = 'base' AND lower(project) LIKE 'aero%' AND block_time >= NOW() - INTERVAL '112' DAY AND amount_usd IS NOT NULL GROUP BY 1 ORDER BY 1"
 
 priv fn with_key(move r: http.ClientRequest, key: str) -> http.ClientRequest fails { Error } {
     try { r.with_header("X-Dune-API-Key", key)? } catch { _ => fail bad("The Dune API key has characters a key can't have") }
@@ -440,15 +440,8 @@ priv fn run_sql(key: str) -> (Vec<u8>, Vec<u8>) needs { http.Client, Stop, std.s
 priv fn load_dune(chain: u64) -> Option<Dune> needs { http.Client, Stop, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Error } {
     if chain != 8453 { return .None }
     let .Some(key) = dune_key() else { fail bad("Set DUNE_API_KEY to load Dune Analytics") }
-    let voters: Result<Vec<Vec<u8>>, Error> = try fetch([dune_get("query/7907454/results?limit=80&filters=is_partial%20%3D%20false&sort_by=e%20desc", key)?], "Dune")
-    let sql: Result<(Vec<u8>, Vec<u8>), Error> = try run_sql(key)
-    let empty: (Vec<u8>, Vec<u8>) = ([], [])
-    let failed: Option<str> = if voters is .Err(e) { if sql is .Err(_) { .Some(e.message.clone()) } else { .None } } else { .None }
-    if failed is .Some(message) { fail bad(message) }
-    let boards = voters.ok() ?? []
-    let board = boards.pop() ?? []
-    let tables = sql.ok() ?? empty
-    try { .Some(parse_dune(tables.0, tables.1, board, now_ms() / 1000)?) } catch { std.json.Bad { .. } => fail bad("Dune's answer could not be read") }
+    let tables = run_sql(key)?
+    try { .Some(parse_dune(tables.0, tables.1, now_ms() / 1000)?) } catch { std.json.Bad { .. } => fail bad("Dune's answer could not be read") }
 }
 
 /// An answer kept on disk for up to a day. `ttl_ms` is how old it may be before it's loaded again.
@@ -584,7 +577,7 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
             .Onchain(o)
         }
         .Llama { fresh } => {
-            let key = "aero_llama:${t.chain}"
+            let key = "aero_llama"
             if saved_answer(key, 300_000) is .Some(s) {
                 let old: Option<Llama> = try { std.json.decode<Llama>(s.0)? }
                 if old is .Some(o) {
@@ -592,7 +585,7 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
                     let _ = out.send(Message { worker, id: t.id, generation: t.generation, wallet: t.wallet.clone(), saved_ms: s.1, last: false, answer: .Llama(.Some(o.clone())) })
                 }
             }
-            let report = load_llama(t.chain)?
+            let report = load_llama()?
             if report is .Some(x) { write_snapshot(key, std.json.encode<Llama>(x)) }
             .Llama(report)
         }

@@ -2,7 +2,7 @@
 """Runs the plans `aero` builds on a local fork of Base and checks what they did.
 
 The fork has chain ID 31337 and an impersonated account, so nothing is signed and nothing here
-could be replayed on a live network. Needs `anvil`.
+could be replayed on a live network. Needs `anvil` and `cast`.
 
     python3 tools/fork_e2e.py ./aero [group ...]
 
@@ -18,6 +18,8 @@ BLOCK = os.environ.get('AERO_FORK_BLOCK', '74203512')
 ME = '0x1111111111111111111111111111111111111111'
 WETH, USDC = '0x4200000000000000000000000000000000000006', '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 CL_POOL, BASIC_POOL = '0x2A430bEbD2082d8e05D56d64DEDE8944279bbC24', '0x800EB395B577B234C5065c8E0cCb0F3A1401B2c2'
+REGISTRY = '0x7b2A2c12dC5Ea2a31455952a05031C3E4BB28F3E'
+TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
 HOLDER = '0x1111111111111111111111111111111111111111'
 OLD_AERO, OLD_ESCROW = '0x940181a94A35A4569E4529A3CDfB74e38FD98631', '0xeBf418Fe2512e7E6bd9b87a8F0f294aCDC67e6B4'
 
@@ -77,6 +79,11 @@ class Fork:
             done.append(r)
         return plan, done
 
+    def send(self, to, data, value=0):
+        h = self.rpc('eth_sendTransaction', {'from': ME, 'to': to, 'data': data, 'value': hex(value), 'gas': hex(3_000_000)})
+        while not (r := self.rpc('eth_getTransactionReceipt', h)): time.sleep(0.05)
+        assert int(r['status'], 16) == 1, to
+
     def note(self, words):
         if os.environ.get('AERO_FORK_STEPS'): print(f'      {time.time() - START:5.1f}s  planned {" ".join(map(str, words))}', flush=True)
 
@@ -93,6 +100,9 @@ class Fork:
 
 
 START = time.time()
+
+
+def selector(signature): return subprocess.run(['cast', 'sig', signature], capture_output=True, text=True, check=True).stdout.strip()[2:]
 
 
 def check(name, ok, detail=''):
@@ -124,15 +134,20 @@ def token_of(f):
 def liquidity(f, pool, name):
     f.run('swap', '1', 'ETH', 'USDC')
     ranges = ['--price-lower', '1000', '--price-upper', '2200'] if pool == CL_POOL else []
-    f.run('deposit', pool, '200', 'USDC', *ranges)
+    _, receipts = f.run('deposit', pool, '200', 'USDC', *ranges)
     mine = [p for p in f.aero('positions', '--owner', ME) if p['pool']['lp'] == pool]
     check(f'{name} deposit', len(mine) == 1, f"position {mine[0]['id']}" if mine else 'no position')
     ident = mine[0]['id'] if mine[0]['id'] != '0' else pool
+    if pool == CL_POOL:
+        # The ALM finds the position it just made in the receipt: an NFT minted straight to the wallet.
+        made = [int(l['topics'][3], 16) for r in receipts for l in r['logs'] if len(l['topics']) == 4 and l['topics'][0] == TRANSFER and int(l['topics'][1], 16) == 0 and l['topics'][2][-40:] == ME[2:]]
+        check(f'{name} position number is in the receipt', made == [int(ident)], made)
     value = position_usdc(mine[0]); check(f'{name} deposit is worth what was paid', 300 < value < 500, f'{value:.2f} USDC')
     f.run('stake', ident)
     held = position(f, pool, ident); check(f'{name} stake', held['staked'] != '0')
-    refused = f.aero('claim-emissions', ident, '--dry-run', '--wallet', ME, ok=False)
-    check(f'{name} claiming right away is refused, because it would lose the reward', 'moments ago' in str(refused), str(refused).strip()[:150])
+    # Only concentrated gauges keep the reward of someone who leaves within 150 blocks.
+    refused = f.aero('claim-emissions', ident, '--dry-run', '--wallet', ME, ok=False) if pool == CL_POOL else 'moments ago'
+    if pool == CL_POOL: check(f'{name} claiming right away is refused, because it would lose the reward', 'moments ago' in str(refused), str(refused).strip()[:150])
     f.pass_time(3600)
     held = position(f, pool, ident); check(f'{name} earns AERO', int(held['emissions_earned']) > 0, f"{int(held['emissions_earned']) / 1e18:.6f} AERO in an hour")
     before = f.balance(token_of(f)); f.run('claim-emissions', ident)
@@ -162,15 +177,24 @@ def position_usdc(p):
 
 
 def fees(f):
-    f.run('swap', '5', 'ETH', 'USDC'); f.run('deposit', CL_POOL, '1000', 'USDC', '--price-lower', '1400', '--price-upper', '1700')
-    f.run('deposit', BASIC_POOL, '1000', 'USDC')
-    for _ in range(2): f.run('swap', '3', 'ETH', 'USDC'); f.run('swap', '4000', 'USDC', 'ETH')
-    held = f.aero('positions', '--owner', ME)
+    f.run('swap', '5', 'ETH', 'USDC'); busy = f.aero('quote', '3', 'ETH', 'USDC')['pools'][0]['lp']
+    f.run('deposit', busy, '1000', 'USDC', '--price-lower', '1000', '--price-upper', '2200'); f.run('deposit', BASIC_POOL, '1000', 'USDC')
+    f.run('swap', '3', 'ETH', 'USDC'); trade_basic(f)
+    held = f.aero('positions', '--owner', ME); check('two positions', len(held) == 2)
     for p in held:
-        name = p['pool']['symbol']
-        if int(p['unstaked_earned0']) + int(p['unstaked_earned1']) == 0: print(f'      {name} earned no fees, because the swaps went elsewhere'); continue
-        before = f.balance(USDC), f.balance(WETH); f.run('claim-fees', p['id'] if p['id'] != '0' else p['pool']['lp'])
-        check(f'claim fees of {name}', f.balance(USDC) > before[0] or f.balance(WETH) > before[1], f"{int(p['unstaked_earned1']) / 1e6:.4f} USDC")
+        name = p['pool']['symbol']; due = int(p['unstaked_earned0']), int(p['unstaked_earned1'])
+        before = f.balance(WETH), f.balance(USDC); f.run('claim-fees', p['id'] if p['id'] != '0' else p['pool']['lp'])
+        got = f.balance(WETH) - before[0], f.balance(USDC) - before[1]
+        check(f'claim fees of {name}', sum(due) > 0 and all(abs(g - d) <= max(2, d // 1000) for g, d in zip(got, due)), f'due {due}, got {got}')
+
+
+def trade_basic(f):
+    """Sells 10 WETH straight to the basic pool, because the router would find a better one."""
+    word = lambda x: (x[2:] if isinstance(x, str) else hex(x)[2:]).lower().rjust(64, '0')
+    amount = 10 * 10**18
+    f.send(WETH, '0xd0e30db0', amount); f.send(WETH, '0xa9059cbb' + word(BASIC_POOL) + word(amount))
+    out = int(f.rpc('eth_call', {'to': BASIC_POOL, 'data': '0xf140a35a' + word(amount) + word(WETH)}, 'latest'), 16)
+    f.send(BASIC_POOL, '0x022c0d9f' + word(0) + word(out) + word(ME) + word(128) + word(0))
 
 
 def staking(f):
@@ -181,15 +205,25 @@ def staking(f):
     f.run('add-to-stake', timed['id'], '25'); f.run('extend-stake', timed['id'], '4y')
     again = next(h for h in f.aero('stakes', ME) if h['id'] == timed['id'])
     check('add to a stake and extend it', float(again['amount']) == 125 and again['ends_at'] > timed['ends_at'], f"{again['amount']} AERO until {again['ends_at'][:10]}")
-    f.run('allocate', timed['id'], f'{CL_POOL}=60', f'{BASIC_POOL}=40')
+    # The pool that a swap of this size goes through, so the stake has fees to earn.
+    busy = f.aero('quote', '20', 'ETH', 'USDC')['pools'][0]['lp']
+    f.run('allocate', timed['id'], f'{busy}=60', f'{BASIC_POOL}=40')
     again = next(h for h in f.aero('stakes', ME) if h['id'] == timed['id'])
     check('point a stake at two pools', sorted(round(p['share'], 2) for p in again['pools']) == [0.4, 0.6], json.dumps(again['pools'])[:200])
     refused = f.aero('allocate', timed['id'], CL_POOL, '--dry-run', '--wallet', ME, ok=False)
     check('changing it within 47 hours is refused in plain words', isinstance(refused, str) and 'hour' in refused, refused.strip()[-160:] if isinstance(refused, str) else 'it was planned')
-    f.run('swap', '20', 'ETH', 'USDC'); f.run('swap', '20000', 'USDC', 'ETH'); f.pass_time(48 * 3600)
-    f.run('swap', '1', 'ETH', 'USDC')
+    f.pass_time(600); f.run('swap', '20', 'ETH', 'USDC'); trade_basic(f)
+    # Someone pays 1,000 USDC over a day to those who direct rewards to the busy pool.
+    word = lambda x: (x[2:] if isinstance(x, str) else hex(x)[2:]).lower().rjust(64, '0')
+    gauge = next(p['gauge'] for p in f.aero('pools', 'ETH', 'USDC') if p['lp'] == busy)
+    manager = '0x' + f.rpc('eth_call', {'to': REGISTRY, 'data': '0x' + selector('gaugeToRewards(address)') + word(gauge)}, 'latest')[-40:]
+    start = int(f.rpc('eth_getBlockByNumber', 'latest', False)['timestamp'], 16) + 60
+    f.send(USDC, '0x095ea7b3' + word(manager) + word(10**9))
+    f.send(manager, '0x' + selector('createIncentiveProgram(address,uint256,uint48,uint48)') + word(USDC) + word(10**9) + word(start) + word(86400 * 7))
+    f.pass_time(48 * 3600)
     earned = sum(p.get('earned_usd', 0) for h in f.aero('stakes', ME) for p in h['pools']); check('a stake earns pool fees', earned > 0, f'${earned:.6f}')
-    if earned: before = f.balance(USDC) + f.balance(WETH); f.run('claim-rewards', timed['id']); check('claim them', f.balance(USDC) + f.balance(WETH) > before)
+    extras = [x for h in f.aero('stakes', ME) for p in h['pools'] for x in p['extras']]; check('and the extra tokens someone pays', bool(extras) and extras[-1]['symbol'] == 'USDC', json.dumps(extras))
+    if earned: before = f.balance(USDC) + f.balance(WETH); f.run('claim-rewards', timed['id']); check('claim them', f.balance(USDC) + f.balance(WETH) > before, 'left: ' + json.dumps([p.get('earned_usd') for h in f.aero('stakes', ME) for p in h['pools']]))
     f.run('allocate', timed['id'], CL_POOL); check('change it after 47 hours', True)
     f.run('extend-stake', timed['id'], 'permanent')
     check('make a stake permanent', all(h['permanent'] for h in f.aero('stakes', ME)))
@@ -204,7 +238,7 @@ def upgrade(f):
     before = f.balance(token_of(f)); f.run('upgrade', '100'); check('upgrade old AERO', f.balance(token_of(f)) - before == 100 * 10**18, f'{(f.balance(token_of(f)) - before) / 1e18} AERO')
 
 
-READS = (['quote', '1', 'ETH', 'USDC'], ['quote', '500', 'USDC', 'ETH'], ['quote', '1', 'ETH', 'AERO'], ['quote', '10', 'AERO', 'USDC'], ['positions', '--owner', HOLDER], ['pools', 'ETH', 'USDC'], ['stakes', HOLDER])
+READS = (['quote', '1', 'ETH', 'USDC'], ['quote', '3', 'ETH', 'USDC'], ['quote', '5', 'ETH', 'USDC'], ['quote', '20', 'ETH', 'USDC'], ['quote', '4000', 'USDC', 'ETH'], ['quote', '20000', 'USDC', 'ETH'], ['quote', '500', 'USDC', 'ETH'], ['quote', '1', 'ETH', 'AERO'], ['quote', '10', 'AERO', 'USDC'], ['positions', '--owner', HOLDER], ['pools', 'ETH', 'USDC'], ['stakes', HOLDER])
 
 
 def warm():
@@ -230,7 +264,7 @@ if len(ONLY) != 1:
     time.sleep(1)
     bad = 0
     try:
-        done = f'{cache}/{BLOCK}.primed'
+        done = f'{cache}/{BLOCK}-{hashlib.sha256(str(READS).encode()).hexdigest()[:8]}.primed'
         if os.path.exists(done): ask('/quiet')
         os.environ['AERO_WARM'] = globals()['WARM'] = warm()
         if not os.path.exists(done):

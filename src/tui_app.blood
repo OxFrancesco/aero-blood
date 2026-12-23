@@ -350,7 +350,7 @@ pub fn App.want_analytics(mut a: App, fresh: bool) {
 }
 
 pub fn App.want_llama(mut a: App, fresh: bool) {
-    if !(a.chain == 8453 || a.chain == 10) || a.llama_busy || (a.llama.is_some() && !fresh) { return }
+    if a.llama_busy || (a.llama.is_some() && !fresh) { return }
     a.llama_busy = true
     a.llama_error = ""
     let _ = a.ask(2, true, .Llama { fresh })
@@ -907,7 +907,7 @@ pub fn App.actions(a: App) -> Vec<Item> {
             let .Some(x) = s.stake else { return out }
             if x.ended { out.push(Item { label: "Withdraw", detail: "${plain(x.amount)} AERO", value: "unlock" }) }
             else { out.push(Item { label: if x.aims.is_empty() { "Choose pools" } else { "Change pools" }, detail: if x.wait_s > 0 { "possible in ${wait_text(x.wait_s)}" } else { "it earns their fees" }, value: "direct" }) }
-            if x.earned() > 0.0 { out.push(Item { label: "Claim fees", detail: dollars(x.earned()), value: "claim_rewards" }) }
+            if x.earned() > 0.0 { out.push(Item { label: "Claim what it earned", detail: dollars(x.earned()), value: "claim_rewards" }) }
             if !x.ended { out.push(Item { label: "Add AERO", value: "add_to_stake" }) }
             if !x.ended && !x.ends.is_empty() { out.push(Item { label: "Extend", detail: "a longer stake has more power", value: "extend_stake" }) }
             out
@@ -1127,7 +1127,7 @@ pub fn App.press_analytics(mut a: App, k: Press) -> bool needs { std.sys.Env, st
         .Char("s") => {
             if chart != 2 { return false }
             let items: Vec<Item> = []
-            let names = ["TVL", "Volume", "Fees", "Turnover (volume / TVL)", "Voter income per 10k votes"]
+            let names = ["TVL", "Volume", "Fees", "Turnover (volume / TVL)", "What 10,000 AERO earns"]
             for i in 0..names.len() { items.push(Item { label: names[i].clone(), value: "$i" }) }
             a.open(Dialog { kind: .Select, title: "Sort pools", purpose: .Lens, items })
         }

@@ -266,7 +266,7 @@ async function walletconnect() {
   check('the phone got the exact transaction', requests[0].params.chainId === 'eip155:8453' && JSON.stringify(requests[0].params.request.params) === JSON.stringify([{ from: sender, to: target, data: '0x1204', value: '0xf' }]), requests[0])
 
   // Changes while the CLI is not running: the SDK updates and extends the session.
-  const { acknowledged } = await phone.update({ topic, namespaces: { eip155: { accounts: [`eip155:8453:${sender}`, `eip155:130:${sender}`], chains: ['eip155:8453', 'eip155:130'], methods: ['eth_sendTransaction'], events: ['accountsChanged', 'chainChanged'] } } })
+  const { acknowledged } = await phone.update({ topic, namespaces: { eip155: { accounts: [`eip155:8453:${sender}`, `eip155:57073:${sender}`], chains: ['eip155:8453', 'eip155:57073'], methods: ['eth_sendTransaction'], events: ['accountsChanged', 'chainChanged'] } } })
   script.push('send')
   const again = h.run(`executions resume --id ${id}`, ['y'])
   await acknowledged()

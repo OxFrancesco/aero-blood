@@ -270,7 +270,7 @@ priv fn validate_param(spec: Param, v: Value) fails { Error } {
         .Text | .Token => {
             let .Text(s) = v else { fail bad("$name must be a non-empty string of at most 256 characters") }
             if s.is_empty() || s.len() > 256 { fail bad("$name must be a non-empty string of at most 256 characters") }
-            if is_private_key(s) { fail bad("Sugar accepts public addresses only, never private keys") }
+            if is_private_key(s) { fail bad("This takes a public address, never a private key") }
         }
     }
 }

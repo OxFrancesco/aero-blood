@@ -154,10 +154,7 @@ pub struct Llama {
 pub struct Rival { pub name: str, pub volume: f64 }
 
 @derive(std.Json)
-pub struct Voter { pub name: str, pub rpv: f64, pub votes: f64 }
-
-@derive(std.Json)
-pub struct Dune { pub weeks: Vec<Week> = [], pub rivals: Vec<Rival> = [], pub voters: Vec<Voter> = [] }
+pub struct Dune { pub weeks: Vec<Week> = [], pub rivals: Vec<Rival> = [] }
 
 /// A pool's last day in dollars. `fees` are all its fees, `paid` the part that went to stakers.
 @derive(std.Json)
@@ -348,11 +345,6 @@ pub fn parse_llama(fees: [u8], volume: [u8], protocol: [u8], now_s: u64) -> Llam
 /// The rows of a Dune result, or the error it reports.
 priv fn dune_rows(body: [u8]) -> std.json.Cursor fails { std.json.Bad } { std.json.Cursor.new(body).field("result")?.field("rows")? }
 
-priv fn voter_name(r: std.json.Cursor) -> str fails { std.json.Bad } {
-    let name = r.opt_str("display_name")? ?? ""
-    if name.trim().is_empty() { r.str_or("wallet", "unknown")? } else { name }
-}
-
 /// When a chart point is, in seconds. Some come with a decimal part.
 priv fn point_time(p: std.json.Cursor) -> u64 fails { std.json.Bad } {
     let x = p.index(0)?.as_f64()?
@@ -365,7 +357,7 @@ priv fn point_value(p: std.json.Cursor) -> f64 fails { std.json.Bad } {
     known ?? 0.0
 }
 
-pub fn parse_dune(share: [u8], weekly: [u8], voters: [u8], now_s: u64) -> Dune fails { std.json.Bad } {
+pub fn parse_dune(share: [u8], weekly: [u8], now_s: u64) -> Dune fails { std.json.Bad } {
     let out = Dune { weeks: empty_weeks(now_s) }
     if !share.is_empty() {
         let rows = dune_rows(share)?
@@ -377,18 +369,6 @@ pub fn parse_dune(share: [u8], weekly: [u8], voters: [u8], now_s: u64) -> Dune f
         while rows.next_elem()? is .Some(r) {
             if week_at(out.weeks, r.field("ts")?.as_u64()?) is .Some(i) { out.weeks[i].volume = r.opt_f64("volume")? ?? 0.0 }
         }
-    }
-    if !voters.is_empty() {
-        let latest: i64 = -1
-        let rows = dune_rows(voters)?
-        while rows.next_elem()? is .Some(r) {
-            let epoch = r.i64_or("e", 0)?
-            let votes = r.opt_f64("veaero")? ?? 0.0
-            if votes < 100.0 || epoch < latest { continue }
-            if epoch > latest { latest = epoch; out.voters.clear() }
-            out.voters.push(Voter { name: voter_name(r)?, rpv: (r.opt_f64("rpv")? ?? 0.0) * 10_000.0, votes })
-        }
-        out.voters.sort_by { a, b => descending(a.rpv, b.rpv) }
     }
     out
 }

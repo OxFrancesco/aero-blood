@@ -7,7 +7,12 @@ pub const MAX_STAKE_WEEKS: u64 = 208
 const CLAIM_CHECKPOINTS: u64 = 500
 
 /// The part of a stake that directs rewards to one pool.
-pub struct Direction { pub gauge: Address, pub pool: Address, pub amount: uint.U256, pub manager: Address, pub earned0: uint.U256, pub earned1: uint.U256 }
+pub struct Direction { pub gauge: Address, pub pool: Address, pub amount: uint.U256, pub manager: Address, pub earned0: uint.U256, pub earned1: uint.U256, pub extras: Vec<Extra> = [] }
+
+/// Tokens someone pays, on top of the fees, to those who direct rewards to a pool.
+pub struct Extra { pub program: uint.U256, pub token: Address, pub amount: uint.U256 }
+
+pub fn Direction.is_owed(d: Direction) -> bool { !(d.earned0.is_zero() && d.earned1.is_zero() && d.extras.is_empty()) }
 
 pub struct Stake {
     pub id: uint.U256
@@ -61,6 +66,16 @@ pub fn Client.get_stakes(mut c: Client, owner: Address) -> Vec<Stake> needs { Rp
     let facts = c.live("allocations", more)?
     let asked: Vec<Call> = [call_of(address_or_zero(facts[k * 3 + 2], 0), "earnedFees(uint256,uint256)", [.U(ids[gauges[k].0]), n(CLAIM_CHECKPOINTS)]) for k in 0..gauges.len()]
     let fees = c.many("stake rewards", asked, 20, false)?
+    let counts: Vec<Call> = [call_of(address_or_zero(facts[k * 3 + 2], 0), "incentiveCount()", []) for k in 0..gauges.len()]
+    let programs: Vec<(u64, uint.U256)> = []
+    let found = c.live("incentives", counts)?
+    for k in 0..gauges.len() { for i in 1..word_or(found[k], 0, U256_ZERO).low_u64() + 1 { programs.push((k, u(i))) } }
+    let owed: Vec<Call> = [call_of(address_or_zero(facts[x.0 * 3 + 2], 0), "earnedIncentives(uint256,uint256,uint256)", [.U(ids[gauges[x.0].0]), .U(x.1), n(CLAIM_CHECKPOINTS)]) for x in programs]
+    let amounts = c.many("incentives", owed, 20, false)?
+    let paying: Vec<(u64, uint.U256, uint.U256)> = []
+    for i in 0..programs.len() { let x = word_or(amounts[i], 0, U256_ZERO); if !x.is_zero() { paying.push((programs[i].0, programs[i].1, x)) } }
+    let named: Vec<Call> = [call_of(address_or_zero(facts[x.0 * 3 + 2], 0), "incentive(uint256)", [.U(x.1)]) for x in paying]
+    let tokens = c.live("incentives", named)?
     let out: Vec<Stake> = []
     for i in 0..ids.len() {
         let st = data[1 + i * 4].view_of()
@@ -68,7 +83,10 @@ pub fn Client.get_stakes(mut c: Client, owner: Address) -> Vec<Stake> needs { Rp
         let list: Vec<Direction> = []
         for k in 0..gauges.len() {
             if gauges[k].0 != i { continue }
+            let extras: Vec<Extra> = []
+            for p in 0..paying.len() { if paying[p].0 == k { extras.push(Extra { program: paying[p].1, token: address_or_zero(tokens[p], 0), amount: paying[p].2 }) } }
             list.push(Direction {
+                extras: move extras,
                 gauge: gauges[k].1, amount: word_or(facts[k * 3], 0, U256_ZERO), pool: address_or_zero(facts[k * 3 + 1], 0), manager: address_or_zero(facts[k * 3 + 2], 0),
                 earned0: word_or(fees[k], 0, U256_ZERO), earned1: word_or(fees[k], 32, U256_ZERO),
             })
@@ -175,13 +193,20 @@ pub fn Client.allocate(mut c: Client, id: uint.U256, pools: [Address], weights: 
     ])?]
 }
 
-/// Claims the fees a stake earned from its pools on this chain.
+/// Claims the fees and extra tokens a stake earned from its pools on Base.
 pub fn Client.claim_stake_rewards(mut c: Client, id: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
     let stake = c.get_stake(id)?
-    let claims: Vec<Val> = []
-    for a in stake.allocations { if !(a.earned0.is_zero() && a.earned1.is_zero()) { claims.push(.Tuple([.A(a.manager), n(CLAIM_CHECKPOINTS)])) } }
-    if claims.is_empty() { fail bad("Stake #${dec(id)} has nothing to claim") }
-    [call_tx(c, c.settings.leaf_voter, "claimRewards(uint256,address,(address,uint256)[],(address,uint256,uint256)[])", [.U(id), .A(c.signer()?), .Array(move claims), .Array([])])?]
+    let me = c.signer()?
+    let fees: Vec<Val> = []
+    let extras: Vec<Val> = []
+    for a in stake.allocations {
+        if !(a.earned0.is_zero() && a.earned1.is_zero()) { fees.push(.Tuple([.A(a.manager), n(CLAIM_CHECKPOINTS)])) }
+        for x in a.extras { extras.push(.Tuple([.A(a.manager), .U(x.program), n(CLAIM_CHECKPOINTS)])) }
+    }
+    if fees.is_empty() && extras.is_empty() { fail bad("Stake #${dec(id)} has nothing to claim") }
+    [call_tx(c, root_only(c.settings.voter)?, "claimRewards(uint256,(uint256,uint256,uint256,address,(address,uint256)[],(address,uint256,uint256)[])[],address)", [
+        .U(id), .Array([.Tuple([n(ROOT_CHAIN), n(LOCAL_GAS), n(0), .A(me), .Array(move fees), .Array(move extras)])]), .A(me),
+    ])?]
 }
 
 priv fn counted(count: u64, unit: str) -> str { "$count $unit${if count == 1 { "" } else { "s" }}" }

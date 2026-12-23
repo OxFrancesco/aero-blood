@@ -93,7 +93,7 @@ pub fn pool_day_json(d: PoolDay, mut j: Json) {
     j.end_obj()
 }
 
-pub fn stake_json(s: Stake, pools: Map<Address, Pool>, now: u64, mut j: Json) {
+pub fn stake_json(s: Stake, pools: Map<Address, Pool>, extras: Map<Address, (Token, f64)>, now: u64, mut j: Json) {
     j.obj()
     j.f_big("id", s.id)
     j.f_str("amount", format_units(s.amount, 18))
@@ -118,7 +118,17 @@ pub fn stake_json(s: Stake, pools: Map<Address, Pool>, now: u64, mut j: Json) {
             let usd = 0.0
             if p.reserve0 is .Some(r) { usd += units_to_f64(a.earned0, p.token0.decimals) * r.price }
             if p.reserve1 is .Some(r) { usd += units_to_f64(a.earned1, p.token1.decimals) * r.price }
+            for x in a.extras { if extras.get_view(x.token) is .Some(t) { usd += units_to_f64(x.amount, t.0.decimals) * t.1 } }
             j.f_num("earned_usd", usd)
+            j.key("extras")
+            j.arr()
+            for x in a.extras {
+                j.obj()
+                j.f_addr("token", x.token)
+                if extras.get_view(x.token) is .Some(t) { j.f_str("symbol", t.0.symbol); j.f_str("amount", format_units(x.amount, t.0.decimals)); j.f_num("usd", units_to_f64(x.amount, t.0.decimals) * t.1) } else { j.f_big("raw", x.amount) }
+                j.end_obj()
+            }
+            j.end_arr()
         }
         j.end_obj()
     }
@@ -254,6 +264,11 @@ priv fn quote_fields(mut c: Client, q: Quote, mut j: Json) -> Option<f64> needs 
         j.f_str("type_label", pool_type_label(q.path[i].pool.kind))
         j.end_obj()
     }
+    j.end_arr()
+    // The pools it goes through, in order.
+    j.key("pools")
+    j.arr()
+    for h in q.path { j.obj(); j.f_addr("lp", h.pool.lp); j.f_str("type_label", pool_type_label(h.pool.kind)); j.end_obj() }
     j.end_arr()
     percent
 }
@@ -671,8 +686,13 @@ pub fn execute_action(mut c: Client, action: Action, p: Params) -> ActionResult 
                 for x in c.read_pools(chosen)? { pools.insert(x.lp, x.clone()) }
             }
             j.arr()
+            let extras: Map<Address, (Token, f64)> = Map.new()
+            for s in stakes { for a in s.allocations { for x in a.extras {
+                if extras.contains(x.token) { continue }
+                if c.get_token(x.token.text())? is .Some(t) { extras.insert(x.token, (t.clone(), price_of(c.get_prices([t.clone()])?, t) ?? 0.0)) }
+            } } }
             let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
-            for s in stakes { stake_json(s, pools, now, mut j) }
+            for s in stakes { stake_json(s, pools, extras, now, mut j) }
             j.end_arr()
         }
         .Quote => {

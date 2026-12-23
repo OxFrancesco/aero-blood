@@ -211,7 +211,7 @@ pub fn command_tree(alm_config: str) -> Command {
     for t in GUIDE_TOPICS { topics.push(t.clone()) }
     commands.push(Command { name: "guide", description: "Short guides to swaps, liquidity, staking and more", section: "More",
         arg: .Some(Flag { name: "topic", kind: .Choice, choices: topics, description: "Guide to read (omit to list all topics)" }) })
-    Command { name: "aero", description: "Trade and provide liquidity on Aerodrome and Velodrome. Unofficial, early beta.", commands, examples: [
+    Command { name: "aero", description: "Trade and provide liquidity on Aero. Unofficial, early beta.", commands, examples: [
         example("aero", "Open the full-screen app"), example("aero swap 0.1 ETH USDC", "Review a swap, then confirm"),
         example("aero pools ETH USDC", "Find a pool"), example("aero guide getting-started", "A five-minute tour")] }
 }
