@@ -823,3 +823,65 @@ test "a list seen before a broadcast is read live the next time" {
     assert live && !saved
     assert !a.outdated.contains(.Pools)
 }
+
+test "another wallet never sees the last one's stakes" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = stake_app()
+        a.go("stake")
+        assert(screen_text(mut a, 120, 40).contains("#12"))
+        a.stakes.busy = true
+        // There is no stored wallet, so the app has none now.
+        assert(a.refresh_wallet())
+        assert(a.stakes.items.is_empty() && !a.stakes.busy && !screen_text(mut a, 120, 40).contains("#12"))
+    }
+}
+
+test "Arc pays fees and trades in one dollar token" {
+    let s = swap_form(5042)
+    let dollar = usual_stable(5042)
+    assert(s.text_of("from") == dollar && s.text_of("to").is_empty() && pays_gas(5042, dollar) && !pays_gas(8453, usual_stable(8453)))
+    let h = HeldInfo { id: dollar, symbol: "USDC", decimals: 6, raw: "2000000", amount: 2.0 }
+    assert(part_of(h, 100, 5042) == "1.95")
+}
+
+test "narrow windows keep what matters" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = stake_app()
+        a.positions = Feed<PositionInfo> { items: [PositionInfo { id: "5", pool: cl_pool(), amount0: 1.0, staked: true, rewards: 2.0, reward_symbol: "AERO" }], loaded: true, live_ms: a.now }
+        for cols in [44u64, 60u64, 76u64, 120u64] {
+            a.go("stake")
+            let text = screen_text(mut a, cols, 30)
+            assert(text.contains("EARNED") && text.contains("$$3.00") && text.contains("STAKERS EARN") && text.contains("12.00%"))
+            a.go("positions")
+            assert(screen_text(mut a, cols, 30).contains("2 AERO"))
+        }
+    }
+}
+
+test "a stake that can't change yet says when, and a share of nothing isn't chosen" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = stake_app()
+        a.stakes.items = [StakeRow { wait_s: 7_200, ..own_stake() }]
+        a.go("stake")
+        a.press(.Enter)
+        let depth = a.depth()
+        a.act("direct")
+        assert(a.depth() == depth && a.toasts[0].message.contains("2 hours"))
+        a.stakes.items = [own_stake()]
+        a.refilter_all()
+        a.press(.Escape)
+        a.press(.Enter)
+        a.press(.Enter)
+        let at = a.top()
+        a.typed(.Weight(1), "0")
+        assert(a.screens[at].weights[1].is_none())
+    }
+}
+
+test "a review never hides that a stake can't be taken back" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = plan_app(1)?
+        a.screens[0].result = .Some(ActionView { facts: [Fact { label: "For", value: "permanent", note: "you can never take it back", main: true }], ..a.screens[0].result ?? ActionView { json: "{}" } })
+        for cols in [44u64, 100u64] { assert(screen_text(mut a, cols, 30).replace("\n", " ").contains("never take")) }
+    }
+}

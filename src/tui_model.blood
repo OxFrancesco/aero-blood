@@ -35,6 +35,9 @@ pub struct PoolInfo {
     pub sound: bool = true
 }
 
+/// `, 12% a year,` or nothing when there's no rate.
+pub fn rate_text(apr: f64) -> str { if apr > 0.0 { ", ${apr_text(apr)} a year," } else { "" } }
+
 pub fn PoolInfo.is_cl(p: PoolInfo) -> bool { p.kind > 0 }
 pub fn PoolInfo.pair(p: PoolInfo) -> str { "${p.t0} / ${p.t1}" }
 pub fn PoolInfo.type_name(p: PoolInfo) -> str { if p.kind > 0 { "Concentrated" } else if p.kind == 0 { "Stable" } else { "Volatile" } }
@@ -299,15 +302,6 @@ priv fn facts_of(action: Action, json: str, slippage: f64) -> Vec<Fact> fails { 
             out.push(fact("Slippage", percent_text(slippage), "the least you accept below these amounts", false))
             if w.bool_or("burn", false)? { out.push(fact("Position", "Closed for good", "", false)) }
         }
-        .Lock | .AddToStake | .Upgrade | .ExtendStake => {
-            let amount = doc.str_or("amount_formatted", "")?
-            if !amount.is_empty() { out.push(fact(match action { .Lock => "You stake", .AddToStake => "You add", _ => "You upgrade" }, "${plain(parse_f64(amount))} ${if action is .Upgrade { "old AERO" } else { "AERO" }}", "", true)) }
-            if action is .Upgrade { out.push(fact("You receive", "${plain(parse_f64(amount))} AERO", "", true)) }
-            else if !(action is .AddToStake) {
-                let weeks = doc.u64_or("weeks", 0)?
-                out.push(fact("For", if weeks == 0 { "Permanent" } else { "$weeks week${if weeks == 1 { "" } else { "s" }}" }, if weeks == 0 { "you can never take it back" } else { "you can't take it back earlier" }, true))
-            }
-        }
         .StockBuy | .StockSell | .IndexRebalance => {
             let list = doc.field("trades")?
             while list.next_elem()? is .Some(t) {
@@ -334,7 +328,8 @@ pub fn raw_amount(text: str, decimals: u64) -> Option<uint.U256> {
 pub fn raw_of(text: str) -> uint.U256 { let v: Option<uint.U256> = try { big_to_u256(js_bigint(text)?)? }; v ?? U256_ZERO }
 
 /// Whether network fees come out of this token.
-pub fn pays_gas(chain: u64, id: str) -> bool { !id.starts_with("0x") }
+/// Arc has no separate currency: its fees come out of USDC, an ordinary token.
+pub fn pays_gas(chain: u64, id: str) -> bool { !id.starts_with("0x") || (chain == 5042 && id == usual_stable(chain)) }
 
 /// A percentage as the fraction it stands for, by moving the point so that no digit is lost.
 pub fn percent_fraction(text: str) -> str {
@@ -349,7 +344,7 @@ pub fn percent_fraction(text: str) -> str {
 }
 
 /// What to leave behind for network fees when someone sends all of the chain's own currency.
-pub fn gas_reserve(chain: u64) -> uint.U256 { if chain == 5042 { u(50_000_000_000_000_000) } else if chain == 1 { u(3_000_000_000_000_000) } else { u(300_000_000_000_000) } }
+pub fn gas_reserve(chain: u64) -> uint.U256 { if chain == 5042 { u(50_000) } else if chain == 1 { u(3_000_000_000_000_000) } else { u(300_000_000_000_000) } }
 
 /// `percent` of a balance as text for an amount field. All of the native currency leaves gas.
 pub fn part_of(h: HeldInfo, percent: u64, chain: u64) -> str {

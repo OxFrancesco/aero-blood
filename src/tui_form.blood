@@ -50,7 +50,10 @@ pub fn native_symbol(chain: u64) -> str { if raw_chain(chain) is .Some(r) { r.na
 
 /// The chain's own currency as a token to pay with, and its usual dollar token.
 pub fn native_of(chain: u64) -> str {
-     if raw_chain(chain) is .Some(r) { r.native_symbol.clone() } else { "ETH" } }
+    let .Some(r) = raw_chain(chain) else { return "ETH" }
+    // Without a wrapped form, the currency is the ordinary dollar token.
+    if r.wrapped_native.is_empty() { usual_stable(chain) } else { r.native_symbol.clone() }
+}
 
 pub fn usual_stable(chain: u64) -> str {
     // The price anchor of OP Mainnet isn't what people hold there.
@@ -59,9 +62,12 @@ pub fn usual_stable(chain: u64) -> str {
     if a is .Some(x) { x.text() } else { "" }
 }
 
+/// What people usually trade the currency for. On Arc the currency is the dollar, so they choose.
+priv fn other_side(chain: u64) -> str { let s = usual_stable(chain); if s == native_of(chain) { "" } else { s } }
+
 pub fn swap_form(chain: u64) -> Screen {
     Screen { route: .Form, tab: T_SWAP, action: .Swap, cursor: 1, inputs: [token_input("from", "You pay", native_of(chain)), amount_input("amount", "Amount"),
-        Input { name: "flip", ask: .Flip, label: "Switch tokens" }, token_input("to", "You receive", usual_stable(chain)), slippage_input(), go_input("Review swap")] }
+        Input { name: "flip", ask: .Flip, label: "Switch tokens" }, token_input("to", "You receive", other_side(chain)), slippage_input(), go_input("Review swap")] }
 }
 
 /// Which currency pays the wrapped side of a pool.
@@ -79,7 +85,7 @@ pub fn deposit_form(p: PoolInfo, own: str) -> Screen {
     if p.wrapped < 2 { inputs.push(native_choice(own, if p.wrapped == 0 { p.t0 } else { p.t1 })) }
     inputs.push(amount_input("amount0", p.t0))
     inputs.push(amount_input("amount1", p.t1))
-    if p.gauge { inputs.push(Input { name: "earn", ask: .Choice, label: "Earn", choices: ["AERO, ${apr_text(p.apr)} a year", "Fees, ${apr_text(p.fee_apr)} a year"], worths: ["stake", ""], at: if p.apr > p.fee_apr { 0 } else { 1 },
+    if p.gauge { inputs.push(Input { name: "earn", ask: .Choice, label: "Earn", choices: [earn_choice("AERO", p.apr), earn_choice("Fees", p.fee_apr)], worths: ["stake", ""], at: if p.apr > p.fee_apr { 0 } else { 1 },
         help: "To earn AERO, the position is staked in the same step. The rates move with the market." }) }
     inputs.push(slippage_input())
     inputs.push(go_input("Review deposit"))
@@ -88,10 +94,12 @@ pub fn deposit_form(p: PoolInfo, own: str) -> Screen {
     s
 }
 
+priv fn earn_choice(name: str, apr: f64) -> str { if apr > 0.0 { "$name, ${apr_text(apr)} a year" } else { name.clone() } }
+
 pub fn new_pool_form(chain: u64) -> Screen {
     Screen { route: .Form, action: .Deposit, title: "Create a pool", inputs: [
         Input { name: "type", ask: .Choice, label: "Type", choices: ["Volatile", "Stable", "Concentrated"], worths: ["volatile", "stable", "cl"], help: "Stable is for two tokens worth the same. Concentrated lets you pick a price range." },
-        token_input("token0", "First token", native_of(chain)), token_input("token1", "Second token", usual_stable(chain)),
+        token_input("token0", "First token", native_of(chain)), token_input("token1", "Second token", other_side(chain)),
         Input { name: "spacing", ask: .Choice, label: "Tick spacing", choices: ["1", "50", "100", "200"], worths: ["1", "50", "100", "200"], at: 2, help: "Wider steps come with higher fees. 1 suits stable pairs, 200 volatile ones." },
         Input { name: "initial", ask: .Price, label: "Starting price", help: "How much of the second token one of the first is worth." },
         range_input(), Input { name: "low", ask: .Price, label: "Lowest price" }, Input { name: "high", ask: .Price, label: "Highest price" },
@@ -622,7 +630,7 @@ pub fn App.pick_choice(mut a: App, i: u64, to: u64) {
     let at = a.top()
     if !a.focus_input(i) { return }
     // A custom range starts from the one that was chosen.
-    if a.screens[at].inputs[i].name == "range" && a.screens[at].inputs[i].worths[to] == "custom" {
+    if a.screens[at].inputs[i].name == "range" && a.screens[at].inputs[i].worths[to] == "custom" && a.screens[at].inputs[i].at != to {
         if a.screens[at].range_pool() is .Some(p) { if p.price > 0.0 {
             let choice = js_number(a.screens[at].text_of("range"))
             let turned = a.screens[at].input("type").is_none() && p.turned()

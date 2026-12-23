@@ -246,3 +246,16 @@ test "the lists folder is private, and a link in its place isn't followed" {
         assert std.sys.Fs.list(real)?.is_empty()
     }
 }
+
+test "a stake without a length asks for one, and takes a number with or without its sign" {
+    assert typed("lock 100").contains("missing weeks") && typed("extend-stake 12").contains("missing weeks")
+    assert typed("extend-stake #12 permanent") == "permanent=true stake=12" && typed("unlock #12") == "stake=12"
+    let tree = command_tree("alm.json")
+    let words = [w.clone() for w in "lock --amount 100 --weeks 52 --no-permanent".split(" ")]
+    let .Run(m) = parse_command_line(tree, words, 80) else { assert false; return }
+    assert !short_command(find_command(tree, m.path), m).contains(" permanent")
+}
+
+test "half an hour on one network is seconds on another" {
+    assert blocks_text(8453, 150) == "31 seconds" && blocks_text(1, 150) == "30 minutes" && blocks_text(10, 150) == "5 minutes"
+}

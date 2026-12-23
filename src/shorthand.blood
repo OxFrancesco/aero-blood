@@ -171,7 +171,7 @@ priv fn read_words(c: Command, args: [str], move seen: Map<str, str>, usage: str
         .Names(names) => {
             for i in 0..args.len() {
                 if i >= names.len() { w.errors.push("\"${args[i]}\" is one word too many. $shape"); break }
-                w.put(names[i], args[i], "the ${names[i].replace("-", " ")}")
+                w.put(names[i], if names[i] == "stake" { bare_id(args[i]) } else { args[i].clone() }, "the ${names[i].replace("-", " ")}")
             }
         }
         .Trade => {

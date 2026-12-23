@@ -211,7 +211,8 @@ pub fn App.typed(mut a: App, purpose: Purpose, text: str) needs { Curve, std.sys
             let bps = js_round(x * 100.0)
             let off = x * 100.0 - bps
             if text.trim().is_empty() || !x.is_finite() || x < 0.0 || x > 100.0 || off > 0.000001 || off < -0.000001 { a.toast(.Error, "Not a weight", "Enter 0 to 100 with at most two decimals"); return }
-            a.screens[at].weights[i] = .Some(bps.to_u64())
+            // A pool with no share isn't chosen. A stock with none is sold.
+            a.screens[at].weights[i] = if bps == 0.0 && a.screens[at].route is .Direct { .None } else { .Some(bps.to_u64()) }
         }
         .Phrase => { if a.take_phrase(text) { a.open(Dialog { kind: .Confirm, title: "Confirm restored address", message: "${a.address.text()}. Default Ethereum account, no BIP-39 passphrase. Is this the wallet you expect?", purpose: .UseAddress, yes_label: "Use it" }) } }
         .PassNew => {

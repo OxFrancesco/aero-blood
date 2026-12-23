@@ -438,16 +438,18 @@ pub fn App.refresh_wallet(mut a: App) -> bool needs { std.sys.Env, std.sys.Fs } 
     a.positions = Feed<PositionInfo> {}
     a.stocks = Feed<StockRow> {}
     a.holdings = Feed<HeldInfo> {}
+    a.stakes = Feed<StakeRow> {}
     // What was asked for the old wallet is of no use now.
     let kept: Vec<(u64, bool, Task)> = []
     for q in a.queue {
-        let old_list = q.2.job is .Load { list: .Positions, .. } | .Load { list: .Stocks, .. } | .Load { list: .Holdings, .. } | .Saved(.Positions) | .Saved(.Holdings)
+        let old_list = q.2.job is .Load { list: .Positions, .. } | .Load { list: .Stocks, .. } | .Load { list: .Holdings, .. } | .Load { list: .Stakes, .. } | .Saved(.Stakes) | .Saved(.Positions) | .Saved(.Holdings)
         // A plan is for the wallet it was built for.
         if !old_list && !(q.2.job is .Run { .. } | .Deposit { .. } | .NewPool(_)) { kept.push(q.clone()) }
     }
     a.queue = kept
     a.again.clear()
     a.release_forms()
+    a.refilter_all()
     a.want(.Holdings, true, false)
     a.want(.Positions, false, false)
     if a.screens[a.top()].route is .Positions | .Stocks | .Stakes { a.enter() }
@@ -486,6 +488,8 @@ pub fn App.symbol_of(a: App, id: str) -> str {
     if !id.starts_with("0x") { return id.clone() }
     for t in a.tokens { if t.id_text() == id { return t.symbol.clone() } }
     for h in a.holdings.items { if h.id == id { return h.symbol.clone() } }
+    if id == OLD_AERO { return "old AERO" }
+    for k in known_tokens(a.chain) { if k.address.text() == id { return k.symbol.clone() } }
     if is_usual_stable(a.chain, id) { return "USDC" }
     if id.len() == 42 { "${cut(id, 0, 6)}…${cut(id, 38, 42)}" } else { id.clone() }
 }
@@ -754,11 +758,13 @@ pub fn App.open_pool(mut a: App, p: PoolInfo) needs { std.sys.Env, std.sys.Fs } 
 priv fn App.open_paid(mut a: App, x: PaidPool) needs { std.sys.Env, std.sys.Fs } {
     for p in a.pools.items { if p.lp == x.lp { a.open_pool(p.clone()); return } }
     let names = short_pool(x.symbol).split("/")
-    a.open_pool(PoolInfo { lp: x.lp.clone(), t0: names[0].clone(), t1: if names.len() > 1 { names[1].clone() } else { "" }, gauge: true, apr: x.apr })
+    let kind: i64 = if x.symbol.starts_with("CL") { js_number(cut(x.symbol, 2, (try x.symbol.find("-")).ok() ?? 2)).to_i64() } else if x.symbol.starts_with("sAMM") { 0 } else { -1 }
+    a.open_pool(PoolInfo { lp: x.lp.clone(), t0: names[0].clone(), t1: if names.len() > 1 { names[1].clone() } else { "" }, kind, gauge: true, apr: x.apr })
 }
 
 /// Opens the page that points a stake at pools, with today's choice filled in.
 pub fn App.direct(mut a: App, x: StakeRow) needs { std.sys.Env, std.sys.Fs } {
+    if x.wait_s > 0 { a.toast(.Info, "Not yet", "Stake ${x.id} can change its pools in ${wait_text(x.wait_s)}"); return }
     let list = [p.clone() for p in a.paid.items]
     if list.is_empty() { a.toast(.Info, "The pools are still loading", "Try again in a moment"); a.want(.Paid, true, false); return }
     // Pools it points at already come first.
@@ -811,9 +817,9 @@ pub fn App.press_direct(mut a: App, k: Press) -> bool needs { std.sys.Env, std.s
             a.split_evenly(at)
         }
         .Char("e") => a.split_evenly(at)
-        .Left => { if current > 0 { a.screens[at].weights[w] = .Some(current - std.num.min(current, 100)) } }
+        .Left => { a.screens[at].weights[w] = if current > 100 { .Some(current - 100) } else { .None } }
         .Right => { a.screens[at].weights[w] = .Some(std.num.min(current + 100, 10_000)) }
-        .Char("f") => { let others = a.screens[at].allocated() - current; a.screens[at].weights[w] = .Some(if others < 10_000 { 10_000 - others } else { 0 }) }
+        .Char("f") => { let others = a.screens[at].allocated() - current; a.screens[at].weights[w] = if others < 10_000 { .Some(10_000 - others) } else { .None } }
         .Char(c) => {
             if c.len() != 1 || c.byte(0) < '0' || c.byte(0) > '9' { return false }
             a.open(Dialog { kind: .Prompt, title: "Share", message: "Percent of the stake for ${short_pool(a.screens[at].paid[w].symbol)}", purpose: .Weight(w), field: Field.of(c) })
@@ -897,7 +903,7 @@ pub fn App.actions(a: App) -> Vec<Item> {
             if p.staked { out.push(Item { label: "Unstake", detail: "keep it, but earn fees instead of ${p.reward_symbol}", value: "unstake" }) }
             if p.rewards > 0.0 { out.push(Item { label: "Claim rewards", detail: "${plain(p.rewards)} ${p.reward_symbol}", value: "claim_emissions" }) }
             if (p.fees0 > 0.0 || p.fees1 > 0.0) && !(p.staked && p.pool.is_cl()) { out.push(Item { label: "Claim fees", detail: if p.fees_usd() > 0.0 { dollars(p.fees_usd()) } else { "" }, value: "claim_fees" }) }
-            if p.loose && p.pool.gauge { out.push(Item { label: "Stake", detail: "earn AERO, ${apr_text(p.pool.apr)} a year, instead of fees", value: "stake" }) }
+            if p.loose && p.pool.gauge { out.push(Item { label: "Stake", detail: "earn AERO${rate_text(p.pool.apr)} instead of fees", value: "stake" }) }
             out.push(Item { label: "Add liquidity to this pool", value: "deposit" })
             out.push(Item { label: "Pool details", value: "pool" })
             out
@@ -1461,7 +1467,22 @@ pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
         .Onchain(o) => { a.onchain = .Some(o.clone()); if m.last { a.onchain_busy = false } }
         .Llama(x) => { if m.last { a.llama_busy = false }; if x.is_some() { a.llama = x.clone() } }
         .Dune(x) => { if m.last { a.dune_busy = false }; if x.is_some() { a.dune = x.clone() } }
-        .Pool(p) => { if form is .Some(i) { a.screens[i].pool = .Some(p.clone()); a.screens[i].task = 0; a.screens[i].follow() } }
+        .Pool(p) => {
+            if form is .Some(i) {
+                let s = a.screens[i].clone()
+                if s.route is .Form && s.action is .Deposit && s.input("type").is_none() { if s.pool is .Some(old) {
+                    // The form was opened before the pool was known, so it may ask the wrong questions.
+                    if old.is_cl() != p.is_cl() || old.wrapped != p.wrapped || old.gauge != p.gauge {
+                        let fresh = deposit_form(p, native_of(a.chain))
+                        for name in ["amount0", "amount1"] { fresh.set(name, s.text_of(name)) }
+                        a.screens[i] = Screen { tab: s.tab, lead: s.lead, ..fresh }
+                    }
+                } }
+                a.screens[i].pool = .Some(p.clone())
+                a.screens[i].task = 0
+                a.screens[i].follow()
+            }
+        }
         .History(list) => { if form is .Some(i) { a.screens[i].history = .Some(list.clone()); a.screens[i].stage = .Result; a.screens[i].task = 0 } }
         .Ran(view) => {
             if form is .Some(i) {

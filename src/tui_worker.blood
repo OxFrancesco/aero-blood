@@ -212,7 +212,7 @@ priv fn plan_deposit(mut c: Client, lp: str, lead: u64, amount: str, range: Opti
         else { c.quote_basic_deposit(pool, raw.0, raw.1)? }
     let facts: Vec<Fact> = [fact("Pool", "${info.pair()}, ${std.text.lower(info.type_name())}, ${info.fee_text()} fee", "", false)]
     if ticks is .Some(t) { facts.push(fact("Range", range_text(info, t), "", false)) }
-    if found.gauge_alive { facts.push(fact("Earns", if stake { "AERO, about ${apr_text(info.apr)} a year now" } else { "Trading fees, about ${apr_text(info.fee_apr)} a year now" }, "", false)) }
+    if found.gauge_alive { facts.push(fact("Earns", if stake { "AERO${rate_text(info.apr)} at today's rate" } else { "Trading fees${rate_text(info.fee_apr)} at today's rate" }, "", false)) }
     finish_deposit(c, quote, info, facts, slippage, stake, ["pool: ${terminal_text(found.symbol)}", "pool address: $lp"])?
 }
 
@@ -542,15 +542,16 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
                 else { .Some(Execution.new(t.chain, Address.parse(p.text("wallet") ?? "")?, result.transactions)?) }
             let facts = review_facts(action, result.json, p.num("slippage") ?? 0.01)
             for l in result.summary {
-                // Lines of staking plans say all there is to say. Of the others, only a warning isn't in the facts.
                 let at: Option<u64> = (try l.find(": ")).ok()
                 let .Some(i) = at else { continue }
                 let name = cut(l, 0, i).trim().clone()
                 let value = cut(l, i + 2, l.len())
-                if name == "warning" { facts.push(fact("Warning", value, "", true)) }
-                else if action is .Allocate { facts.push(if name == "stake" { fact("Stake", value, "", false) } else if name == "note" { fact("", value, "", false) } else { fact("Point $name at", value, "", true) }) }
-                else if name == "stake" && action is .AddToStake | .ExtendStake | .Unlock | .ClaimRewards { facts.push(fact("Stake", value, "", false)) }
-                else if name == "receive" && action is .Unlock { facts.push(fact("You receive", value, "", true)) }
+                // These actions have facts of their own, and only lack what's unusual about this one.
+                let told = action is .Swap | .Deposit | .Withdraw | .StockBuy | .StockSell | .IndexRebalance
+                if told && !(name == "warning" || action is .Withdraw && (name == "note" || name == "unstakes first" || name == "unwrap native")) { continue }
+                if name.ends_with(" asset") || (name == "position" && value == "0") { continue }
+                let note = if name != "for" { "" } else if value == "permanent" { "you can never take it back" } else { "you can't take it back earlier" }
+                facts.push(fact(if name.ends_with("%") { "Point $name at" } else { plan_label(action, name) }, value, note, is_key_line(action, name) || name == "warning" || name.ends_with("%")))
             }
             .Ran(ActionView { json: result.json, facts, summary: result.summary, plan })
         }
