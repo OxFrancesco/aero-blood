@@ -18,7 +18,7 @@ priv fn owned_app() -> App {
     a
 }
 
-priv fn answer(id: u64, generation: u64, move x: Loaded) -> Message { Message { worker: 0, id, generation, saved_ms: 0, last: true, answer: move x } }
+priv fn answer(id: u64, generation: u64, move x: Loaded) -> Message { Message { worker: 0, id, generation, wallet: OWNER, saved_ms: 0, last: true, answer: move x } }
 
 /// A form that shows a swap plan of `count` transactions.
 priv fn plan_app(count: u64) -> App needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
@@ -102,7 +102,7 @@ test "leaving a slow request drops its answer" {
         a.screens[1].stage = .Running
         a.screens[1].task = 9
         a.press(.Escape)
-        assert(a.stop == 9 && a.screens[1].stage is .Edit)
+        assert(a.stopped == [9u64] && a.screens[1].stage is .Edit)
         a.receive(answer(9, a.generation, .Ran(ActionView { json: "{}", lines: ["late"], header: false, summary: [], plan: .None })))
         assert(a.screens[1].stage is .Edit)
     }
@@ -164,13 +164,17 @@ test "secrets never show, and a mistyped passphrase saves nothing" {
 
 test "every screen fits its window" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        for size in [(80u64, 24u64), (60u64, 16u64), (140u64, 45u64), (30u64, 8u64)] {
+        for size in [(80u64, 24u64), (60u64, 16u64), (140u64, 45u64), (40u64, 12u64), (30u64, 8u64)] {
             for name in ["home", "pools", "positions", "epochs", "stocks", "indices", "analytics", "wallet", "deposit", "swap"] {
                 let a = owned_app()
                 a.pools.items = [PoolRow { lp: OWNER, symbol: "CL1-日本語\u{202e}/USDC", kind: "cl-1", is_cl: true, tvl: 5.0e9, gauge: true }]
                 a.pools.loaded = true
                 a.onchain = .Some(build_onchain([], [], .None))
+                a.epochs = Feed<EpochRow> { items: [EpochRow { lp: OWNER, symbol: "vAMM-A/B", is_cl: false, votes: 5.0, emissions: 1.0, fees: 2.0, incentives: 3.0 }], loaded: true, live_ms: a.now }
+                a.positions = Feed<PositionRow> { items: [PositionRow { lp: OWNER, id: "12345678901", symbol: "vAMM-A/B", is_cl: false, amount0: 5.0e12, amount1: 1.0, staked: true, earned: 3.0 }], loaded: true, live_ms: a.now }
+                a.dune = .Some(Dune { rivals: [Rival { name: "Aerodrome", volume: 5.0e8 }, Rival { name: "Uniswap", volume: 4.0e8 }] })
                 a.go(name)
+                if name == "analytics" { for _ in 0..4 { let _ = screen_text(mut a, size.0, size.1); a.press(.Right) } }
                 let text = screen_text(mut a, size.0, size.1)
                 for l in text.lines() { assert(text_cols(l) == size.0) }
                 if name == "pools" && size.0 >= 80 { assert(text.contains("日本語") && text.contains("\\u202e")) }
@@ -206,5 +210,18 @@ test "the selected row is readable on every list" {
                 assert style.bg == terminal.hex_color(C_PRIMARY) && style.fg == terminal.hex_color(C_PAGE)
             }
         }
+    }
+}
+
+test "another wallet never sees the last one's positions" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = owned_app()
+        a.want(.Positions, true, false)
+        let task = a.last_task
+        // The stored wallets are gone, so the next look at them finds none.
+        assert(a.refresh_wallet())
+        assert((for q in a.queue { if q.2.job is .Load { list: .Positions, .. } { break false } } else { true }))
+        a.receive(answer(task, a.generation, .Positions([PositionRow { lp: OWNER, id: "1", symbol: "vAMM-A/B", is_cl: false, amount0: 1.0, amount1: 1.0, staked: false, earned: 0.0 }])))
+        assert(a.positions.items.is_empty())
     }
 }

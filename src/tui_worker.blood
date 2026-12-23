@@ -51,15 +51,17 @@ pub enum Loaded {
 }
 
 /// `saved_ms` is set when the answer came from disk. Every task ends with one `last` message.
-pub struct Message { pub worker: u64, pub id: u64, pub generation: u64, pub saved_ms: u64, pub last: bool, pub answer: Loaded }
+pub struct Message { pub worker: u64, pub id: u64, pub generation: u64, pub wallet: str, pub saved_ms: u64, pub last: bool, pub answer: Loaded }
 
 /// State the drawing thread and the workers share.
 pub struct Meter {
     pub reads: u64 = 0
-    /// Chain reads of this task stop.
-    pub stopped: u64 = 0
+    /// Tasks that were given up. Their chain reads and waits stop.
+    pub stopped: Vec<u64> = []
     /// Chain reads of tasks from before this generation stop.
     pub generation: u64 = 0
+    /// The person is leaving. Everything that waits stops, so locks and wallet connections are released.
+    pub quit: bool = false
     /// Progress lines of the running broadcast.
     pub log: Vec<str> = []
 }
@@ -67,7 +69,7 @@ pub struct Meter {
 /// Counts chain reads for the spinner, and refuses those of a task that was given up.
 pub layer Rpc.Metered(move meter: std.sync.Shared<std.sync.Mutex<Meter>>, id: u64, generation: u64): Rpc needs { Rpc } {
     fn send(url: str, bodies: [str], max_in_flight: u64, timeout_ms: u64) -> Vec<Reply> {
-        let stopped = std.sync.Shared.with_mutex(meter) { mut m => m.stopped == id || generation < m.generation }
+        let stopped = std.sync.Shared.with_mutex(meter) { mut m => m.stopped.contains(id) || generation < m.generation }
         if stopped {
             let out: Vec<Reply> = []
             for _ in bodies { out.push(.Failed { code: .ReadFailed, retryable: false, revert: false, retry_after_ms: 0, detail: "stopped" }) }
@@ -91,9 +93,10 @@ pub layer std.sys.Stdio.ToMeter(move meter: std.sync.Shared<std.sync.Mutex<Meter
     fn is_tty(_fd: i32) -> bool { false }
 }
 
-/// Giving up on a task on the screen ends its wait for a wallet.
-pub layer Stop.FromMeter(move meter: std.sync.Shared<std.sync.Mutex<Meter>>, id: u64): Stop {
-    fn requested() -> bool { std.sync.Shared.with_mutex(meter) { mut m => m.stopped == id } }
+/// Giving up on a task on the screen ends its waits, and so does leaving its chain. A broadcast only
+/// ends when it finishes: `lasting` tasks ignore the chain.
+pub layer Stop.FromMeter(move meter: std.sync.Shared<std.sync.Mutex<Meter>>, id: u64, generation: u64, lasting: bool): Stop {
+    fn requested() -> bool { std.sync.Shared.with_mutex(meter) { mut m => m.quit || m.stopped.contains(id) || (!lasting && generation < m.generation) } }
 }
 
 /// Workers never prompt, and the real terminal belongs to the drawing thread.
@@ -160,14 +163,20 @@ priv fn read_tokens(json: str) -> Vec<Token> fails { std.json.Bad, Error } {
     out
 }
 
+/// Whether the environment sets `SUGAR_<name>`, for this chain or for all.
+priv fn is_set(name: str, chain: u64) -> bool needs { std.sys.Env } {
+    let own = std.sys.Env.var("SUGAR_${name}_$chain") ?? ""
+    let all = std.sys.Env.var("SUGAR_$name") ?? ""
+    !own.is_empty() || !all.is_empty()
+}
+
 /// Chain settings with the TUI's own limits, unless the environment sets them.
 priv fn tuned_client(chain: u64) -> Client needs { std.sys.Env } fails { Error } {
     let s = get_chain_settings(chain)?
-    if std.sys.Env.var("SUGAR_QUOTE_MAX_PATHS").is_none() { s.quote_max_paths = 128.0 }
-    if std.sys.Env.var("SUGAR_QUOTE_BATCH_SIZE").is_none() { s.quote_batch_size = 32.0 }
-    if std.sys.Env.var("SUGAR_PRICING_CACHE_TIMEOUT_SECONDS").is_none() { s.pricing_cache_seconds = 30.0 }
-    let own_rpc = std.sys.Env.var("SUGAR_RPC_URI").is_some() || std.sys.Env.var("SUGAR_RPC_URI_$chain").is_some()
-    if own_rpc && std.sys.Env.var("SUGAR_REQUEST_CONCURRENCY").is_none() { s.request_concurrency = 16.0 }
+    if !is_set("QUOTE_MAX_PATHS", chain) { s.quote_max_paths = 128.0 }
+    if !is_set("QUOTE_BATCH_SIZE", chain) { s.quote_batch_size = 32.0 }
+    if !is_set("PRICING_CACHE_TIMEOUT_SECONDS", chain) { s.pricing_cache_seconds = 30.0 }
+    if is_set("RPC_URI", chain) && !is_set("THREADING_MAX_WORKERS", chain) { s.request_concurrency = 16.0 }
     Client.with_settings(move s, .None)
 }
 
@@ -225,7 +234,7 @@ priv fn dune_get(path: str, key: str) -> http.ClientRequest fails { Error } {
 }
 
 /// Runs both queries on Dune and waits for them, for at most 45 seconds.
-priv fn run_sql(key: str) -> (Vec<u8>, Vec<u8>) needs { http.Client, std.sys.Clock } fails { Error } {
+priv fn run_sql(key: str) -> (Vec<u8>, Vec<u8>) needs { http.Client, Stop, std.sys.Clock } fails { Error } {
     let starts: Vec<http.ClientRequest> = []
     for sql in [SHARE_SQL, WEEKLY_SQL] {
         let request = limited(http.ClientRequest.post("https://api.dune.com/api/v1/sql/execute"), 20_000)
@@ -241,7 +250,8 @@ priv fn run_sql(key: str) -> (Vec<u8>, Vec<u8>) needs { http.Client, std.sys.Clo
     let settled: Vec<bool> = [ids[0].is_empty(), ids[1].is_empty()]
     let deadline = std.sys.Clock.now() + 45_000_000_000
     while !(settled[0] && settled[1]) && std.sys.Clock.now() < deadline {
-        std.sys.Clock.sleep(std.time.millis(1500))
+        pause(1500)
+        if Stop.requested() { fail bad("stopped") }
         for i in 0..2 {
             if settled[i] { continue }
             let bodies = fetch([dune_get("execution/${ids[i]}/results?limit=50", key)?], "Dune")?
@@ -256,7 +266,7 @@ priv fn run_sql(key: str) -> (Vec<u8>, Vec<u8>) needs { http.Client, std.sys.Clo
     (done.pop() ?? [], weekly)
 }
 
-priv fn load_dune(chain: u64) -> Option<Dune> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn load_dune(chain: u64) -> Option<Dune> needs { http.Client, Stop, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Error } {
     if chain != 8453 { return .None }
     let .Some(key) = dune_key() else { fail bad("Set DUNE_API_KEY to load Dune Analytics") }
     let voters: Result<Vec<Vec<u8>>, Error> = try fetch([dune_get("query/7907454/results?limit=80&filters=is_partial%20%3D%20false&sort_by=e%20desc", key)?], "Dune")
@@ -311,7 +321,7 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
         }
         .Saved(list) => {
             if read_saved(list_key(list, t.chain, t.wallet)) is .Some(s) {
-                let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: s.saved_ms, last: false, answer: list_answer(list, s.data)? })
+                let _ = out.send(Message { worker, id: t.id, generation: t.generation, wallet: t.wallet.clone(), saved_ms: s.saved_ms, last: false, answer: list_answer(list, s.data)? })
             }
             .Nothing
         }
@@ -331,7 +341,7 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
             if saved {
                 if read_saved(key) is .Some(s) {
                     let tokens: Option<Vec<Token>> = try { read_tokens(s.data)? }
-                    if tokens is .Some(list) { let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: s.saved_ms, last: false, answer: .Tokens(dedupe_tokens(list)) }) }
+                    if tokens is .Some(list) { let _ = out.send(Message { worker, id: t.id, generation: t.generation, wallet: t.wallet.clone(), saved_ms: s.saved_ms, last: false, answer: .Tokens(dedupe_tokens(list)) }) }
                 }
                 return .Nothing
             }
@@ -352,15 +362,14 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
         .Send { plan, passphrase } => { let mine = plan.clone(); .Sent(broadcast(mut c, mut mine, passphrase)?) }
         .Seal { phrase, passphrase, address } => {
             let record = seal_wallet(phrase, passphrase, address)?
-            private_dir(wallet_dir())?
-            write_private(wallet_file("wallet.enc"), base64(std.bytes.of_str(record)), true)?
+            save_wallet_file("wallet.enc", base64(std.bytes.of_str(record)))?
             .Sealed(address)
         }
         .Onchain { fresh } => {
             let key = "aero_onchain:${t.chain}"
             if saved_answer(key, 0) is .Some(s) {
                 let old: Option<Onchain> = try { std.json.decode<Onchain>(s.0)? }
-                if old is .Some(o) { let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: s.1, last: false, answer: .Onchain(o.clone()) }) }
+                if old is .Some(o) { let _ = out.send(Message { worker, id: t.id, generation: t.generation, wallet: t.wallet.clone(), saved_ms: s.1, last: false, answer: .Onchain(o.clone()) }) }
             }
             if fresh { c.invalidate() }
             let pools = c.get_pools()?
@@ -377,7 +386,7 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
                 let old: Option<Llama> = try { std.json.decode<Llama>(s.0)? }
                 if old is .Some(o) {
                     if s.2 && !fresh { return .Llama(.Some(o.clone())) }
-                    let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: s.1, last: false, answer: .Llama(.Some(o.clone())) })
+                    let _ = out.send(Message { worker, id: t.id, generation: t.generation, wallet: t.wallet.clone(), saved_ms: s.1, last: false, answer: .Llama(.Some(o.clone())) })
                 }
             }
             let report = load_llama(t.chain)?
@@ -390,7 +399,7 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
                 let old: Option<Dune> = try { std.json.decode<Dune>(s.0)? }
                 if old is .Some(o) {
                     if s.2 && !fresh { return .Dune(.Some(o.clone())) }
-                    let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: s.1, last: false, answer: .Dune(.Some(o.clone())) })
+                    let _ = out.send(Message { worker, id: t.id, generation: t.generation, wallet: t.wallet.clone(), saved_ms: s.1, last: false, answer: .Dune(.Some(o.clone())) })
                 }
             }
             let report = load_dune(t.chain)?
@@ -411,10 +420,10 @@ pub fn run_worker(worker: u64, tasks: std.sync.Channel<Task>, out: std.sync.Chan
             let same = if kept is .Some(old) { old.settings.chain_id == t.chain } else { false }
             let c = if same { std.mem.take(mut kept) ?? tuned_client(t.chain)? } else { tuned_client(t.chain)? }
             c.account = if t.wallet.is_empty() { .None } else { .Some(Address.parse(t.wallet)?) }
-            let result: Result<Loaded, Error> = provide { Rpc.Metered(meter.share(), t.id, t.generation), std.sys.Stdio.ToMeter(meter.share()), Stop.FromMeter(meter.share(), t.id), std.sys.Tty.Refused } { try work(mut c, t, out, worker) }
+            let result: Result<Loaded, Error> = provide { Rpc.Metered(meter.share(), t.id, if t.job is .Send { .. } { std.u64.MAX } else { t.generation }), std.sys.Stdio.ToMeter(meter.share()), Stop.FromMeter(meter.share(), t.id, t.generation, t.job is .Send { .. } | .Connect { .. } | .Disconnect), std.sys.Tty.Refused } { try work(mut c, t, out, worker) }
             kept = .Some(move c)
             match move result { .Ok(a) => a, .Err(e) => .Failed(hide_urls(e.message)) }
         } catch { Error { message, .. } => .Failed(message) }
-        let _ = out.send(Message { worker, id: t.id, generation: t.generation, saved_ms: 0, last: true, answer: move answer })
+        let _ = out.send(Message { worker, id: t.id, generation: t.generation, wallet: t.wallet.clone(), saved_ms: 0, last: true, answer: move answer })
     }
 }

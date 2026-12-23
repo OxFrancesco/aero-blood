@@ -64,11 +64,14 @@ priv fn App.list_page<T>(a: App, title: str, f: Feed<T>, header: str, empty: str
     p
 }
 
+/// `a - b`, but never less than `least`.
+priv fn less(a: u64, b: u64, least: u64) -> u64 { if a > b + least { a - b } else { least } }
+
 priv fn pick_row(move l: Line, on: bool) -> Line { if on { l.selected() } else { l } }
 
 priv fn App.pools_page(a: App, width: u64) -> Page {
-    let name = std.num.min(width - 42, 40)
-    let bar_width = std.num.min(width - name - 34, 24)
+    let name = std.num.min(less(width, 42, 12), 40)
+    let bar_width = std.num.min(less(width, name + 34, 1), 24)
     let p = a.list_page<PoolRow>("Pools", a.pools, "${fit("POOL", name)} ${fit("TYPE", 9)} ${fit("TVL", 10)} GAUGE", "No pools on this chain")
     if p.follow.is_none() { return p }
     p.keys.push(("ctrl+n", "new pool"))
@@ -94,7 +97,7 @@ priv fn App.pools_page(a: App, width: u64) -> Page {
 priv fn near(i: u64, cursor: u64) -> bool { i + 600 > cursor && i < cursor + 600 }
 
 priv fn App.positions_page(a: App, width: u64) -> Page {
-    let name = std.num.min(width - 48, 40)
+    let name = std.num.min(less(width, 48, 12), 40)
     if a.wallet.is_none() {
         let p = Page { title: "Positions", keys: [("ctrl+k", "commands"), ("esc", "back")] }
         p.body.push(row("Connect a wallet to see positions.", C_WARNING))
@@ -129,7 +132,7 @@ const VOTING_MOVED: str = "Voting moved to the new Aero contracts in October 202
 const SHARE_COLORS: [u32; 6] = [0x7fd88f, 0x4f8ef7, 0x56b6c2, 0x9d7cd8, 0xf5a742, 0xe06c9a]
 
 priv fn App.epochs_page(a: App, width: u64) -> Page {
-    let name = std.num.min(width - 46, 40)
+    let name = std.num.min(less(width, 46, 12), 40)
     let p = a.list_page<EpochRow>("Epochs", a.epochs, "${fit("POOL", name)} ${fit("VOTES", 10)} ${fit("EMISSIONS", 10)} ${fit("FEES", 9)} INCENTIVES", "No epochs. $VOTING_MOVED")
     if p.follow.is_none() { return p }
     let s: view Screen = a.screens[a.top()]
@@ -421,7 +424,7 @@ priv fn App.fields_page(a: App, s: Screen, spec: ActionSpec, mut p: Page, width:
             help = f.description.replace("(raw units, or human units with --use-decimals)", "(turn Human units off to type the token's smallest units)")
             if f.kind is .Token || !(f.picker is .None) { keys.push(("enter", "choose from a list")) }
             else if f.kind is .Boolean || !f.choices.is_empty() { keys.push(("←→", "change")) }
-            else { keys.push(("enter", if k + 1 == rows.len() { "submit" } else { "accept" })) }
+            else { keys.push(("enter", if k + 1 == rows.len() || rows[k + 1] == s.params.len() { "submit" } else { "accept" })) }
         }
         p.body.push(l)
     }
@@ -718,7 +721,7 @@ priv fn App.trade_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
         map.push(l)
     }
     let source = a.volume_weeks()
-    let columns: Vec<Line> = if source.0.is_empty() { waiting(a.dune_busy || a.llama_busy, a.llama_error) } else { column_chart(volumes(source.0), w - 4, 9, C_PRIMARY) }
+    let columns: Vec<Line> = if source.0.is_empty() { waiting(a.dune_busy || a.llama_busy, if a.llama_error.is_empty() { a.dune_error } else { a.llama_error }) } else { column_chart(volumes(source.0), w - 4, 9, C_PRIMARY) }
     if !source.0.is_empty() { columns.push(week_axis(source.0, w - 4)) }
     put_pair(mut out, panel("TVL against turnover", "on-chain", S_SUGAR, map, w), panel("Weekly volume", source.1, source.2, columns, w), wide, width)
     out
@@ -739,7 +742,7 @@ priv fn App.token_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
         locks.push(row(if v.votes > 0.0 && revenue > 1_000.0 { "10,000 votes earn ${format_usd(revenue / v.votes * 520_000.0)} a year at this epoch's rate" } else { "No voter income this epoch" }, C_MUTED))
     } else { locks = if a.onchain.is_some() { [row("No veNFT contracts on this chain", C_MUTED)] } else { waiting(a.onchain_busy, a.onchain_error) } }
     let value: Vec<Line> = []
-    let mcap: Option<f64> = if a.llama is .Some(l) { if l.mcap.is_some() { l.mcap } else if ve is .Some(v) { .Some(v.supply * v.price) } else { .None } } else { .None }
+    let mcap: Option<f64> = if a.llama is .Some(l) { if l.mcap.is_some() { l.mcap } else if ve is .Some(v) { if v.price > 0.0 && v.supply > 0.0 { .Some(v.supply * v.price) } else { .None } } else { .None } } else { .None }
     if a.llama is .Some(l) {
         value.push(row("market cap    ${money(mcap)}", C_TEXT))
         value.push(row("fees 24h      ${money(l.fees_24h)}", C_TEXT))
@@ -761,7 +764,7 @@ priv fn App.arena_tab(a: App, width: u64) -> Vec<Line> {
             let own = std.text.lower(d.rivals[i].name).contains("aerodrome")
             let l = Line.new()
             l.add("${fit(d.rivals[i].name, 18)} ${fit(format_usd(d.rivals[i].volume), 12)} ${fit(format_percent(d.rivals[i].volume / std.num.max(total, 1.0)), 7)} ", if own { C_PRIMARY } else { C_TEXT })
-            l.spans.push(bar(d.rivals[i].volume, d.rivals[0].volume, std.num.clamp(width - 46, 4, 40), if own { C_SUCCESS } else { C_MUTED }, i))
+            l.spans.push(bar(d.rivals[i].volume, d.rivals[0].volume, std.num.min(less(width, 46, 4), 40), if own { C_SUCCESS } else { C_MUTED }, i))
             body.push(l)
         }
     }
@@ -856,6 +859,12 @@ pub fn App.draw(mut a: App, mut g: terminal.Grid) {
         a.screens[at].scroll = scroll
         // Free scrolling belongs to the pages without a cursor.
         if p.follow is .Some(line) { scroll = if line < room { 0 } else { std.num.min(line + 1 - room, past) } }
+        if a.screens[at].tracking && a.screens[at].route is .Analytics {
+            // The chosen row of a table is two lines below its panel's top.
+            let line = a.screens[at].cursor + 2
+            if line < scroll + 2 { scroll = line - 2 } else if line >= scroll + room { scroll = std.num.min(line + 1 - room, past) }
+            a.screens[at].scroll = scroll
+        }
         paint_all(mut g, 2, y, width, room, p.body, scroll, C_PAGE)
         if past > 0 {
             let size = std.num.max(room * room / p.body.len(), 1)

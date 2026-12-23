@@ -243,7 +243,7 @@ priv fn validate_param(spec: Param, v: Value) fails { Error } {
         .Number | .Integer => {
             let .Num(x) = v else { fail bad("$name must be a finite number") }
             if !x.is_finite() { fail bad("$name must be a finite number") }
-            if spec.kind is .Integer && std.f64.floor(x) != x { fail bad("$name must be an integer") }
+            if spec.kind is .Integer && (std.f64.floor(x) != x || x > 9007199254740991.0 || x < -9007199254740991.0) { fail bad("$name must be an integer") }
         }
         .Choice => { let ok = if v is .Text(s) { spec.choices.contains(s) } else { false }; if !ok { fail bad("$name must be ${format_choices(spec.choices)}") } }
         .DecimalString => {

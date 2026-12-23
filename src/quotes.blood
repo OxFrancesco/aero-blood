@@ -40,7 +40,9 @@ pub fn future_timestamp(minutes: f64) -> u64 needs { std.sys.Clock } fails { Err
 pub fn price_to_tick(price: f64, decimals0: u64, decimals1: u64) -> i64 fails { Error } {
     if !price.is_finite() || price <= 0.0 { fail bad("price must be positive") }
     let shift = decimals1.to_f64() - decimals0.to_f64()
-    std.f64.floor(std.f64.ln(price * js_pow(10.0, shift)) / std.f64.ln(1.0001)).to_i64()
+    let tick = std.f64.floor(std.f64.ln(price * js_pow(10.0, shift)) / std.f64.ln(1.0001))
+    // Far outside every pool's range, but still a number the next steps can clamp.
+    std.num.clamp(tick, -9.0e15, 9.0e15).to_i64()
 }
 
 pub fn tick_to_price(tick: i64, decimals0: u64, decimals1: u64) -> f64 {
@@ -54,8 +56,8 @@ pub fn nearest_tick(tick: i64, spacing: i64) -> i64 fails { Error } {
     let floor = std.f64.floor(scaled)
     let low = floor.to_i64()
     let nearest = if scaled - floor == 0.5 { if low % 2 == 0 { low } else { low + 1 } } else { js_round(scaled).to_i64() }
-    let rounded = nearest * spacing
     let most = MAX_ABS_TICK / spacing * spacing
+    let rounded = std.num.clamp(nearest, 0 - MAX_ABS_TICK, MAX_ABS_TICK) * spacing
     std.num.max(0 - most, std.num.min(most, rounded))
 }
 
@@ -71,7 +73,10 @@ priv fn f64_to_u256(x: f64) -> uint.U256 {
 pub fn sqrt_ratio_from_price(price: f64, decimals0: u64, decimals1: u64) -> uint.U256 fails { Error } {
     let adjusted = price * js_pow(10.0, decimals1.to_f64() - decimals0.to_f64())
     if !adjusted.is_finite() || adjusted <= 0.0 { fail bad("price is outside the supported numeric range") }
-    f64_to_u256(std.f64.floor(std.f64.sqrt(adjusted) * 79228162514264337593543950336.0))
+    let ratio = std.f64.floor(std.f64.sqrt(adjusted) * 79228162514264337593543950336.0)
+    // Pools store it in 160 bits.
+    if ratio >= 1461501637330902918203684832716283019655932542976.0 { fail bad("price is outside the supported numeric range") }
+    f64_to_u256(ratio)
 }
 
 /// Packs a route for the quoter, or for the router when `for_swap` is set. Basic pools use a

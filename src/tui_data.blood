@@ -385,17 +385,18 @@ pub fn parse_llama(fees: [u8], volume: [u8], protocol: [u8], now_s: u64) -> Llam
     out.fees_30d = f.opt_f64("total30d")?
     if f.get_field("totalDataChart")? is .Some(chart) {
         while chart.next_elem()? is .Some(p) {
-            if week_at(out.weeks, p.index(0)?.as_u64()?) is .Some(i) { out.weeks[i].fees = out.weeks[i].fees + p.index(1)?.as_f64()? }
+            if week_at(out.weeks, point_time(p)?) is .Some(i) { out.weeks[i].fees = out.weeks[i].fees + point_value(p)? }
         }
     }
     if f.get_field("totalDataChartBreakdown")? is .Some(chart) {
         while chart.next_elem()? is .Some(p) {
-            let .Some(i) = week_at(out.weeks, p.index(0)?.as_u64()?) else { continue }
+            let .Some(i) = week_at(out.weeks, point_time(p)?) else { continue }
             let chains = p.index(1)?
             while chains.next_field()? is .Some(chain) {
                 let parts = chain.value
                 while parts.next_field()? is .Some(part) {
-                    let x = part.value.as_f64()?
+                    let known: Option<f64> = try { part.value.as_f64()? }
+                    let .Some(x) = known else { continue }
                     if std.text.lower(std.text.from_utf8_lossy(part.key_raw)).contains("slipstream") { out.weeks[i].cl_fees = out.weeks[i].cl_fees + x } else { out.weeks[i].basic_fees = out.weeks[i].basic_fees + x }
                 }
             }
@@ -405,7 +406,7 @@ pub fn parse_llama(fees: [u8], volume: [u8], protocol: [u8], now_s: u64) -> Llam
     out.volume_24h = v.opt_f64("total24h")?
     if v.get_field("totalDataChart")? is .Some(chart) {
         while chart.next_elem()? is .Some(p) {
-            if week_at(out.weeks, p.index(0)?.as_u64()?) is .Some(i) { out.weeks[i].volume = out.weeks[i].volume + p.index(1)?.as_f64()? }
+            if week_at(out.weeks, point_time(p)?) is .Some(i) { out.weeks[i].volume = out.weeks[i].volume + point_value(p)? }
         }
     }
     let t = std.json.Cursor.new(protocol)
@@ -418,6 +419,23 @@ pub fn parse_llama(fees: [u8], volume: [u8], protocol: [u8], now_s: u64) -> Llam
 
 /// The rows of a Dune result, or the error it reports.
 priv fn dune_rows(body: [u8]) -> std.json.Cursor fails { std.json.Bad } { std.json.Cursor.new(body).field("result")?.field("rows")? }
+
+priv fn voter_name(r: std.json.Cursor) -> str fails { std.json.Bad } {
+    let name = r.opt_str("display_name")? ?? ""
+    if name.trim().is_empty() { r.str_or("wallet", "unknown")? } else { name }
+}
+
+/// When a chart point is, in seconds. Some come with a decimal part.
+priv fn point_time(p: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let x = p.index(0)?.as_f64()?
+    if x > 0.0 { x.to_u64() } else { 0 }
+}
+
+/// A chart point's value. Gaps count as zero.
+priv fn point_value(p: std.json.Cursor) -> f64 fails { std.json.Bad } {
+    let known: Option<f64> = try { p.index(1)?.as_f64()? }
+    known ?? 0.0
+}
 
 pub fn parse_dune(share: [u8], weekly: [u8], voters: [u8], now_s: u64) -> Dune fails { std.json.Bad } {
     let out = Dune { weeks: empty_weeks(now_s) }
@@ -440,7 +458,7 @@ pub fn parse_dune(share: [u8], weekly: [u8], voters: [u8], now_s: u64) -> Dune f
             let votes = r.opt_f64("veaero")? ?? 0.0
             if votes < 100.0 || epoch < latest { continue }
             if epoch > latest { latest = epoch; out.voters.clear() }
-            out.voters.push(Voter { name: r.opt_str("display_name")? ?? r.str_or("wallet", "unknown")?, rpv: (r.opt_f64("rpv")? ?? 0.0) * 10_000.0, votes })
+            out.voters.push(Voter { name: voter_name(r)?, rpv: (r.opt_f64("rpv")? ?? 0.0) * 10_000.0, votes })
         }
         out.voters.sort_by { a, b => descending(a.rpv, b.rpv) }
     }

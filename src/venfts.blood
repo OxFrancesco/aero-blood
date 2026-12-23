@@ -67,7 +67,8 @@ pub fn Client.get_ve_nft_rewards(mut c: Client, id: uint.U256, pool: Option<Addr
     if limit == 0 || limit > 9_007_199_254_740_991 { fail bad("Invalid RewardsSugar page limit") }
     // Each page covers `limit` pools and lists only the ones that owe this veNFT something, so an
     // empty page says nothing about the pools after it.
-    let pages = paginate(mut c, "rewards", sugar, limit, { size, offset =>
+    let size = std.num.min(limit, js_round(std.num.clamp(c.settings.pool_page_max, 1.0, 1.0e9)).to_u64())
+    let pages = paginate(mut c, "rewards", sugar, size, { size, offset =>
         calldata("rewards(uint256,uint256,uint256)", [n(size), n(offset), .U(id)])
     })?
     for data in pages { decode_ve_rewards(data, mut out)? }

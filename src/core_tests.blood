@@ -98,3 +98,10 @@ test "JSON text matches JSON.stringify with two spaces" {
     j.end_obj()
     assert j.text() == "{\n  \"a\": \"x\\\"\\n\\u0001\",\n  \"b\": [],\n  \"c\": [\n    1,\n    {\n      \"d\": null\n    }\n  ]\n}"
 }
+
+test "prices beyond any pool fail or clamp instead of trapping" {
+    assert nearest_tick(price_to_tick(1e300, 6, 18)?, 100)? == 887200
+    assert nearest_tick(price_to_tick(1e-300, 18, 6)?, 100)? == -887200
+    let far: Option<uint.U256> = try { sqrt_ratio_from_price(1e200, 18, 18)? }
+    assert far.is_none()
+}

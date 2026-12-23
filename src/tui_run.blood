@@ -63,7 +63,7 @@ priv fn pump(mut h: terminal.Host, mut a: App, one: std.sync.Channel<Task>, two:
         let working = (for x in a.idle { if !x { break true } } else { false })
         let log: Vec<str> = []
         let reads = std.sync.Shared.with_mutex(meter) { mut m =>
-            m.stopped = a.stop
+            m.stopped = a.stopped.clone()
             m.generation = a.generation
             for l in m.log { log.push(l.clone()) }
             m.log.clear()
@@ -106,9 +106,9 @@ priv fn pump(mut h: terminal.Host, mut a: App, one: std.sync.Channel<Task>, two:
 
 /// Puts a broadcast's progress lines on the form that sent it.
 pub fn App.log_lines(mut a: App, lines: [str]) {
-    // The browser link and the pairing code have to be readable. Elsewhere an address could carry an RPC key.
+    // The browser link and the pairing code have to be readable. Other addresses could carry an RPC key.
     if a.connecting > 0 { for l in lines { a.connect_log.push(l.clone()) }; return }
-    for i in 0..a.screens.len() { if a.screens[i].stage is .Sending { for l in lines { a.screens[i].log.push(hide_urls(l)) } } }
+    for i in 0..a.screens.len() { if a.screens[i].stage is .Sending { for l in lines { a.screens[i].log.push(if l.contains("http://127.0.0.1:") { l.clone() } else { hide_urls(l) }) } } }
 }
 
 /// Whether the screen shows a time that changes by itself.
@@ -135,7 +135,17 @@ pub fn run_tui() -> u8
         let a = App {}
         let working = pump(mut h, mut a, one, two, three, answers, meter)
         let code = terminal.Host.close(move h)
-        // A network call can take many seconds to give up, and nobody waits for its answer now.
+        std.sync.Shared.with_mutex(meter) { mut m => m.quit = true }
+        // A broadcast, a pairing or a wallet file being written holds a lock or a connection. It gets
+        // time to let go, because a lock left behind blocks the wallet.
+        if a.holds_wallet() {
+            std.sys.Stdio.eprintln("Finishing the wallet's work...")
+            let until = std.perf.now_ns() + 40_000_000_000
+            while !a.idle[0] && std.perf.now_ns() < until {
+                if answers.recv_timeout(200_000_000) is .Ok(m) { if m.last && m.worker == 0 { a.idle[0] = true } }
+            }
+        }
+        // A read can take many seconds to give up, and nobody waits for its answer now.
         if working { std.os.exit(code.to_u8()) }
         one.close()
         two.close()
@@ -152,3 +162,6 @@ pub fn run_tui() -> u8
     std.sync.Shared.release_mutex(move meter)
     status.to_u8()
 }
+
+/// Whether the first worker is doing something with a wallet that must not be cut off.
+pub fn App.holds_wallet(a: App) -> bool { !a.idle[0] && (a.busy || a.sealing || a.connecting > 0) }

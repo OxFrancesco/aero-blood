@@ -45,6 +45,7 @@ pub fn Client.invalidate(mut c: Client) {
     c.pools = .None
     c.rates = Map.new()
     c.pool_count = .None
+    c.loaded_ns = 0
 }
 
 pub fn Client.signer(c: Client) -> Address fails { Error } {
@@ -57,7 +58,6 @@ priv fn expire(mut c: Client) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if c.loaded_ns != 0 && now > c.loaded_ns + CACHE_TTL_NS {
         c.invalidate()
-        c.loaded_ns = 0
     }
     if c.loaded_ns == 0 { c.loaded_ns = now }
 }
@@ -139,6 +139,7 @@ pub fn Client.get_pool_count(mut c: Client) -> u64 needs { Rpc, std.sys.Clock } 
 }
 
 priv fn pool_count_within(mut c: Client, mut deadline: Deadline) -> u64 needs { Rpc, std.sys.Clock } fails { Error } {
+    expire(mut c)
     if c.pool_count is .Some(known) { return known }
     let body = eth_call_body(c.settings.sugar, calldata("count()", []))
     let data = collect(read_batch(c.policy, c.settings.rpc_url, ["count"], [body], 1, mut deadline, false)?, ["count"])?
@@ -182,7 +183,7 @@ pub fn Client.get_all_tokens(mut c: Client, listed_only: bool) -> Vec<Token> nee
     load_tokens(mut c)?
     let out: Vec<Token> = []
     if c.tokens is .Some(all) {
-        for i in 0..all.len() { if !listed_only || i == 0 || all[i].listed { out.push(all[i].clone()) } }
+        for i in 0..all.len() { if !listed_only || all[i].native || all[i].listed { out.push(all[i].clone()) } }
     }
     out
 }
@@ -287,7 +288,7 @@ pub fn Client.get_prices(mut c: Client, tokens: [Token]) -> Vec<Price> needs { R
         let name = "getManyRatesToEthWithCustomConnectors"
         let deadline = c.policy.deadline(name)
         let results = collect(read_batch(c.policy, c.settings.rpc_url, [name.clone()], bodies, concurrency(c)?, mut deadline, false)?, [name.clone()])?
-        let ttl = js_round(c.settings.pricing_cache_seconds * 1_000_000_000.0)
+        let ttl = std.num.clamp(js_round(c.settings.pricing_cache_seconds * 1_000_000_000.0), 0.0, 1.0e18)
         let expires_ns = std.sys.Clock.now() + ttl.to_u64()
         for b in 0..results.len() {
             let rates = array_at(results[b], offset_at(results[b], 0, 0)?, 32)?

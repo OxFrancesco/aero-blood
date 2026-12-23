@@ -168,9 +168,10 @@ pub fn column_chart(values: [f64], width: u64, height: u64, color: u32) -> Vec<L
 pub fn bar(value: f64, max: f64, width: u64, color: u32, y: u64) -> Span {
     let level = if max <= 0.0 { 0.0 } else { std.num.clamp(value / max, 0.0, 1.0) }
     let out = ""
-    for x in 0..std.num.max(width, 1) {
-        let from = x.to_f64() / width.to_f64()
-        out.push(dither(x, y, std.num.clamp((level - from) * width.to_f64(), 0.0, 1.0)))
+    let w = std.num.max(width, 1)
+    for x in 0..w {
+        let from = x.to_f64() / w.to_f64()
+        out.push(dither(x, y, std.num.clamp((level - from) * w.to_f64(), 0.0, 1.0)))
     }
     Span { text: out, fg: color }
 }
@@ -235,7 +236,8 @@ pub fn heat_row(values: [f64], cell: u64, color: u32) -> Line {
 pub struct FlowStep { pub delta: f64, pub color: u32 }
 
 /// One row per step. Each bar starts where the running total was.
-pub fn waterfall(steps: [FlowStep], width: u64) -> Vec<Line> {
+pub fn waterfall(steps: [FlowStep], space: u64) -> Vec<Line> {
+    let width = std.num.max(space, 1)
     let level = 0.0
     let lo = 0.0
     let hi = 0.0

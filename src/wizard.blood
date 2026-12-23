@@ -98,7 +98,7 @@ pub fn run_wizard(tree: Command, path: [str], move typed: Vec<str>) -> Option<Ve
         say_line(command_block("Current command", words))
         if c.commands.is_empty() {
             for f in c.flags {
-                if words.contains("--${f.name}") { continue }
+                if (for w in words { if w == "--${f.name}" || w == "--no-${f.name}" || w.starts_with("--${f.name}=") { break true } } else { false }) { continue }
                 if f.kind is .Boolean {
                     if confirm("? ${flag_label(f, true)}")? { words.push("--${f.name}") }
                     continue

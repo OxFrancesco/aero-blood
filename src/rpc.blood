@@ -209,10 +209,13 @@ pub fn read_batch(policy: RpcPolicy, url: str, names: [str], bodies: [str], conc
         }
         waiting = move again
         if waiting.is_empty() { break }
-        let backoff = policy.base_delay_ms << (attempt - 1)
-        let pause = std.num.max(backoff, wait_ms)
         let after = std.sys.Clock.now()
-        if after + pause * 1_000_000 >= deadline.expires_ns { fail deadline.failure() }
+        let room_ms = if after < deadline.expires_ns { (deadline.expires_ns - after) / 1_000_000 } else { 0 }
+        // Doubling stops where it would pass any deadline, before it could overflow.
+        let backoff = policy.base_delay_ms
+        for _ in 1..attempt { if backoff > room_ms { break }; backoff *= 2 }
+        let pause = std.num.max(backoff, wait_ms)
+        if pause >= room_ms { fail deadline.failure() }
         std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
     }
     results
