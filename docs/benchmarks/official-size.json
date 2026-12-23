@@ -1,0 +1,20 @@
+{
+ "section": "size",
+ "date": "2026-12-23",
+ "data": {
+  "official": {
+   "node_modules": 36735219,
+   "files": 12538,
+   "node": 124909296
+  },
+  "our TypeScript, whole package with CLI and TUI": {
+   "node_modules": 196009743,
+   "src": 1382199,
+   "bun": 107308936
+  },
+  "Blood program with the SDK": {
+   "binary": 2420416,
+   "libsecp256k1": 1206424
+  }
+ }
+}

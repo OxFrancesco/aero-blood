@@ -1,0 +1,365 @@
+{
+ "section": "traffic",
+ "date": "2026-12-23",
+ "versions": {
+  "node": "v22.23.5",
+  "bun": "1.4.4"
+ },
+ "cores": 4,
+ "data": {
+  "list tokens": {
+   "official, Node": {
+    "http": 3,
+    "calls": 63,
+    "misses": 0,
+    "bytesIn": 163887,
+    "bytesOut": 12702993
+   },
+   "our TypeScript, Bun": {
+    "http": 111,
+    "calls": 111,
+    "misses": 0,
+    "bytesIn": 90216,
+    "bytesOut": 21297130
+   },
+   "Blood": {
+    "http": 111,
+    "calls": 111,
+    "misses": 0,
+    "bytesIn": 90104,
+    "bytesOut": 21297018
+   },
+   "Blood, saved lists": {
+    "http": 13,
+    "calls": 13,
+    "misses": 0,
+    "bytesIn": 45416,
+    "bytesOut": 30382
+   }
+  },
+  "quote 0.1 ETH to USDC": {
+   "official, Node": {
+    "http": 52,
+    "calls": 4973,
+    "misses": 0,
+    "bytesIn": 20454970,
+    "bytesOut": 32657920
+   },
+   "official parts, vetted routes, Node": {
+    "http": 9,
+    "calls": 642,
+    "misses": 0,
+    "bytesIn": 2663537,
+    "bytesOut": 16524973
+   },
+   "our TypeScript, Bun": {
+    "http": 710,
+    "calls": 710,
+    "misses": 0,
+    "bytesIn": 2493070,
+    "bytesOut": 16658626
+   },
+   "Blood": {
+    "http": 160,
+    "calls": 160,
+    "misses": 0,
+    "bytesIn": 2395712,
+    "bytesOut": 16565954
+   },
+   "Blood, every route": {
+    "http": 163,
+    "calls": 163,
+    "misses": 0,
+    "bytesIn": 2518616,
+    "bytesOut": 16674484
+   },
+   "Blood, saved lists": {
+    "http": 62,
+    "calls": 62,
+    "misses": 0,
+    "bytesIn": 2369840,
+    "bytesOut": 2339766
+   }
+  },
+  "quote 250 USDC to AERO": {
+   "official, Node": {
+    "http": 58,
+    "calls": 5547,
+    "misses": 0,
+    "bytesIn": 22813224,
+    "bytesOut": 36524338
+   },
+   "official parts, vetted routes, Node": {
+    "http": 9,
+    "calls": 618,
+    "misses": 0,
+    "bytesIn": 2565993,
+    "bytesOut": 16678613
+   },
+   "our TypeScript, Bun": {
+    "http": 710,
+    "calls": 710,
+    "misses": 0,
+    "bytesIn": 2493390,
+    "bytesOut": 16862338
+   },
+   "Blood": {
+    "http": 173,
+    "calls": 173,
+    "misses": 0,
+    "bytesIn": 2448616,
+    "bytesOut": 16771762
+   },
+   "Blood, every route": {
+    "http": 174,
+    "calls": 174,
+    "misses": 0,
+    "bytesIn": 2479600,
+    "bytesOut": 16802648
+   },
+   "Blood, saved lists": {
+    "http": 75,
+    "calls": 75,
+    "misses": 0,
+    "bytesIn": 2422744,
+    "bytesOut": 2545574
+   }
+  },
+  "quote 1000 AERO to ETH": {
+   "official, Node": {
+    "http": 73,
+    "calls": 7017,
+    "misses": 0,
+    "bytesIn": 28850719,
+    "bytesOut": 39708781
+   },
+   "official parts, vetted routes, Node": {
+    "http": 10,
+    "calls": 795,
+    "misses": 0,
+    "bytesIn": 3291653,
+    "bytesOut": 17230895
+   },
+   "our TypeScript, Bun": {
+    "http": 711,
+    "calls": 711,
+    "misses": 0,
+    "bytesIn": 2494168,
+    "bytesOut": 16880618
+   },
+   "Blood": {
+    "http": 148,
+    "calls": 148,
+    "misses": 0,
+    "bytesIn": 2344224,
+    "bytesOut": 16785848
+   },
+   "Blood, every route": {
+    "http": 189,
+    "calls": 189,
+    "misses": 0,
+    "bytesIn": 3162216,
+    "bytesOut": 17346002
+   },
+   "Blood, saved lists": {
+    "http": 49,
+    "calls": 49,
+    "misses": 0,
+    "bytesIn": 2317832,
+    "bytesOut": 2557766
+   }
+  },
+  "quote 10000 BRETT to MORPHO": {
+   "official, Node": {
+    "http": 5,
+    "calls": 253,
+    "misses": 0,
+    "bytesIn": 1067446,
+    "bytesOut": 15159516
+   },
+   "official parts, vetted routes, Node": {
+    "http": 4,
+    "calls": 112,
+    "misses": 0,
+    "bytesIn": 487590,
+    "bytesOut": 14629830
+   },
+   "our TypeScript, Bun": {
+    "http": 205,
+    "calls": 205,
+    "misses": 0,
+    "bytesIn": 446804,
+    "bytesOut": 14645402
+   },
+   "Blood": {
+    "http": 109,
+    "calls": 109,
+    "misses": 0,
+    "bytesIn": 421160,
+    "bytesOut": 14629166
+   },
+   "Blood, every route": {
+    "http": 109,
+    "calls": 109,
+    "misses": 0,
+    "bytesIn": 421160,
+    "bytesOut": 14629166
+   },
+   "Blood, saved lists": {
+    "http": 10,
+    "calls": 10,
+    "misses": 0,
+    "bytesIn": 394768,
+    "bytesOut": 401084
+   }
+  },
+  "swap 0.1 ETH to USDC": {
+   "official, Node": {
+    "http": 52,
+    "calls": 4973,
+    "misses": 0,
+    "bytesIn": 20454970,
+    "bytesOut": 32657920
+   },
+   "our TypeScript, Bun": {
+    "http": 710,
+    "calls": 710,
+    "misses": 0,
+    "bytesIn": 2493070,
+    "bytesOut": 16658626
+   },
+   "Blood": {
+    "http": 160,
+    "calls": 160,
+    "misses": 0,
+    "bytesIn": 2395712,
+    "bytesOut": 16565954
+   },
+   "Blood, every route": {
+    "http": 163,
+    "calls": 163,
+    "misses": 0,
+    "bytesIn": 2518616,
+    "bytesOut": 16674484
+   },
+   "Blood, saved lists": {
+    "http": 62,
+    "calls": 62,
+    "misses": 0,
+    "bytesIn": 2369840,
+    "bytesOut": 2339766
+   }
+  },
+  "swap 250 USDC to AERO": {
+   "official, Node": {
+    "http": 58,
+    "calls": 5547,
+    "misses": 0,
+    "bytesIn": 22813224,
+    "bytesOut": 36524338
+   },
+   "our TypeScript, Bun": {
+    "http": 713,
+    "calls": 713,
+    "misses": 0,
+    "bytesIn": 2494124,
+    "bytesOut": 16862778
+   },
+   "Blood": {
+    "http": 176,
+    "calls": 176,
+    "misses": 0,
+    "bytesIn": 2449344,
+    "bytesOut": 16772196
+   },
+   "Blood, every route": {
+    "http": 177,
+    "calls": 177,
+    "misses": 0,
+    "bytesIn": 2480328,
+    "bytesOut": 16803082
+   },
+   "Blood, saved lists": {
+    "http": 78,
+    "calls": 78,
+    "misses": 0,
+    "bytesIn": 2423472,
+    "bytesOut": 2546008
+   }
+  },
+  "swap 1000 AERO to ETH": {
+   "official, Node": {
+    "http": 73,
+    "calls": 7017,
+    "misses": 0,
+    "bytesIn": 28850719,
+    "bytesOut": 39708781
+   },
+   "our TypeScript, Bun": {
+    "http": 714,
+    "calls": 714,
+    "misses": 0,
+    "bytesIn": 2494902,
+    "bytesOut": 16881058
+   },
+   "Blood": {
+    "http": 151,
+    "calls": 151,
+    "misses": 0,
+    "bytesIn": 2344952,
+    "bytesOut": 16786282
+   },
+   "Blood, every route": {
+    "http": 192,
+    "calls": 192,
+    "misses": 0,
+    "bytesIn": 3162944,
+    "bytesOut": 17346436
+   },
+   "Blood, saved lists": {
+    "http": 52,
+    "calls": 52,
+    "misses": 0,
+    "bytesIn": 2318560,
+    "bytesOut": 2558200
+   }
+  },
+  "swap 10000 BRETT to MORPHO": {
+   "official, Node": {
+    "http": 5,
+    "calls": 253,
+    "misses": 0,
+    "bytesIn": 1067446,
+    "bytesOut": 15159516
+   },
+   "our TypeScript, Bun": {
+    "http": 208,
+    "calls": 208,
+    "misses": 0,
+    "bytesIn": 447538,
+    "bytesOut": 14645842
+   },
+   "Blood": {
+    "http": 112,
+    "calls": 112,
+    "misses": 0,
+    "bytesIn": 421888,
+    "bytesOut": 14629600
+   },
+   "Blood, every route": {
+    "http": 112,
+    "calls": 112,
+    "misses": 0,
+    "bytesIn": 421888,
+    "bytesOut": 14629600
+   },
+   "Blood, saved lists": {
+    "http": 13,
+    "calls": 13,
+    "misses": 0,
+    "bytesIn": 395496,
+    "bytesOut": 401518
+   }
+  }
+ }
+}
