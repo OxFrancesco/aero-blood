@@ -7,8 +7,8 @@ import { join } from 'node:path'
 
 const [mode, dir, port] = process.argv.slice(2) as [string, string, string]
 const upstream: Record<string, string> = {
-  '10': 'https://mainnet.optimism.io', '130': 'https://mainnet.unichain.org', '1135': 'https://lisk.drpc.org',
-  '8453': 'https://base-mainnet.g.alchemy.com/public', '42220': 'https://forno.celo.org',
+  '10': 'https://mainnet.optimism.io https://optimism.gateway.tenderly.co', '130': 'https://mainnet.unichain.org', '1135': 'https://lisk.drpc.org',
+  '8453': 'https://base-mainnet.g.alchemy.com/public https://base.gateway.tenderly.co https://base.drpc.org https://mainnet.base.org', '42220': 'https://forno.celo.org',
 }
 // BLOCKS=8453:0x4000000,10:0x9000000 answers `latest` from those blocks, to record an earlier day.
 const pinned = new Map((process.env.BLOCKS ?? '').split(',').filter(Boolean).map((x) => x.split(':') as [string, string]))
@@ -19,24 +19,28 @@ if (existsSync(file)) for (const line of readFileSync(file, 'utf8').split('\n'))
 const latency = Number(process.env.LATENCY_MS ?? 0)
 let log: string[] = []
 
+let turn = 0
 const pending = new Map<string, Promise<string>>()
 async function forward(chain: string, key: string, body: any): Promise<string> {
   const block = pinned.get(chain)
   if (block) body = { ...body, params: body.params.map((p: any) => (p === 'latest' ? block : p)) }
+  const urls = upstream[chain]!.split(' ')
+  const first = turn++
   for (let attempt = 0; ; attempt++) {
-    const r = await fetch(upstream[chain]!, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: body.method, params: body.params }) }).catch(() => undefined)
+    // Public endpoints are throttled, so each request starts at another one.
+    const r = await fetch(urls[(first + attempt) % urls.length]!, { signal: AbortSignal.timeout(20_000), method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: body.method, params: body.params }) }).catch(() => undefined)
     const text = r?.ok ? await r.text() : ''
     if (text) {
       const parsed = JSON.parse(text)
       const answer = JSON.stringify(parsed.error ? { error: parsed.error } : { result: parsed.result })
       // A throttled call is a passing failure, so it is retried here instead of being recorded.
-      if (!(parsed.error && [-32005, -32002, 429].includes(parsed.error.code))) {
+      if (!(parsed.error && (/limit|capacity|timeout|timed out|too many/i.test(parsed.error.message ?? '') || [-32005, -32002, 429].includes(parsed.error.code)))) {
         store.set(key, answer)
         appendFileSync(file, JSON.stringify({ k: key, v: answer }) + '\n')
         return answer
       }
     }
-    if (attempt >= 8) throw new Error(`upstream failed: ${r?.status}`)
+    if (attempt >= 12) throw new Error(`upstream failed: ${r?.status}`)
     await Bun.sleep(200 * 2 ** Math.min(attempt, 4))
   }
 }

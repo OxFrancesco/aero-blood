@@ -467,7 +467,7 @@ priv fn App.home_page(a: App, width: u64, height: u64) -> Page {
         for f in [("TVL", x.tvl), ("24h volume", x.volume_24h), ("24h fees", x.fees_24h)] {
             if f.1 is .Some(v) { l.add("${f.0} ", C_MUTED); l.add("${format_usd(v)}   ", C_TEXT) }
         }
-        l.add("DefiLlama", C_BORDER_ACTIVE)
+        l.add("all of Aero, DefiLlama", C_BORDER_ACTIVE)
         p.head.push(centered(l, width))
     } else { p.head.push(Line.new()) }
     p.head.push(Line.new())
@@ -491,6 +491,7 @@ priv fn App.home_page(a: App, width: u64, height: u64) -> Page {
 
 const S_SUGAR: u32 = 0x4f8ef7
 const S_DUNE: u32 = 0x9d7cd8
+// DefiLlama merged Aerodrome and Velodrome into Aero, so its figures cover every chain.
 const S_LLAMA: u32 = 0x56b6c2
 
 priv fn waiting(busy: bool, error: str) -> Vec<Line> {
@@ -517,7 +518,7 @@ priv fn volumes(weeks: [Week]) -> Vec<f64> { let out: Vec<f64> = []; for w in we
 /// Weekly volume from Dune, or from DefiLlama when Dune has none.
 priv fn App.volume_weeks(a: App) -> (Vec<Week>, str, u32) {
     if a.dune is .Some(d) { if max_of(volumes(d.weeks)) > 0.0 { return (d.weeks.clone(), "Dune", S_DUNE) } }
-    if a.llama is .Some(l) { if max_of(volumes(l.weeks)) > 0.0 { return (l.weeks.clone(), "DefiLlama", S_LLAMA) } }
+    if a.llama is .Some(l) { if max_of(volumes(l.weeks)) > 0.0 { return (l.weeks.clone(), "DefiLlama, all of Aero", S_LLAMA) } }
     ([], "", C_MUTED)
 }
 
@@ -553,15 +554,15 @@ priv fn put_pair(mut out: Vec<Line>, a: [Line], b: [Line], wide: bool, width: u6
 
 priv fn App.health_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     let out: Vec<Line> = []
-    let tvl: (Option<f64>, str) = if a.onchain is .Some(o) { (.Some(o.tvl), if a.chain == 8453 || a.chain == 10 { "legacy contracts" } else { "on-chain" }) } else if a.llama is .Some(l) { (l.tvl, "DefiLlama") } else { (.None, "") }
+    let tvl: (Option<f64>, str) = if a.onchain is .Some(o) { (.Some(o.tvl), if a.chain == 8453 || a.chain == 10 { "legacy contracts" } else { "on-chain" }) } else if a.llama is .Some(l) { (l.tvl, "all of Aero") } else { (.None, "") }
     let aero = 0.0
     let base = 0.0
     if a.dune is .Some(d) { for r in d.rivals { base += r.volume; if std.text.lower(r.name).contains("aerodrome") { aero += r.volume } } }
-    let volume: (Option<f64>, str) = if aero > 0.0 { (.Some(aero), "Dune") } else if a.llama is .Some(l) { (l.volume_24h, "DefiLlama") } else { (.None, "") }
+    let volume: (Option<f64>, str) = if aero > 0.0 { (.Some(aero), "Dune") } else if a.llama is .Some(l) { (l.volume_24h, "all of Aero") } else { (.None, "") }
     let fees: Option<f64> = if a.llama is .Some(l) { l.fees_24h } else { .None }
     let er: Option<f64> = if a.onchain is .Some(o) { if o.revenue() > 1_000.0 { .Some(o.emissions / o.revenue()) } else { .None } } else { .None }
     put(mut out, figures([
-        ("TVL", money(tvl.0), tvl.1, C_TEXT), ("Volume 24h", money(volume.0), volume.1, C_TEXT), ("Fees 24h", money(fees), if fees.is_some() { "DefiLlama" } else { "" }, C_TEXT),
+        ("TVL", money(tvl.0), tvl.1, C_TEXT), ("Volume 24h", money(volume.0), volume.1, C_TEXT), ("Fees 24h", money(fees), if fees.is_some() { "all of Aero" } else { "" }, C_TEXT),
         ("Share of Base", if aero > 0.0 { format_percent(aero / base) } else { "—" }, if aero > 0.0 { "Dune" } else { "" }, C_PRIMARY),
         ("Emissions/income", if er is .Some(x) { fixed(x, 2) } else { "—" }, if er.is_some() { "on-chain" } else { "" }, if er is .Some(x) { ratio_color(x) } else { C_MUTED }),
     ], width))
@@ -606,7 +607,7 @@ priv fn App.health_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
         l.add("■ Slipstream  ", C_SUCCESS)
         l.add("■ vAMM and sAMM", C_WARNING)
         second.push(l)
-        second = panel("Weekly fees", "DefiLlama", S_LLAMA, second, w)
+        second = panel("Weekly fees", "DefiLlama, all of Aero", S_LLAMA, second, w)
     } else {
         if a.onchain is .Some(o) {
             second.push(row("all ${turns(o.turnover[0])}   Slipstream ${turns(o.turnover[1])}   basic ${turns(o.turnover[2])}", C_TEXT))
@@ -746,7 +747,7 @@ priv fn App.token_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
         let pf = if mcap is .Some(m) { if l.fees_30d is .Some(f) { if f > 0.0 && m > 0.0 { "${fixed(m / (f * 12.0), 1)}x" } else { "—" } } else { "—" } } else { "—" }
         value.push(row("price / fees  $pf  (30 days, times 12)", C_MUTED))
     } else { value = waiting(a.llama_busy, a.llama_error) }
-    put_pair(mut out, panel("Supply and locks", "on-chain", S_SUGAR, locks, w), panel("Valuation", "DefiLlama", S_LLAMA, value, w), wide, width)
+    put_pair(mut out, panel("Supply and locks", "on-chain", S_SUGAR, locks, w), panel("Valuation", "DefiLlama, all of Aero", S_LLAMA, value, w), wide, width)
     out
 }
 
