@@ -184,6 +184,8 @@ pub struct App {
     pub idle: Vec<bool> = [true, true, true]
     /// Lists to load again once the load that's running is done, because the chain changed meanwhile.
     pub again: Vec<List> = []
+    /// Lists last read before a broadcast. Their next read is a live one.
+    pub outdated: Vec<List> = []
     /// Tasks without a last answer yet, and what they load.
     pub sent: Vec<(u64, str)> = []
     // Data of the current chain and wallet
@@ -308,7 +310,9 @@ pub fn App.list_age(a: App, l: List) -> Option<u64> {
 }
 
 /// Loads a list unless it's fresh or already on its way.
-pub fn App.want(mut a: App, l: List, urgent: bool, fresh: bool) {
+pub fn App.want(mut a: App, l: List, urgent: bool, forced: bool) {
+    let outdated = a.outdated.contains(l)
+    let fresh = forced || outdated
     if l is .Positions | .Holdings && a.wallet.is_none() { return }
     if l is .Stocks && a.chain != 8453 { return }
     if a.busy_list(l) {
@@ -325,10 +329,11 @@ pub fn App.want(mut a: App, l: List, urgent: bool, fresh: bool) {
         if fresh && !a.again.contains(l) { a.again.push(l) }
         return
     }
+    a.outdated = [x for x in a.outdated if x != l]
     let age = a.list_age(l)
     if !fresh { if age is .Some(ms) { if ms < (if l is .Holdings { 20_000 } else { 60_000 }) { return } } }
     a.set_busy(l, true)
-    if age.is_none() && !(l is .Stocks) { let _ = a.ask(2, urgent, .Saved(l)) }
+    if age.is_none() && !outdated && !(l is .Stocks) { let _ = a.ask(2, urgent, .Saved(l)) }
     let _ = a.ask(if l is .Holdings { 2 } else { 1 }, urgent, .Load { list: l, fresh })
 }
 
@@ -1251,6 +1256,7 @@ pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
             a.pools.live_ms = 0
             a.epochs.live_ms = 0
             a.stocks.live_ms = 0
+            a.outdated = [.Pools, .Epochs, .Stocks]
             a.want(.Holdings, true, true)
             a.want(.Positions, false, true)
             return

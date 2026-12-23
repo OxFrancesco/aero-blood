@@ -701,3 +701,46 @@ test "numbers read as people write them" {
         assert(trimmed(0.5, 4) == "0.5" && typed_number(793.370129, 6) == "793.37013" || typed_number(793.370129, 6) == "793.370129")
     }
 }
+
+test "a long address after a long word folds in a narrow window" {
+    let l = Line.new()
+    l.add(fit("Token", 16), C_MUTED)
+    l.add("${repeat("9", 25)} ", C_TEXT)
+    l.add("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", C_TEXT)
+    let all = ""
+    for x in fold(l, 36) { all.push(x.text()) }
+    assert all.replace(" ", "").contains("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")
+}
+
+test "a price asked for the old tokens never shows for the new ones" {
+    provide { std.sys.Host } { provide { Curve } {
+        let a = App {}
+        let at = a.top()
+        a.screens[at].set("amount", "1")
+        let from = a.screens[at].text_of("from")
+        let to = a.screens[at].text_of("to")
+        a.screens[at].asked = "$from|$to|1"
+        a.screens[at].quote_task = 77
+        a.flip()
+        assert a.screens[at].text_of("from") == to
+        assert a.screens[at].quote_task == 0
+        assert a.screens[at].asked.is_empty()
+    } }
+}
+
+test "a list seen before a broadcast is read live the next time" {
+    let a = owned_app()
+    a.queue.clear()
+    a.pools.busy = false
+    a.pools.live_ms = 0
+    a.outdated = [.Pools]
+    a.want(.Pools, true, false)
+    let live = false
+    let saved = false
+    for q in a.queue {
+        if q.2.job is .Load { list: .Pools, fresh: true } { live = true }
+        if q.2.job is .Saved(.Pools) { saved = true }
+    }
+    assert live && !saved
+    assert !a.outdated.contains(.Pools)
+}

@@ -250,7 +250,8 @@ priv fn quote_grouped(c: Client, calls: [Vec<u8>], which: [u64], most: u64, limi
         }
         // A call that uses up the group's gas makes every later one fail silently. A silent end of a
         // large group is therefore asked again in small groups.
-        if limit > 1024 && !items.is_empty() { for i in (g.1 - silent)..g.1 { missing.push(which[i]) } }
+        let got = g.0 + std.num.min(g.1 - g.0, items.len())
+        if limit > 1024 { for i in (got - silent)..got { missing.push(which[i]) } }
     }
     missing
 }

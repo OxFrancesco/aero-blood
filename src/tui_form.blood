@@ -436,6 +436,7 @@ pub fn App.finish(mut a: App) {
     a.pop()
     // The position it was about has changed.
     if a.screens[a.top()].route is .Position { a.pop() }
+    a.enter()
 }
 
 // Keys
@@ -642,7 +643,10 @@ pub fn App.flip(mut a: App) {
 /// Takes a price off the screen as soon as it's for other tokens.
 pub fn App.drop_quote(mut a: App) {
     let at = a.top()
-    if a.screens[at].quote.is_none() || a.screens[at].answered.starts_with("${a.screens[at].text_of("from")}|${a.screens[at].text_of("to")}|") { return }
+    let pair = "${a.screens[at].text_of("from")}|${a.screens[at].text_of("to")}|"
+    // One still on its way would come back as the price of the new tokens.
+    if a.screens[at].quote_task > 0 && !a.screens[at].asked.starts_with(pair) { a.cancel(a.screens[at].quote_task); a.screens[at].quote_task = 0; a.screens[at].asked = "" }
+    if a.screens[at].quote.is_none() || a.screens[at].answered.starts_with(pair) { return }
     a.screens[at].quote = .None
     a.screens[at].answered = ""
 }

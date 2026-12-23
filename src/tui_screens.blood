@@ -873,6 +873,7 @@ priv fn fold(l: Line, width: u64) -> Vec<Line> {
             // An address can be longer than a row all by itself.
             let piece = part.clone()
             while s.bg == NO_BG && text_cols(piece) > width && piece.len() == text_cols(piece) {
+                if at >= width { out.push(current); current = Line { bg: l.bg, tap: l.tap.clone() }; at = 0 }
                 current.spans.push(Span { text: cut(piece, 0, width - at), ..s.clone() })
                 piece = cut(piece, width - at, piece.len())
                 out.push(current)

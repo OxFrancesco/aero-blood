@@ -289,7 +289,7 @@ priv fn complete_deposit(mut c: Client, mut p: Params, mut m: Matches, mut ask: 
         let name = if which == 0 { s0.clone() } else { s1.clone() }
         let id = if which == 0 { pool.token0.address.text() } else { pool.token1.address.text() }
         // The address stays exact when the symbol has odd characters or both tokens share it.
-        m.values.insert("side-token", if name == (if which == 0 { pool.token0.symbol.clone() } else { pool.token1.symbol.clone() }) && s0 != s1 && !name.contains(" ") { name.clone() } else { id })
+        m.values.insert("side-token", if name == (if which == 0 { pool.token0.symbol.clone() } else { pool.token1.symbol.clone() }) && std.text.lower(s0) != std.text.lower(s1) && !name.contains(" ") { name.clone() } else { id })
         m.values.insert("side-amount", ask_amount("How much $name?")?)
         ask.asked = true
     }

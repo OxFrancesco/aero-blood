@@ -87,7 +87,7 @@ pub struct Scan { pub pages: Map<str, str> = Map.new(), pub saved_ms: u64 = 0 }
 /// file is deleted, and the list is read live once.
 pub fn read_scan(path: str) -> Scan needs { std.sys.Fs, std.sys.Clock } {
     let text = read_file(path) ?? ""
-    if text.is_empty() { return Scan {} }
+    if text.is_empty() { remove_quiet(path); return Scan {} }
     let head = first_line(text)
     let rest = cut(text, std.num.min(head.len() + 1, text.len()), text.len())
     let saved = saved_at(text)
