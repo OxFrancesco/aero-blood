@@ -84,7 +84,9 @@ priv fn read_http(move result: Result<http.ClientResponse, http.ClientError>, is
 }
 
 /// JSON-RPC over HTTP. A request that fails for a passing reason goes on to each of `backups`.
-/// Reverts and other lasting errors don't. Pass no backups for a single endpoint.
+/// Reverts and other lasting errors don't. Contract reads on a default public endpoint also try that
+/// chain's other public endpoints. Everything else, such as nonces, receipts and sent transactions,
+/// stays on one node, because another one may be a few blocks behind.
 pub layer Rpc.Http(move backups: Vec<str>): Rpc needs { http.Client } {
     fn send(url: str, bodies: [str], max_in_flight: u64, timeout_ms: u64) -> Vec<Reply> {
         let replies: Vec<Reply> = []
@@ -93,9 +95,11 @@ pub layer Rpc.Http(move backups: Vec<str>): Rpc needs { http.Client } {
             replies.push(lost(.Unavailable, "no RPC URL"))
             waiting.push(i)
         }
-        for round in 0..(backups.len() + 1) {
+        let others = backups.clone()
+        if (for b in bodies { if !b.contains("\"method\":\"eth_call\"") { break false } } else { true }) { others.append_move(read_backups(url)) }
+        for round in 0..(others.len() + 1) {
             if waiting.is_empty() { break }
-            let endpoint = if round == 0 { url.clone() } else { backups[round - 1].clone() }
+            let endpoint = if round == 0 { url.clone() } else { others[round - 1].clone() }
             let requests: Vec<http.ClientRequest> = []
             let timeout = http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
             for i in waiting {

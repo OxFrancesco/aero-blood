@@ -206,67 +206,73 @@ priv fn quote_calldata(encoded: [u8], amount: uint.U256) -> Vec<u8> {
     calldata("quoteExactInput(bytes,uint256)", [.Bytes(move path), .U(amount)])
 }
 
-/// Quotes `paths` through Multicall3, then one by one where that didn't answer. Entry `i` is the
-/// output for `paths[i]`, or `None` when the path can't trade.
+/// Ranges of `which` whose calldata fits in `limit` bytes and `most` calls.
+priv fn quote_groups(calls: [Vec<u8>], which: [u64], most: u64, limit: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let size: u64 = 0
+    for i in 0..which.len() {
+        let bytes = calls[which[i]].len()
+        if i > start && (i - start >= most || size + bytes > limit) { out.push((start, i)); start = i; size = 0 }
+        size += bytes
+    }
+    if start < which.len() { out.push((start, which.len())) }
+    out
+}
+
+/// Quotes the calls in `which` in groups through Multicall3 and returns those without an answer.
+priv fn quote_grouped(c: Client, calls: [Vec<u8>], which: [u64], most: u64, limit: u64, in_flight: u64, mut deadline: Deadline, mut outputs: Vec<Option<uint.U256>>) -> Vec<u64>
+    needs { Rpc, std.sys.Clock } fails { Error }
+{
+    let multicall = Address.parse(MULTICALL3)?
+    let groups = quote_groups(calls, which, most, limit)
+    let bodies: Vec<str> = []
+    for g in groups {
+        let items: Vec<Val> = []
+        for i in g.0..g.1 { items.push(.Tuple([.A(c.settings.quoter), .B(true), .Bytes(calls[which[i]].clone())])) }
+        bodies.push(eth_call_body(multicall, calldata("aggregate3((address,bool,bytes)[])", [.Array(move items)])))
+    }
+    let results = read_batch(c.policy, c.settings.rpc_url, ["quoteExactInput.multicall"], bodies, in_flight, mut deadline, true)?
+    let missing: Vec<u64> = []
+    for k in 0..groups.len() {
+        let g = groups[k]
+        let data: Vec<u8> = match results[k] { .Value(reply) => reply.data() ?? [], .Refused { .. } => [] }
+        let items: Vec<u64> = if data.is_empty() { [] } else { array_at(data, offset_at(data, 0, 0)?, 0) ?? [] }
+        for i in g.0..g.1 {
+            if i - g.0 >= items.len() { missing.push(which[i]); continue }
+            let at = items[i - g.0]
+            if !(bool_at(data, at)?) { continue }
+            let answer = bytes_at(data, offset_at(data, at, at + 32)?)?
+            if (try word_at(answer, 0)).ok() is .Some(amount_out) { outputs[which[i]] = .Some(amount_out) } else { missing.push(which[i]) }
+        }
+    }
+    missing
+}
+
+/// Quotes `paths` in large groups, then in small ones where a node ran out of gas, then one by one.
+/// Entry `i` is the output for `paths[i]`, or `None` when the path can't trade.
 priv fn quote_paths(c: Client, paths: [Vec<Hop>], amount: uint.U256) -> Vec<Option<uint.U256>> needs { Rpc, std.sys.Clock } fails { Error } {
     let outputs: Vec<Option<uint.U256>> = []
     let calls: Vec<Vec<u8>> = []
-    for path in paths {
+    let which: Vec<u64> = []
+    for i in 0..paths.len {
         outputs.push(.None)
-        calls.push(quote_calldata(pack_path(path, false, c.settings.slipstream_factory, c.settings.old_slipstream_factory)?, amount))
+        which.push(i)
+        calls.push(quote_calldata(pack_path(paths[i], false, c.settings.slipstream_factory, c.settings.old_slipstream_factory)?, amount))
     }
     if paths.is_empty() { return outputs }
-    let multicall = Address.parse(MULTICALL3)?
-    let batch_size = std.num.max(1, c.settings.quote_batch_size.to_u64())
-    // Each group of quotes becomes one aggregate3 call per kilobyte of calldata.
-    let chunks: Vec<(u64, u64)> = []
-    let widest: u64 = 1
-    let from: u64 = 0
-    while from < calls.len() {
-        let end = std.num.min(from + batch_size, calls.len())
-        let before = chunks.len()
-        let start = from
-        let size: u64 = 0
-        for i in from..end {
-            size += calls[i].len()
-            if size > 1024 && i > start {
-                chunks.push((start, i))
-                start = i
-                size = calls[i].len()
-            }
-        }
-        chunks.push((start, end))
-        widest = std.num.max(widest, chunks.len() - before)
-        from = end
-    }
-    let bodies: Vec<str> = []
-    for range in chunks {
-        let items: Vec<Val> = []
-        for i in range.0..range.1 { items.push(.Tuple([.A(c.settings.quoter), .B(true), .Bytes(calls[i].clone())])) }
-        bodies.push(eth_call_body(multicall, calldata("aggregate3((address,bool,bytes)[])", [.Array(move items)])))
-    }
+    let most = std.num.max(1, c.settings.quote_batch_size.to_u64())
+    let limit = std.num.max(1024, whole(c.settings.quote_call_bytes) ?? 0)
+    let parallel = concurrency(c)?
     let deadline = c.policy.deadline("quoteExactInput")
-    let in_flight = concurrency(c)? * widest
-    let results = read_batch(c.policy, c.settings.rpc_url, ["quoteExactInput.multicall"], bodies, in_flight, mut deadline, true)?
-    let direct: Vec<u64> = []
-    for k in 0..chunks.len() {
-        let range = chunks[k]
-        let data: Vec<u8> = match results[k] { .Value(reply) => reply.data() ?? [], .Refused { .. } => [] }
-        let items: Vec<u64> = if data.is_empty() { [] } else { array_at(data, offset_at(data, 0, 0)?, 0) ?? [] }
-        for i in range.0..range.1 {
-            if i - range.0 >= items.len() { direct.push(i); continue }
-            let at = items[i - range.0]
-            if !(bool_at(data, at)?) { continue }
-            let answer = bytes_at(data, offset_at(data, at, at + 32)?)?
-            if (try word_at(answer, 0)).ok() is .Some(amount_out) { outputs[i] = .Some(amount_out) } else { direct.push(i) }
-        }
-    }
-    if !direct.is_empty() {
-        let singles = [eth_call_body(c.settings.quoter, calls[i]) for i in direct]
-        let answers = read_batch(c.policy, c.settings.rpc_url, ["quoteExactInput.direct"], singles, concurrency(c)?, mut deadline, true)?
-        for k in 0..direct.len() {
+    let left = quote_grouped(c, calls, which, most, limit, parallel, mut deadline, mut outputs)?
+    if !left.is_empty() && limit > 1024 { left = quote_grouped(c, calls, left, most, 1024, parallel, mut deadline, mut outputs)? }
+    if !left.is_empty() {
+        let singles = [eth_call_body(c.settings.quoter, calls[i]) for i in left]
+        let answers = read_batch(c.policy, c.settings.rpc_url, ["quoteExactInput.direct"], singles, parallel, mut deadline, true)?
+        for k in 0..left.len() {
             let data: Vec<u8> = match answers[k] { .Value(reply) => reply.data() ?? [], .Refused { .. } => [] }
-            if (try word_at(data, 0)).ok() is .Some(amount_out) { outputs[direct[k]] = .Some(amount_out) }
+            if (try word_at(data, 0)).ok() is .Some(amount_out) { outputs[left[k]] = .Some(amount_out) }
         }
     }
     outputs

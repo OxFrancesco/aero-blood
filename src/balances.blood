@@ -1,0 +1,50 @@
+namespace aero
+
+/// A token the wallet holds. `price` is in US dollars, when the oracle has one.
+pub struct Held { pub token: Token, pub raw: uint.U256, pub amount: f64, pub price: Option<f64> }
+
+pub fn Held.value(h: Held) -> f64 { h.amount * (h.price ?? 0.0) }
+
+const BALANCES_PER_CALL: u64 = 250
+
+/// Everything `owner` holds among the native token and the listed tokens, most valuable first.
+pub fn Client.get_holdings(mut c: Client, owner: Address) -> Vec<Held> needs { Rpc, std.sys.Clock } fails { Error } {
+    let asked: Vec<Token> = []
+    let native: Option<Token> = .None
+    for t in c.get_all_tokens(true)? { if t.native { native = .Some(t.clone()) } else { asked.push(t.clone()) } }
+    let multicall = Address.parse(MULTICALL3)?
+    let bodies: Vec<str> = []
+    let from: u64 = 0
+    while from < asked.len() {
+        let items: Vec<Val> = []
+        for i in from..std.num.min(from + BALANCES_PER_CALL, asked.len()) {
+            items.push(.Tuple([.A(asked[i].address), .B(true), .Bytes(calldata("balanceOf(address)", [.A(owner)]))]))
+        }
+        bodies.push(eth_call_body(multicall, calldata("aggregate3((address,bool,bytes)[])", [.Array(move items)])))
+        from += BALANCES_PER_CALL
+    }
+    let deadline = c.policy.deadline("balances")
+    let answers = collect(read_batch(c.policy, c.settings.rpc_url, ["balances"], bodies, concurrency(c)?, mut deadline, false)?, ["balances"])?
+    let found: Vec<(Token, uint.U256)> = []
+    if native is .Some(t) {
+        let raw = c.native_balance(owner)?
+        if !raw.is_zero() { found.push((t.clone(), raw)) }
+    }
+    for k in 0..answers.len() {
+        let data = answers[k].clone()
+        let rows = array_at(data, offset_at(data, 0, 0)?, 0)?
+        for i in 0..rows.len() {
+            // A token that fails to answer is left out.
+            if !(bool_at(data, rows[i])?) { continue }
+            let answer = bytes_at(data, offset_at(data, rows[i], rows[i] + 32)?)?
+            if (try word_at(answer, 0)).ok() is .Some(raw) { if !raw.is_zero() { found.push((asked[k * BALANCES_PER_CALL + i].clone(), raw)) } }
+        }
+    }
+    let tokens = [f.0.clone() for f in found]
+    // Prices only add context, so a failed read leaves them out.
+    let prices = c.get_prices(tokens) ?? []
+    let out: Vec<Held> = []
+    for f in found { out.push(Held { token: f.0.clone(), raw: f.1, amount: units_to_f64(f.1, f.0.decimals), price: usable(price_of(prices, f.0)) }) }
+    out.sort_by { a, b => descending(a.value(), b.value()) }
+    out
+}

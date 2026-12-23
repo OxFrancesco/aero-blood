@@ -173,8 +173,6 @@ priv fn is_set(name: str, chain: u64) -> bool needs { std.sys.Env } {
 /// Chain settings with the TUI's own limits, unless the environment sets them.
 priv fn tuned_client(chain: u64) -> Client needs { std.sys.Env } fails { Error } {
     let s = get_chain_settings(chain)?
-    if !is_set("QUOTE_MAX_PATHS", chain) { s.quote_max_paths = 128.0 }
-    if !is_set("QUOTE_BATCH_SIZE", chain) { s.quote_batch_size = 32.0 }
     if !is_set("PRICING_CACHE_TIMEOUT_SECONDS", chain) { s.pricing_cache_seconds = 30.0 }
     if is_set("RPC_URI", chain) && !is_set("THREADING_MAX_WORKERS", chain) { s.request_concurrency = 16.0 }
     Client.with_settings(move s, .None)

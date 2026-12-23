@@ -43,3 +43,15 @@ pub fn rpc_error(code: RpcCode, operation: str, retryable: bool, attempts: u32) 
     }
     Error { message, kind: .Rpc { code, retryable, attempts } }
 }
+
+/// The error as a person should read it, with what to do next.
+pub fn Error.explain(e: Error, chain_id: u64) -> str {
+    let .Rpc { code, retryable, .. } = e.kind else { return e.message.clone() }
+    let own = "or use your own endpoint: export SUGAR_RPC_URI_$chain_id=https://..."
+    match code {
+        .RateLimited => "The network's public endpoints are busy. Try again in a minute, $own"
+        .Timeout => "The network took too long to answer. Try again, $own"
+        .Unavailable => "Can't reach the network. Check your connection and try again, $own"
+        .ReadFailed => if retryable { "The network refused the request. Try again, $own" } else { "The contracts refused this request (${e.message})." }
+    }
+}

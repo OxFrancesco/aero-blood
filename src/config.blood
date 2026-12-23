@@ -288,6 +288,8 @@ pub struct ChainSettings {
     pub swap_slippage: f64
     pub quote_max_paths: f64
     pub quote_batch_size: f64
+    /// Largest calldata of one group of quotes, in bytes.
+    pub quote_call_bytes: f64
     pub price_batch_size: f64
     pub price_threshold_filter: f64
     pub pagination_limit: f64
@@ -388,6 +390,7 @@ pub fn get_chain_settings(chain_id: u64) -> ChainSettings needs { std.sys.Env } 
         swap_slippage: number_setting("SWAP_SLIPPAGE", id, "0.01"),
         quote_max_paths: number_setting("QUOTE_MAX_PATHS", id, "3000"),
         quote_batch_size: number_setting("QUOTE_BATCH_SIZE", id, "64"),
+        quote_call_bytes: number_setting("QUOTE_CALL_BYTES", id, "65536"),
         price_batch_size: number_setting("PRICE_BATCH_SIZE", id, "40"),
         price_threshold_filter: number_setting("PRICE_THRESHOLD_FILTER", id, "10"),
         pagination_limit: number_setting("PAGINATION_LIMIT", id, "2000"),
@@ -408,4 +411,20 @@ pub fn get_simnet_settings(chain_id: u64) -> ChainSettings needs { std.sys.Env }
     s.rpc_url = if chain_id == 130 { "http://127.0.0.1:4446" } else { "http://127.0.0.1:4445" }
     s.request_concurrency = 1.0
     s
+}
+
+/// Other public endpoints for a chain whose default one is throttled. An endpoint the person chose
+/// has no backups: their reads go only where they said.
+pub fn read_backups(url: str) -> Vec<str> {
+    match url {
+        "https://base-mainnet.g.alchemy.com/public" => ["https://base.gateway.tenderly.co", "https://mainnet.base.org", "https://base.drpc.org"]
+        "https://optimism-mainnet.wallet.coinbase.com" => ["https://mainnet.optimism.io", "https://optimism.gateway.tenderly.co", "https://optimism.drpc.org"]
+        "https://unichain-rpc.publicnode.com" => ["https://mainnet.unichain.org", "https://unichain.drpc.org"]
+        "https://fraxtal-rpc.publicnode.com" => ["https://rpc.frax.com", "https://fraxtal.drpc.org"]
+        "https://soneium-rpc.publicnode.com" => ["https://rpc.soneium.org", "https://soneium.drpc.org"]
+        "https://mode.drpc.org" => ["https://mainnet.mode.network"]
+        "https://celo-rpc.publicnode.com" => ["https://forno.celo.org", "https://celo.drpc.org"]
+        "https://ink.drpc.org" => ["https://rpc-gel.inkonchain.com", "https://rpc-qnd.inkonchain.com"]
+        _ => []
+    }
 }

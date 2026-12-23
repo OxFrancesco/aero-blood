@@ -156,13 +156,16 @@ const SNAPSHOT_MAX_AGE_MS: u64 = 86_400_000
 
 pub struct SavedAnswer { pub data: str, pub saved_ms: u64 }
 
+pub fn cache_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("AERO_CACHE_DIR") is .Some(dir) { return dir.clone() }
+    std.path.join(std.sys.Env.var("XDG_CACHE_HOME") ?? std.path.join(home_dir(), ".cache"), "aero")
+}
+
 priv fn snapshot_path(key: str) -> str needs { std.sys.Env } {
-    let root = if std.sys.Env.var("AERO_CACHE_DIR") is .Some(dir) { dir.clone() }
-        else { std.path.join(std.sys.Env.var("XDG_CACHE_HOME") ?? std.path.join(home_dir(), ".cache"), "aero") }
     let label = key.split(":")[0].clone()
     let digest = std.crypto.sha256(std.bytes.of_str(key))
     let name = cut(hex(digest), 2, 18)
-    std.path.join(root, "snapshots/$label-$name.json")
+    std.path.join(cache_root(), "snapshots/$label-$name.json")
 }
 
 pub fn read_saved(key: str) -> Option<SavedAnswer> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {

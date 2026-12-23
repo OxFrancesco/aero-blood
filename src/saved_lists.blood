@@ -1,0 +1,106 @@
+namespace aero
+
+// The pool and token lists take hundreds of requests to read and hardly change, so they're kept on
+// disk. Prices, balances, reserves and quotes always come from the chain.
+
+/// How long saved lists are used. A pool made since then is missing from routes until it ends.
+const SCAN_MAX_AGE_MS: u64 = 21_600_000
+/// Sugar's `forSwaps(uint256,uint256)` and `tokens(uint256,uint256,address,address[])`.
+const SCAN_SELECTORS: [str; 2] = ["b224fcb5", "295212be"]
+
+/// Which saved list a request belongs to.
+priv fn scan_of(body: str) -> Option<str> {
+    for s in SCAN_SELECTORS { if body.contains("\"data\":\"0x$s") { return .Some(s.clone()) } }
+    .None
+}
+
+/// The calls of a batch if all of them read the same list.
+priv fn whole_scan(bodies: [str]) -> Option<str> {
+    if bodies.is_empty() { return .None }
+    let .Some(first) = scan_of(bodies[0]) else { return .None }
+    for b in bodies { if (scan_of(b) ?? "") != first { return .None } }
+    .Some(first)
+}
+
+/// Where saved lists go, or nothing when `SUGAR_NO_CACHE` is set.
+pub fn lists_dir() -> str needs { std.sys.Env } {
+    if (std.sys.Env.var("SUGAR_NO_CACHE") ?? "").is_empty() { std.path.join(cache_root(), "lists") } else { "" }
+}
+
+/// The file for one list on one endpoint. The request's text is part of the name, so a list whose
+/// page size changed is read again.
+priv fn scan_path(dir: str, url: str, selector: str) -> str {
+    std.path.join(dir, "$selector-${cut(hex(std.crypto.sha256(std.bytes.of_str(url))), 2, 18)}.txt")
+}
+
+priv fn body_key(body: str) -> str { cut(hex(std.crypto.sha256(std.bytes.of_str(body))), 2, 34) }
+
+/// Forgets the saved lists, so the next read is live.
+pub fn forget_lists() needs { std.sys.Env, std.sys.Fs } {
+    let dir = lists_dir()
+    if dir.is_empty() { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries { if e.name.ends_with(".txt") { remove_quiet(std.path.join(dir, e.name)) } }
+}
+
+/// Lines of `key 0xresult` after the time they were saved.
+priv fn read_scan(path: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Map<str, str> = Map.new()
+    let text: Option<str> = try { read_file(path)? }
+    let .Some(all) = text else { return out }
+    let first = true
+    for l in all.lines() {
+        if first {
+            first = false
+            let at: Option<u64> = try { std.num.parse_u64(l)? }
+            let saved = at ?? 0
+            let now = now_ms()
+            if saved > now || now > saved + SCAN_MAX_AGE_MS { return out }
+            continue
+        }
+        if l.len() > 35 && l.byte(32) == ' ' { out.insert(cut(l, 0, 32), cut(l, 33, l.len())) }
+    }
+    out
+}
+
+/// Answers list scans from files in `dir` and saves the ones it had to fetch. An empty `dir` turns it off.
+pub layer Rpc.Saved(move dir: str): Rpc needs { Rpc, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    fn send(url: str, bodies: [str], max_in_flight: u64, timeout_ms: u64) -> Vec<Reply> {
+        let .Some(selector) = whole_scan(bodies) else { return Rpc.send(url, bodies, max_in_flight, timeout_ms) }
+        if dir.is_empty() { return Rpc.send(url, bodies, max_in_flight, timeout_ms) }
+        let path = scan_path(dir, url, selector)
+        let saved = read_scan(path)
+        let keys = [body_key(b) for b in bodies]
+        let missing: Vec<str> = []
+        for i in 0..bodies.len() { if !saved.contains(keys[i]) { missing.push(bodies[i].clone()) } }
+        let fetched: Vec<Reply> = if missing.is_empty() { [] } else { Rpc.send(url, missing, max_in_flight, timeout_ms) }
+        fetched.reverse()
+        let out: Vec<Reply> = []
+        let added = false
+        for i in 0..bodies.len() {
+            if saved.get_view(keys[i]) is .Some(text) {
+                out.push(.Done { body: std.bytes.of_str(text), from: 0, to: text.len() })
+                continue
+            }
+            let reply = fetched.pop() ?? lost(.Unavailable, "missing reply")
+            if reply is .Done { .. } { saved.insert(keys[i].clone(), reply.text()); added = true }
+            out.push(move reply)
+        }
+        if added {
+            let text = std.bytes.Bytes.new()
+            text.push_str("${now_ms()}\n")
+            for k in saved.keys_view() {
+                text.push_str(k)
+                text.push_str(" ")
+                text.push_str(saved.get_view(k) ?? "")
+                text.push_str("\n")
+            }
+            // A failed write only means the next run reads the list again.
+            let _ = try {
+                private_dir(dir)?
+                write_private(path, text.to_str() ?? "", true)?
+            }
+        }
+        out
+    }
+}
