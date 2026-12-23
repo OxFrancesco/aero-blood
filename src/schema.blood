@@ -260,6 +260,28 @@ priv fn validate_param(spec: Param, v: Value) fails { Error } {
     }
 }
 
+/// A plain, scientific or hexadecimal number without a sign, as amounts are written.
+priv fn is_amount(text: str) -> bool {
+    let t = std.text.lower(text.trim())
+    if t.starts_with("0x") {
+        for i in 2..t.len() { let b = t.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+        return t.len() > 2
+    }
+    let digits: u64 = 0
+    let point = false
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) != 'e' {
+        let b = t.byte(i)
+        if b == '.' { if point { return false }; point = true } else if b >= '0' && b <= '9' { digits += 1 } else { return false }
+        i += 1
+    }
+    if digits == 0 { return false }
+    if i == t.len() { return true }
+    i += 1
+    if i < t.len() && (t.byte(i) == '+' || t.byte(i) == '-') { i += 1 }
+    i < t.len() && is_digits(cut(t, i, t.len()))
+}
+
 /// Checks a request before any of it reaches the chain.
 pub fn validate_request(action: Action, p: Params) fails { Error } {
     let params = action.request_params()
@@ -284,7 +306,14 @@ pub fn validate_request(action: Action, p: Params) fails { Error } {
     if p.num("deadline_minutes") is .Some(x) { if x <= 0.0 { fail bad("deadline_minutes must be positive") } }
     if action is .Positions && !p.has("wallet") && !p.has("owner") { fail bad("positions requires wallet or owner") }
     if action is .Withdraw | .Stake | .Unstake | .ClaimEmissions | .ClaimFees && !p.has("pool") && !p.has("position") { fail bad("$a requires pool or position") }
+    if !(action is .StockBuy | .StockSell) {
+        for name in ["amount", "amount0", "amount1"] {
+            if p.text(name) is .Some(t) { if !is_amount(t) { fail bad("$name must be a number that is not negative") } }
+        }
+    }
     if action is .Deposit {
+        if p.num("tick_lower") is .Some(lo) { if p.num("tick_upper") is .Some(hi) { if lo >= hi { fail bad("tick_lower must be below tick_upper") } } }
+        if p.num("price_lower") is .Some(lo) { if p.num("price_upper") is .Some(hi) { if lo >= hi { fail bad("price_lower must be below price_upper") } } }
         let creates = p.has("token0") || p.has("token1") || p.has("pool_type") || p.has("tick_spacing")
         if p.has("pool") {
             if creates { fail bad("deposit pool cannot be combined with token0, token1, pool_type, or tick_spacing") }

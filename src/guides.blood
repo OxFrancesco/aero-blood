@@ -34,7 +34,7 @@ pub fn guide_text(topic: str) -> str {
             "  5. aero tui  →  Analytics",
             "       Dune-style E/R, RPV, and Base share, dithered in the terminal.",
             "",
-            "Next: aero guide wallet | swap | liquidity | staking | rewards | venft | analytics",
+            "Next: aero guide wallet | swap | liquidity | staking | rewards | venft | alm | analytics | chains",
         ], "\n")
         "wallet" => std.text.join([
             "Wallets",
@@ -214,8 +214,9 @@ pub fn guide_text(topic: str) -> str {
             "",
             "A rebalance runs: claim emissions -> unstake -> withdraw+burn -> swap to the",
             "new ratio -> deposit the new range -> stake. Emissions are auto-compounded",
-            "back into the position (claim -> swap -> increase liquidity) once they pass",
-            "minCompoundEmissionsDecimal.",
+            "back into the position (claim -> swap -> unstake -> increase liquidity ->",
+            "stake) once they pass minCompoundEmissionsDecimal. If a compound stops",
+            "halfway, the position can be left unstaked: see aero alm recover.",
             "",
             "Costs: gas on Base is negligible; the real cost is swap fees + slippage on",
             "every recenter. Wider ranges and longer cooldowns rebalance less.",

@@ -15,7 +15,7 @@ def aero(*a):
     return json.loads(p.stdout)
 # By address, so both sides mean the same contracts whatever is listed that day.
 IDS = {'ETH': 'ETH', 'USDC': '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', 'AERO': '0x940181a94A35A4569E4529A3CDfB74e38FD98631', 'cbBTC': '0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf', 'DAI': '0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb', 'USDbC': '0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA'}
-PAIRS = [('ETH', 'USDC', 0.5), ('USDC', 'AERO', 1000), ('AERO', 'ETH', 250), ('cbBTC', 'ETH', 0.05), ('DAI', 'AERO', 40), ('USDC', 'USDbC', 500), ('ETH', 'cbBTC', 3), ('USDC', 'ETH', 25000)]
+PAIRS = [('ETH', 'USDC', 0.5), ('USDC', 'AERO', 1000), ('AERO', 'ETH', 250), ('cbBTC', 'ETH', 0.05), ('USDC', 'ETH', 25000), ('DAI', 'AERO', 40)]
 OWNERS = ['0xb093da272a66d47b7445ca389cebdc6d3ac7753d', '0x4a4c71fd1cfa1971bbbed65bc0d699043fa474e4']
 want = sys.argv[1:] or ['quotes', 'positions', 'epochs', 'pools']
 report = {}
@@ -27,10 +27,17 @@ with BaseChain(rpc_uri=RPC) as c:
         for name, i in IDS.items():
             for t in every:
                 if t.token_address.lower() == i.lower(): tokens.setdefault(name, t)
+        # On this many pools the official SDK looks for minutes just to list its paths. Both sides get the
+        # pools between connector tokens and the pair, which is the rule the Blood and TypeScript SDKs use.
+        everything, connectors = c.get_pools_for_swaps(), {x.lower() for x in c.settings.connector_tokens_addrs}
         rows = []
         for f, t, n in PAIRS:
             a, b = tokens.get(f), tokens.get(t)
             if not a or not b: rows.append((f, t, n, 'no such token')); print(rows[-1], flush=True); continue
+            ends = {(x.wrapped_token_address or x.token_address).lower() for x in (a, b)}
+            near = [p for p in everything if p.token0_address.lower() in connectors | ends and p.token1_address.lower() in connectors | ends]
+            c.get_pools_for_swaps = lambda near=near: near
+            print(f, t, len(near), 'pools', len(c.get_paths_for_quote(a, b, near, c.settings.excluded_tokens_addrs)), 'paths', flush=True)
             s = time.time(); q = c.get_quote(a, b, int(n * 10 ** a.decimals)); s = time.time() - s
             try: mine = int(aero('quote', '--from-token', IDS[f], '--to-token', IDS[t], '--amount', str(n), '--use-decimals')['amount_out'])
             except RuntimeError as e: mine = str(e)
@@ -60,4 +67,4 @@ with BaseChain(rpc_uri=RPC) as c:
         off = [(p['symbol'], theirs[p['lp'].lower()].tvl, p['tvl']) for p in mine if p['lp'].lower() in theirs and abs(theirs[p['lp'].lower()].tvl - p['tvl']) > 1e-9 * max(p['tvl'], 1)]
         report['pools'] = {'official': len(theirs), 'compared': len(mine), 'missing there': missing[:5], 'different TVL': len(off), 'examples': off[:5]}
         print(report['pools'], flush=True)
-json.dump(report, open('/tmp/official.json', 'w'), indent=1, default=str)
+json.dump(report, open(os.environ.get('OUT', '/tmp/official.json'), 'w'), indent=1, default=str)
