@@ -82,6 +82,24 @@ test "a running broadcast can't be left by accident" {
     }
 }
 
+test "a plan that sending cancelled gives way to the form" {
+    provide { Curve, std.sys.Env.Test, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = wallet_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let a = plan_app(1)?
+        a.press(.Enter)
+        a.press(.Char("x"))
+        a.press(.Enter)
+        assert(a.screens[1].stage is .Sending)
+        let shown = a.screens[1].result ?? fail bad("no result")
+        let plan = shown.plan ?? fail bad("no plan")
+        plan.status = .Cancelled
+        save_execution(plan)?
+        a.receive(answer(a.screens[1].task, a.generation, .Failed("no")))
+        assert(!a.busy && a.screens[1].stage is .Edit)
+    }
+}
+
 test "every step of a long plan can be read before signing" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let a = plan_app(12)?

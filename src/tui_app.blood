@@ -1317,6 +1317,14 @@ priv fn App.form_of(a: App, id: u64) -> Option<u64> {
     .None
 }
 
+/// Whether sending cancelled the screen's plan or it failed, so signing it again can only be refused.
+priv fn plan_ended(s: Screen) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(shown) = s.result else { return false }
+    let .Some(plan) = shown.plan else { return false }
+    let saved: Option<Option<Execution>> = try { load_execution(plan.id)? }
+    if (saved ?? .None) is .Some(e) { e.status is .Cancelled | .Failed } else { false }
+}
+
 /// Applies a worker's answer.
 pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
     let name = ""
@@ -1354,7 +1362,7 @@ pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
             if m.id == a.connecting && m.id > 0 { a.connecting = 0; a.toast(.Error, "Connection failed", message); return }
             if name == "seal" { a.sealing = false; a.toast(.Error, "Can't save the wallet", message); return }
             if form is .Some(i) {
-                if a.screens[i].stage is .Sending { a.busy = false; a.screens[i].stage = .Plan; a.toast(.Error, "Broadcast failed", message) }
+                if a.screens[i].stage is .Sending { a.busy = false; a.screens[i].stage = if plan_ended(a.screens[i]) { .Edit } else { .Plan }; a.toast(.Error, "Broadcast failed", message) }
                 else if a.screens[i].stage is .Running { a.screens[i].stage = .Edit; a.toast(.Error, a.screens[i].action.spec().title, message) }
                 a.screens[i].log.push(message.clone())
                 return
