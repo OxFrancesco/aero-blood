@@ -32,14 +32,16 @@ priv fn approve_if_needed(c: Client, token: Address, spender: Address, amount: u
     out.push(approve_tx(c, token, spender, amount)?)
 }
 
-/// The approval that `spender` needs for `amount`, or `None` when the allowance already covers it.
-pub fn Client.set_token_allowance(c: Client, token: Token, spender: Address, amount: uint.U256) -> Option<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+/// The approvals that `spender` needs for `amount`. None when the allowance already covers it.
+pub fn Client.set_token_allowance(c: Client, token: Token, spender: Address, amount: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    on_chain(c, token.chain_id)?
     let out: Vec<Tx> = []
     approve_if_needed(c, token.address, spender, amount, mut out)?
-    if out.is_empty() { .None } else { .Some(out.pop() ?? fail bad("missing approval")) }
+    out
 }
 
 pub fn Client.revoke_token_allowance(c: Client, token: Token, spender: Address) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    on_chain(c, token.chain_id)?
     if allowance(c, token.address, spender)?.is_zero() { return [] }
     [approve_tx(c, token.address, spender, U256_ZERO)?]
 }
@@ -154,6 +156,7 @@ pub fn Client.quote_concentrated_deposit(c: Client, pool: Pool, o: ClDeposit) ->
         lower = nearest_tick(price_to_tick(a, d0, d1)?, pool.kind)?
         upper = nearest_tick(price_to_tick(b, d0, d1)?, pool.kind)?
     }
+    if lower >= upper { fail bad("The lowest price of the range has to be below the highest") }
     let sqrt_price = U256_ZERO
     let a0 = o.amount0 ?? U256_ZERO
     let a1 = o.amount1 ?? U256_ZERO
@@ -170,6 +173,11 @@ pub fn Client.quote_concentrated_deposit(c: Client, pool: Pool, o: ClDeposit) ->
         let open = if need.is_zero() { U256_ZERO } else { need.checked_mul(u(1000)) ?? need }
         let data = c.read("quoteAddClLiquidity", c.settings.quoter, "quoteAddClLiquidityV3(address,int24,int24,uint256,uint256)",
             [.A(pool.lp), int(lower), int(upper), .U(o.amount0 ?? open), .U(o.amount1 ?? open)])?
+        // The price can have crossed an edge of the range since the pool was read. Then the other side
+        // was the scarce one, and these amounts don't belong together.
+        let took = if o.amount0.is_some() { word_at(data, 0)? } else { word_at(data, 32)? }
+        let typed = o.amount0 ?? o.amount1 ?? U256_ZERO
+        if took.lt(mul_div(typed, u(999), u(1000))) { fail bad("The price is right at the edge of this range. Choose a range around it, or try again.") }
         // The typed side stays as typed; the pool takes at most that.
         if o.amount0.is_some() { a1 = word_at(data, 32)? } else { a0 = word_at(data, 0)? }
     }

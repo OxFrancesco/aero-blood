@@ -198,6 +198,8 @@ def fees(f):
     f.run('swap', '5', 'ETH', 'USDC'); busy = f.aero('quote', '3', 'ETH', 'USDC')['pools'][0]['lp']
     f.run('deposit', busy, '1000', 'USDC', '--price-lower', '1000', '--price-upper', '2200'); f.run('deposit', BASIC_POOL, '1000', 'USDC')
     f.run('swap', '3', 'ETH', 'USDC'); trade_basic(f)
+    f.send(WETH, '0xd0e30db0', 60 * 10**18); plan = f.aero('deposit', BASIC_POOL, '50', 'ETH', '--dry-run', '--wallet', ME)
+    check('a deposit in ETH never spends WETH instead', int(plan['transactions'][-1]['value']) == 50 * 10**18 and not any(t['to'].lower() == WETH for t in plan['transactions']))
     held = f.aero('positions', '--owner', ME); check('two positions', len(held) == 2)
     for p in held:
         name = p['pool']['symbol']; due = int(p['unstaked_earned0']), int(p['unstaked_earned1'])
@@ -246,6 +248,7 @@ def staking(f):
     f.run('extend-stake', timed['id'], 'permanent')
     check('make a stake permanent', all(h['permanent'] for h in f.aero('stakes', ME)))
     f.run('lock', '10', '1w'); short = next(h for h in f.aero('stakes', ME) if not h['permanent'])
+    refused = f.aero('unlock', short['id'], '--dry-run', '--wallet', ME, ok=False); check('a live stake is left alone', 'ends in' in str(refused))
     f.run('allocate', short['id'], busy); f.pass_time(600); f.run('swap', '20', 'ETH', 'USDC')
     refused = f.aero('unlock', short['id'], '--dry-run', '--wallet', ME, ok=False); check('an early withdrawal is refused in plain words', isinstance(refused, str) and 'ends in' in refused, str(refused).strip()[-120:])
     f.pass_time(15 * 86400); before = f.balance(token); plan, _ = f.run('unlock', short['id']); check('withdraw an ended stake that pointed at a pool', f.balance(token) - before == 10 * 10**18, f"{len(plan['transactions'])} transactions")
@@ -262,6 +265,8 @@ def stocks(f):
 def pools(f):
     refused = f.aero('deposit', '--token0', 'AERO', '--token1', 'NVDAc', '--pool-type', 'volatile', '--amount0', '100', '--amount1', '0.2', '--use-decimals', '--dry-run', '--wallet', ME, ok=False)
     check('a pool that exists is not created again', 'exists already' in str(refused), str(refused).strip()[:140])
+    refused = f.aero('deposit', '--token0', 'WETH', '--token1', 'USDC', '--pool-type', 'cl', '--tick-spacing', '100', '--initial-price', '9000', '--price-lower', '8000', '--price-upper', '10000', '--amount0', '0.05', '--use-decimals', '--dry-run', '--wallet', ME, ok=False)
+    check('nor a concentrated one', 'exists already' in str(refused), str(refused).strip()[:140])
     # A stock without a volatile AERO pool and without a CL 200 WETH pool.
     known = {(p['symbol'], p['token0']['address'], p['token1']['address']) for p in f.aero('pools')}; names = {n for n, _, _ in known}
     stock = next(x['symbol'] for x in f.aero('stocks', 'list') if x.get('price_usdc') and not any(n in names for n in (f"vAMM-AERO/{x['symbol']}", f"vAMM-{x['symbol']}/AERO", f"CL200-WETH/{x['symbol']}", f"CL200-{x['symbol']}/WETH")))

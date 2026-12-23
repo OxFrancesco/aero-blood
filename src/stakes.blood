@@ -144,6 +144,10 @@ pub fn Client.withdraw_stake(mut c: Client, id: uint.U256) -> Vec<Tx> needs { Rp
     let voter = root_only(c.settings.voter)?
     let me = c.signer()?
     let stake = c.get_stake(id)?
+    // Taking a live stake back from its pools would start its 47 hours again for nothing.
+    let today = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+    if stake.amount.is_zero() { fail bad("Stake #${dec(id)} is empty") }
+    if stake.permanent || stake.ends_at > today { fail bad("Stake #${dec(id)} hasn't ended, so it can't be withdrawn") }
     let data = c.read_all([
         read_of("allocationChainAmounts", voter, "allocationChainAmounts(uint256,uint256)", [.U(id), n(0)]),
         read_of("allocationChainAmounts", voter, "allocationChainAmounts(uint256,uint256)", [.U(id), n(ROOT_CHAIN)]),

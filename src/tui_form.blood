@@ -86,7 +86,7 @@ pub fn deposit_form(p: PoolInfo, own: str) -> Screen {
     inputs.push(amount_input("amount0", p.t0))
     inputs.push(amount_input("amount1", p.t1))
     if p.gauge { inputs.push(Input { name: "earn", ask: .Choice, label: "Earn", choices: [earn_choice("AERO", p.apr), earn_choice("Fees", p.fee_apr)], worths: ["stake", ""], at: if p.apr > p.fee_apr { 0 } else { 1 },
-        help: "To earn AERO, the position is staked in the same step. The rates move with the market." }) }
+        help: "To earn AERO, the position is staked in the same step. The rates are for a narrow range around the price. A wider one earns less." }) }
     inputs.push(slippage_input())
     inputs.push(go_input("Review deposit"))
     let s = Screen { route: .Form, action: .Deposit, title: "Add liquidity to ${p.pair()}", pool: .Some(p.clone()), inputs }

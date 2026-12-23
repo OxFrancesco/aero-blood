@@ -417,8 +417,14 @@ priv fn pay_from_wallet(c: Client, mut quote: DepositQuote, owner: Address, nati
         let token = if first { quote.pool.token0.clone() } else { quote.pool.token1.clone() }
         let amount = if first { quote.amount0 } else { quote.amount1 }
         let have = c.get_token_balance(token, .Some(owner))?
-        let wraps = native && !token.native && token.address == own.address
-        if !have.lt(amount) && !wraps { continue }
+        if native && !token.native && !own.address.is_zero() && token.address == own.address {
+            // Asked for in so many words, so the wrapped token is never spent in its place.
+            if first { quote.pool.token0 = own.clone() } else { quote.pool.token1 = own.clone() }
+            let coins = c.get_token_balance(own, .Some(owner))?
+            if coins.lt(amount) && short.is_none() { short = .Some("This needs ${format_units(amount, 18)} ${own.symbol} and the wallet has ${format_units(coins, 18)}.") }
+            continue
+        }
+        if !have.lt(amount) { continue }
         if !token.native && !own.address.is_zero() && token.address == own.address && !c.get_token_balance(own, .Some(owner))?.lt(amount) {
             if first { quote.pool.token0 = own.clone() } else { quote.pool.token1 = own.clone() }
             continue

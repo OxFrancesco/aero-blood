@@ -93,7 +93,7 @@ pub fn create_pool_spec(s: ChainSettings, token0: Token, token1: Token, choice: 
         .Cl(tick_spacing) => { if tick_spacing <= 0 { fail bad("tickSpacing must be positive") }; tick_spacing }
         .Basic { stable, .. } => if stable { 0 } else { -1 }
     }
-    let factory = match choice { .Cl(_) => ADDRESS_ZERO, .Basic { factory, .. } => factory }
+    let factory = match choice { .Cl(_) => s.cl_factory, .Basic { factory, .. } => factory }
     Pool {
         chain_id: s.chain_id, chain_name: s.chain_name.clone(), lp: ADDRESS_ZERO, factory,
         symbol: pool_symbol(token0, token1, kind), kind, token0: token0.clone(), token1: token1.clone(),
