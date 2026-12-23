@@ -236,7 +236,7 @@ pub fn Client.read_tokens(c: Client, list: [Address]) -> Vec<Token> needs { Rpc,
     let facts = c.many("token facts", calls, TOKEN_PAGE * 4, true)?
     let out: Vec<Token> = []
     for i in 0..list.len() {
-        let symbol = symbol_of(facts[i * 4])
+        let symbol = bridged_name(c.settings.chain_id, list[i]) ?? symbol_of(facts[i * 4])
         let .Some(decimals) = (try decimals_at(facts[i * 4 + 1], 0)).ok() else { continue }
         if symbol.is_empty() { continue }
         let listed = !word_or(facts[i * 4 + 2], 0, U256_ZERO).is_zero()
@@ -350,6 +350,10 @@ priv fn read_edges(c: Client, pools: [SwapPool], decimals: Map<Address, u64>) ->
 
 /// Prices spread out from the stable token. Each round takes the pool that holds the most dollars of
 /// a token already priced, so a small pool can't set a price that a deep one contradicts.
+/// A drained pool keeps a last price nobody can trade at, which can value its worthless side at more
+/// money than there is. `worth` is that side, and `backing` what the pool holds of the other token.
+priv fn is_backed(worth: f64, backing: f64) -> bool { worth.is_finite() && worth <= backing * 1000.0 }
+
 priv fn spread_prices(edges: [Edge], stable: Address, through: Set<Address>) -> Map<Address, f64> {
     let prices: Map<Address, f64> = Map.new()
     prices.insert(stable, 1.0)
@@ -360,9 +364,9 @@ priv fn spread_prices(edges: [Edge], stable: Address, through: Set<Address>) -> 
             let p0 = prices.lookup(e.token0)
             let p1 = prices.lookup(e.token1)
             if p0 is .Some(a) {
-                if p1.is_none() && through.contains(e.token0) && a * e.held0 > depth { depth = a * e.held0; best = .Some((e.token1, a / e.per0)) }
+                if p1.is_none() && through.contains(e.token0) && a * e.held0 > depth && is_backed(a / e.per0 * e.held1, a * e.held0) { depth = a * e.held0; best = .Some((e.token1, a / e.per0)) }
             } else if p1 is .Some(b) {
-                if through.contains(e.token1) && b * e.held1 > depth { depth = b * e.held1; best = .Some((e.token0, b * e.per0)) }
+                if through.contains(e.token1) && b * e.held1 > depth && is_backed(b * e.per0 * e.held0, b * e.held1) { depth = b * e.held1; best = .Some((e.token0, b * e.per0)) }
             }
         }
         let .Some(next) = best else { break }

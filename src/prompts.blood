@@ -22,8 +22,8 @@ pub fn short_command(c: Command, m: Matches) -> str {
         .Deposit => ["pool", "side-amount", "side-token"]
         .Withdraw => [if m.values.contains("position") { "position" } else { "pool" }, "fraction"]
         .Position => [if m.values.contains("position") { "position" } else { "pool" }]
-        .Lock => [take[0].clone(), "weeks"]
-        .Extend => ["stake", "weeks"]
+        .Lock => [take[0].clone(), if m.values.contains("permanent") { "permanent" } else { "weeks" }]
+        .Extend => ["stake", if m.values.contains("permanent") { "permanent" } else { "weeks" }]
         .AddStake => ["stake", take[0].clone()]
         .Amount => [take[0].clone()]
         .Allocate => ["stake", "pools"]
@@ -32,7 +32,9 @@ pub fn short_command(c: Command, m: Matches) -> str {
     if c.short is .Withdraw | .Position { used.push("pool") }
     for n in names {
         used.push(n.clone())
-        if m.text(n) is .Some(v) { words.push(if n == "fraction" { fraction_words(v) } else if n == "weeks" { duration_words(js_number(v).to_u64()) } else if n == "pools" { v.replace(",", " ") } else { v.clone() }) }
+        if n == "pools" { for part in (m.text(n) ?? "").split(",") { if !part.is_empty() { words.push(part.clone()) } }; continue }
+        if n == "permanent" { words.push("permanent"); continue }
+        if m.text(n) is .Some(v) { words.push(if n == "fraction" { fraction_words(v) } else if n == "weeks" { duration_words(js_number(v).to_u64()) } else { v.clone() }) }
     }
     for f in c.flags {
         if used.contains(f.name) { continue }

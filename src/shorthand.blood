@@ -138,8 +138,8 @@ priv fn Words.put_length(mut w: Words, text: str) -> bool {
     let .Some(s) = duration_seconds(text) else { return false }
     if s < 604_800 { w.errors.push("The shortest stake is one week, such as 1w") } else {
         // A year is 52 weeks and four are 208, the longest there is.
-        let years = s / 31_536_000
-        w.put("weeks", "${if s % 31_536_000 == 0 { years * 52 } else { s / 604_800 }}", "the length")
+        let weeks = if s % 31_536_000 == 0 { s / 31_536_000 * 52 } else if s % 2_592_000 == 0 { s / 2_592_000 * 52 / 12 } else { s / 604_800 }
+        w.put("weeks", "$weeks", "the length")
     }
     true
 }

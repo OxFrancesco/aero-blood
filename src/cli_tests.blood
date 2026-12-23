@@ -1,0 +1,248 @@
+namespace aero
+
+// How command lines turn into requests. Amounts are the part that can cost someone money.
+
+/// The values a command line gives, or what's wrong with it.
+priv fn typed(line: str) -> str {
+    let words = [w.clone() for w in line.split(" ")]
+    match parse_command_line(command_tree("alm.json"), words, 80) {
+        .Run(m) => {
+            let out: Vec<str> = []
+            for k in m.values.keys_view() { out.push("$k=${m.values.lookup(k) ?? ""}") }
+            out.sort()
+            join(out, " ")
+        }
+        .Missing { names, .. } => "missing ${join(names, " ")}"
+        .Usage { errors, .. } => "error ${join(errors, " | ")}"
+        .Print(_) => "help"
+        .Wizard { .. } => "wizard"
+    }
+}
+
+test "an amount without a flag is in whole tokens" {
+    assert typed("swap 0.1 ETH USDC") == "amount=0.1 from-token=ETH to-token=USDC use-decimals=true"
+    assert typed("quote 0.1 ETH to USDC") == "amount=0.1 from-token=ETH to-token=USDC use-decimals=true"
+    assert typed("swap 25 USDC/AERO -c op --slippage 0.5%") == "amount=25 chain=10 from-token=USDC slippage=0.005 to-token=AERO use-decimals=true"
+    assert typed("lock 100 1y") == "amount=100 use-decimals=true weeks=52"
+    assert typed("lock 100 6m") == "amount=100 use-decimals=true weeks=26"
+    assert typed("lock 100 permanent") == "amount=100 permanent=true use-decimals=true"
+    assert typed("allocate 12 $OLD_AERO=60 $OLD_AERO=40") == "pools=$OLD_AERO=60,$OLD_AERO=40 stake=12"
+    assert typed("allocate 12 $OLD_AERO") == "pools=$OLD_AERO=100 stake=12"
+    assert typed("extend-stake 12 4y") == "stake=12 weeks=208"
+    assert typed("add-to-stake 12 5.5") == "amount=5.5 stake=12 use-decimals=true"
+    assert typed("deposit 0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59 100 USDC") == "pool=0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59 side-amount=100 side-token=USDC use-decimals=true"
+}
+
+test "an amount in a flag keeps counting the smallest unit" {
+    assert typed("swap --from-token ETH --to-token USDC --amount 5") == "amount=5 from-token=ETH to-token=USDC"
+    assert typed("swap ETH USDC --amount 5") == "amount=5 from-token=ETH to-token=USDC"
+    assert typed("lock --amount 5 --weeks 1") == "amount=5 weeks=1"
+}
+
+test "a value given twice is refused" {
+    assert typed("swap 0.1 ETH USDC --amount 5").starts_with("error You gave the amount twice")
+    assert typed("swap 0.1 ETH USDC --no-use-decimals").starts_with("error \"0.1\" is read as whole tokens")
+    assert typed("withdraw 123 50% --fraction 0.1").starts_with("error You gave how much to withdraw twice")
+    assert typed("deposit 0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59 100 USDC --amount0 1").starts_with("error You gave the amount twice")
+}
+
+test "unclear percentages are refused" {
+    assert typed("swap 0.1 ETH USDC --slippage 5") == "error --slippage 5 is unclear. For 5 percent write --slippage 5%."
+    assert typed("swap 0.1 ETH USDC --slippage 1").starts_with("error --slippage 1 is unclear")
+    assert typed("withdraw 123 50").starts_with("error \"50\" is unclear")
+    assert typed("withdraw 123 half") == "fraction=0.5 position=123"
+    assert typed("withdraw #123") == "position=123"
+    assert percent_as_fraction("33.3%") == .Some("0.333")
+    assert percent_as_fraction("100%") == .Some("1")
+    assert percent_as_fraction("0.5%") == .Some("0.005")
+    assert percent_as_fraction("-5%").is_none()
+}
+
+test "what's missing is named, and other words are explained" {
+    assert typed("swap") == "missing amount from-token to-token"
+    assert typed("swap 1 ETH") == "missing to-token"
+    assert typed("stake --yes") == "missing position"
+    assert typed("swap ETH USDC 0.1").starts_with("error \"ETH\" isn't an amount")
+    assert typed("swap 1,000 USDC ETH").starts_with("error \"1,000\" isn't an amount")
+    assert typed("balance").contains("aero balances")
+    assert typed("--chain 10 pools").starts_with("error Put --chain after the command")
+    assert typed("pools --chain nowhere").starts_with("error \"nowhere\" isn't a supported network")
+}
+
+test "the short command says the same as the answers" {
+    for line in ["swap 0.1 ETH USDC", "swap 25 USDC AERO --chain op --slippage 0.5% --dry-run", "withdraw 123 50%", "stocks buy 100 NVDAc", "lock 100 1y", "lock 1.5 2w", "lock 5 permanent", "extend-stake 12 4y", "add-to-stake 12 5", "allocate 12 0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59=100", "upgrade 5", "index create tech NVDAc=50,AAPLc=50", "history 0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59 --limit 5"] {
+        let tree = command_tree("alm.json")
+        let words = [w.clone() for w in line.split(" ")]
+        let .Run(m) = parse_command_line(tree, words, 80) else { assert false; return }
+        assert short_command(find_command(tree, m.path), m) == "aero $line"
+    }
+}
+
+test "a gain never reads as a loss" {
+    assert impact_cell(.Some(-0.657), 100.0).text == "none, 0.66% better than the market price"
+    assert impact_cell(.Some(0.0), 100.0).text == "none"
+    assert impact_cell(.Some(2.0), 100.0).text == "2.00%, about $$2.00 below the market price"
+    assert impact_cell(.None, 0.0).text.starts_with("unknown")
+}
+
+test "a switch never reads the word after it" {
+    assert typed("stake --dry-run 0 --pool 0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59 --yes").starts_with("error ")
+    assert typed("swap --dry-run 1 ETH USDC") == "amount=1 dry-run=true from-token=ETH to-token=USDC use-decimals=true"
+    assert typed("swap 1 ETH USDC --dry-run -y") == "amount=1 dry-run=true from-token=ETH to-token=USDC use-decimals=true yes=true"
+    assert typed("swap 1 ETH USDC --dry-run=false") == "amount=1 dry-run=false from-token=ETH to-token=USDC use-decimals=true"
+    assert typed("swap 1 ETH USDC --yes no").starts_with("error ")
+    assert typed("swap 1 ETH USDC --no-yes=true").starts_with("error Write --no-yes alone")
+}
+
+test "whole tokens and the smallest unit don't mix" {
+    let pool = "0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59"
+    assert typed("deposit $pool 100 USDC --no-use-decimals").starts_with("error \"100\" is read as whole tokens")
+    assert typed("deposit $pool 100 USDC --use-decimals=false").starts_with("error \"100\" is read as whole tokens")
+    assert typed("lock 100 1y --no-use-decimals").starts_with("error \"100\" is read as whole tokens")
+}
+
+test "a share needs a percent sign" {
+    assert typed("withdraw 123 0.5") == "error \"0.5\" is unclear. For 0.5 percent write: aero withdraw 123 0.5%. For 50% of it write: aero withdraw 123 50%"
+    assert typed("withdraw 123 0.5%") == "fraction=0.005 position=123"
+    assert typed("withdraw 123 --fraction 0.5") == "fraction=0.5 position=123"
+    assert typed("withdraw 123 all") == "fraction=1 position=123"
+    assert percent_as_fraction(".%").is_none() && percent_as_fraction("%").is_none()
+}
+
+test "a joining word is dropped only between two tokens" {
+    assert typed("swap 1 FOR USDC") == "amount=1 from-token=FOR to-token=USDC use-decimals=true"
+    assert typed("swap 1 FOR for TO") == "amount=1 from-token=FOR to-token=TO use-decimals=true"
+    assert typed("swap ETH to USDC --amount 5") == "amount=5 from-token=ETH to-token=USDC"
+    assert typed("swap 1 ETH USDC to").starts_with("error ")
+    assert typed("pools FOR USDC") == "token0=FOR token1=USDC"
+    assert typed("pools ETH and USDC") == "token0=ETH token1=USDC"
+    assert typed("stocks buy 100 of NVDAc") == "amount=100 stock=NVDAc"
+}
+
+test "amounts and times are read as people write them" {
+    assert typed("stocks buy .5 NVDAc") == "amount=0.5 stock=NVDAc"
+    assert typed("swap 1e2 ETH USDC").starts_with("error \"1e2\" isn't an amount")
+    assert duration_seconds("1day") == .Some(86_400) && duration_seconds("2 weeks") == .Some(1_209_600) && duration_seconds("1year") == .Some(31_536_000)
+    assert duration_seconds("y").is_none() && duration_seconds("1.5y").is_none()
+    assert typed("lock 100 3d") == "error The shortest stake is one week, such as 1w"
+    assert !amount_text(1.0e22).contains(",") && !usd_text(1.0e22).contains(",")
+}
+
+priv fn coin(symbol: str, address: str) -> Token fails { Error } {
+    Token { chain_id: 8453, chain_name: "Base", symbol: symbol.clone(), address: Address.parse(address)?, decimals: 18, listed: true, emerging: false }
+}
+
+test "a token's symbol can't write to the terminal or the command line" {
+    let good = coin("AERO", "0x940181a94A35A4569E4529A3CDfB74e38FD98631")?
+    let bad_name = coin("US\u{1b}[2JDC", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")?
+    let flag = coin("--yes", "0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb")?
+    let all = [good.clone(), bad_name.clone(), flag.clone()]
+    assert token_word(all, good) == "AERO"
+    assert token_word(all, bad_name) == bad_name.address.text()
+    assert token_word(all, flag) == flag.address.text()
+    let s = Style { readable: true, color: false, width: 80 }
+    assert !table_text(s, [left("TOKEN")], [[c_of(bad_name.symbol)]]).contains("\u{1b}")
+    assert !facts_text(s, [("Token", c_of(bad_name.symbol))]).contains("\u{1b}")
+}
+
+// Saved lists
+
+/// What `tryAggregate` returns for `count` contracts that answered.
+priv fn facts_page(count: u64) -> str {
+    let rows: Vec<Val> = []
+    for i in 0..count { rows.push(.Tuple([.B(true), .Bytes([1u8, i.to_u8()])])) }
+    let data = calldata("f((bool,bytes)[])", [.Array(move rows)])
+    let out = "0x"
+    out.push(cut(hex(data), 10, 2 + data.len() * 2))
+    out
+}
+
+/// A request for facts about contract number `i`.
+priv fn facts_body(i: u64) -> str {
+    let to: Address = Address.parse("0xcA11bde05977b3631167028862bE2a173976CA11") ?? ADDRESS_ZERO
+    eth_call_body(to, calldata("tryAggregate(bool,(address,bytes)[])", [.B(false), .Array([.Tuple([.A(to), .Bytes([i.to_u8()])])])]))
+}
+
+priv struct Listed { calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64), page: str }
+
+priv layer Rpc.Pages(move listed: std.sync.Shared<Listed>): Rpc {
+    fn send(_url: str, bodies: [str], _max_in_flight: u64, _timeout_ms: u64) -> Vec<Reply> {
+        let out: Vec<Reply> = []
+        for _ in bodies {
+            out.push(listed.with({ l => let _ = l.calls.fetch_add(1, .SeqCst); parse_reply(std.bytes.of_str("{\"result\":\"${l.page}\"}"), false) }))
+        }
+        out
+    }
+}
+
+/// How many requests reach the node when `bodies` are read `times` times.
+priv fn reads(dir: str, page: str, bodies: [str], times: u64) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let listed = std.sync.Shared.new(Listed { page: page.clone() })
+    defer listed.release()
+    provide { Rpc.Pages(listed.share()), Rpc.Saved(dir.clone()) } { for _ in 0..times { let _ = Rpc.send("http://node", bodies, 1, 1000) } }
+    listed.with({ l => l.calls.load(.SeqCst) })
+}
+
+bundle ListTest = { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test }
+
+test "lists are saved, and only whole pages of them" {
+    provide { ListTest } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let page = facts_body(0)
+        let live = eth_call_body(ADDRESS_ZERO, calldata("aggregate3((address,bool,bytes)[])", [.Array([])]))
+        assert (scan_of(page) ?? "") == FACTS && scan_of(live).is_none()
+        assert reads(std.path.join(temp.path(), "a"), facts_page(3), [page.clone()], 3) == 1
+        // A node that lags behind answers with nothing, which mustn't stay for hours.
+        assert reads(std.path.join(temp.path(), "b"), facts_page(0), [page.clone()], 3) == 3
+        assert reads(std.path.join(temp.path(), "c"), "0x1234", [page.clone()], 3) == 3
+        assert reads(std.path.join(temp.path(), "d"), facts_page(3), [live.clone()], 3) == 3
+        assert reads("", facts_page(3), [page.clone()], 3) == 3
+    }
+}
+
+test "a page added later doesn't make a list look new, and a damaged list is read again" {
+    provide { ListTest } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "lists")
+        let first = facts_body(0)
+        let second = facts_body(1)
+        assert reads(dir, facts_page(3), [first.clone()], 1) == 1
+        let path = scan_path(dir, "http://node", FACTS)
+        let scan = read_scan(path)
+        let hour_ago = now_ms() - 3_600_000
+        scan.saved_ms = hour_ago
+        write_scan(path, scan)
+        assert reads(dir, facts_page(3), [first.clone(), second.clone()], 1) == 1
+        assert read_scan(path).saved_ms == hour_ago && read_scan(path).pages.len() == 2
+        // One changed character: the file goes, and the list is live again.
+        let text = read_file(path)?
+        remove_quiet(path)
+        write_private(path, "${cut(text, 0, text.len() - 3)}7${cut(text, text.len() - 2, text.len())}", false)?
+        assert reads(dir, facts_page(3), [first.clone(), second.clone()], 2) == 2
+        // Lists too old to use are read again as well.
+        let old = read_scan(path)
+        old.saved_ms = now_ms() - SCAN_MAX_AGE_MS - 1000
+        write_scan(path, old)
+        assert reads(dir, facts_page(3), [first.clone()], 1) == 1
+    }
+}
+
+test "the lists folder is private, and a link in its place isn't followed" {
+    provide { ListTest } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let page = facts_body(0)
+        let open = std.path.join(temp.path(), "open")
+        std.sys.Fs.create_dir_mode(open, 0o755)?
+        assert reads(open, facts_page(3), [page.clone()], 2) == 1
+        assert std.sys.Fs.stat(open)?.mode & 0o777 == 0o700
+        let real = std.path.join(temp.path(), "real")
+        let link = std.path.join(temp.path(), "link")
+        std.sys.Fs.create_dir_mode(real, 0o755)?
+        std.sys.Fs.symlink(real, link)?
+        assert reads(link, facts_page(3), [page.clone()], 2) == 2
+        assert std.sys.Fs.list(real)?.is_empty()
+    }
+}

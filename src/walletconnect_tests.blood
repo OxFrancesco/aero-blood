@@ -1,0 +1,341 @@
+namespace aero
+
+// A stub relay on localhost that is also the wallet at the other end. Its messages use the same
+// code as the CLI; walletconnect_crypto_tests.blood checks that code against the real libraries.
+
+const WC_ALICE: str = "0x1111111111111111111111111111111111111111"
+const WC_BOB: str = "0x2222222222222222222222222222222222222222"
+
+priv fn test_session(namespaces: str) -> Session {
+    Session { seed: [1u8; 32], topic: "session-1", key: [2u8; 32], expires_s: 2000, namespaces: namespaces.clone(), peer: "Test\u{1b}[2J wallet" }
+}
+priv fn space(name: str, methods: str, accounts: str) -> str { "{\"$name\":{\"accounts\":[$accounts],\"methods\":[$methods],\"events\":[]}}" }
+priv fn record_error(s: Session, chain_id: u64, address: str, at_s: u64) -> str {
+    let got: Result<SessionRecord, Error> = try session_record(s, .Some(chain_id), .Some(Address.parse(address) ?? ADDRESS_ZERO), at_s)
+    match move got { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+test "an account may send only on the chains it is listed for" {
+    let both = test_session(space("eip155", "\"eth_sendTransaction\"", "\"eip155:8453:$WC_ALICE\",\"eip155:10:$WC_BOB\",\"eip155:999999999999999999999999:$WC_ALICE\""))
+    let r = session_record(both, .Some(8453), .None, 1000)?
+    assert r.address.text() == WC_ALICE && r.chains() == [8453] && r.accounts.len() == 2 && r.peer == "Test[2J wallet"
+    assert r.json() == "{\n  \"version\": 2,\n  \"topic\": \"session-1\",\n  \"address\": \"$WC_ALICE\",\n  \"chains\": [\n    8453\n  ],\n  \"accounts\": [\n    {\n      \"chainId\": 8453,\n      \"address\": \"$WC_ALICE\"\n    },\n    {\n      \"chainId\": 10,\n      \"address\": \"$WC_BOB\"\n    }\n  ],\n  \"peer\": \"Test[2J wallet\"\n}"
+    assert record_error(both, 10, WC_ALICE, 1000).contains("does not authorize")
+    assert record_error(both, 10, WC_BOB, 1000) == ""
+}
+
+test "refuses expired sessions, revoked methods, bad accounts and wrong chain scopes" {
+    let send = "\"eth_sendTransaction\""
+    let alice = "\"eip155:8453:$WC_ALICE\""
+    assert record_error(test_session(space("eip155", send, alice)), 8453, WC_ALICE, 2000).contains("expired")
+    assert record_error(test_session(space("eip155", "\"personal_sign\"", alice)), 8453, WC_ALICE, 1000).contains("does not authorize")
+    assert record_error(test_session(space("eip155", send, "\"eip155:8453:bad\"")), 8453, WC_ALICE, 1000).contains("invalid account")
+    assert record_error(test_session(space("eip155:10", send, alice)), 8453, WC_ALICE, 1000).contains("does not authorize")
+    assert record_error(test_session(space("eip155:8453", send, alice)), 8453, WC_ALICE, 1000) == ""
+    assert record_error(test_session(space("cosmos", send, alice)), 8453, WC_ALICE, 1000).contains("does not authorize")
+    assert record_error(test_session("{\"eip155\":{\"chains\":[\"eip155:10\"],\"accounts\":[$alice],\"methods\":[$send]}}"), 8453, WC_ALICE, 1000).contains("does not authorize")
+    assert record_error(test_session("[]"), 8453, WC_ALICE, 1000).contains("unreadable")
+}
+
+// The stub
+
+priv struct Stub {
+    /// Where the test writes the pairing link.
+    link: str
+    /// What the wallet does with each request: `send`, `reject`, `fail`, `drop`, `bad-hash` or `silent`.
+    script: Vec<str>
+    keys: Vec<Topic> = []
+    session: str = ""
+    account: str
+    /// Messages the wallet leaves at the relay after pairing, for the next fetch.
+    later: Vec<str> = []
+    settlement: str = ""
+    /// Requests the wallet saw, and other events worth checking.
+    seen: Vec<str> = []
+    step: u64 = 0
+    /// The answer to send once the CLI is back after a dropped connection.
+    late: str = ""
+}
+
+priv fn stub_seal(w: Stub, topic: str, text: str) -> str needs { std.sys.Random } {
+    let nonce = fresh_nonce() ?? [0u8; 12]
+    for k in w.keys { if k.name == topic { return seal_envelope(k.key, nonce, text) ?? "" } }
+    ""
+}
+
+priv fn stub_send(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    let _sent: Option<()> = try { std.sys.Net.send(fd, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None))? }
+}
+
+priv fn stub_deliver(fd: std.os.Fd, topic: str, sealed: str) needs { std.sys.Net } {
+    stub_send(fd, "{\"id\":1766000000000000001,\"jsonrpc\":\"2.0\",\"method\":\"irn_subscription\",\"params\":{\"id\":\"s\",\"data\":{\"topic\":\"$topic\",\"message\":\"$sealed\",\"publishedAt\":1,\"tag\":0}}}")
+}
+
+/// Answers the proposal: approves it with `account`, or refuses.
+priv fn stub_propose(mut w: Stub, fd: std.os.Fd, topic: str, sealed: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
+    let link = ""
+    for _ in 0..200 {
+        link = read_file(w.link) ?? ""
+        if link.contains("symKey=") && link.len() > 100 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let parts = link.split("symKey=")
+    w.keys.push(Topic { name: topic.clone(), key: bytes_32(parts[1])? })
+    let text = open_envelope(w.keys[0].key, sealed)?
+    let m = read_wallet_message(text) ?? fail bad("unreadable proposal")
+    w.seen.push("propose ${m.params.contains("\"chains\":[\"eip155:8453\",\"eip155:1\"")}")
+    if w.script.contains("decline") {
+        stub_deliver(fd, topic, stub_seal(w, topic, "{\"id\":${m.id},\"jsonrpc\":\"2.0\",\"error\":{\"code\":5000,\"message\":\"User rejected.\"}}"))
+        return
+    }
+    let proposer: Option<str> = try { std.json.Cursor.new(std.bytes.of_str(m.params)).field("proposer")?.field("publicKey")?.as_str()? }
+    let mine = random_32()?
+    let public = std.enc.hex_str(std.crypto.x25519_public(mine))
+    let key = session_key(mine, bytes_32(proposer ?? "")?)?
+    w.session = topic_of(key)
+    w.keys.push(Topic { name: w.session.clone(), key })
+    stub_deliver(fd, topic, stub_seal(w, topic, "{\"id\":${m.id},\"jsonrpc\":\"2.0\",\"result\":{\"relay\":{\"protocol\":\"irn\"},\"responderPublicKey\":\"$public\"}}"))
+    let settle = "{\"relay\":{\"protocol\":\"irn\"},\"controller\":{\"publicKey\":\"${if w.script.contains("impostor") { std.enc.hex_str([7u8; 32]) } else { public }}\",\"metadata\":{\"name\":\"Stub\\u001b[2J wallet\"}},\"expiry\":${now_s() + 604_800},\"namespaces\":${space("eip155", "\"eth_sendTransaction\"", "\"eip155:8453:${w.account}\"")}}"
+    w.settlement = stub_seal(w, w.session, request_text(1766000000000001, "wc_sessionSettle", settle))
+}
+
+/// Does the next step of the script with a request. Returns false to drop the connection.
+priv fn stub_request(mut w: Stub, fd: std.os.Fd, m: WalletMessage) -> bool needs { std.sys.Net, std.sys.Random } {
+    let step = if w.step < w.script.len() { w.script[w.step].clone() } else { "silent" }
+    w.step += 1
+    w.seen.push(m.params.clone())
+    let hash = "0x${std.enc.hex_str([0xabu8; 32])}"
+    if step == "end" { stub_deliver(fd, w.session, stub_seal(w, w.session, request_text(1766000000003000, "wc_sessionDelete", "{\"code\":6000,\"message\":\"bye\"}"))); return true }
+    let answer = if step == "null-reject" { "\"result\":null,\"error\":{\"code\":4001,\"message\":\"no\"}" } else if step == "send" || step == "drop" { "\"result\":\"$hash\"" }
+        else if step == "reject" { "\"error\":{\"code\":4001,\"message\":\"no\"}" }
+        else if step == "fail" { "\"error\":{\"code\":-32000,\"message\":\"broken\"}" }
+        else { "\"result\":\"0x12\"" }
+    if step == "silent" { return true }
+    // An answer to some other request comes first.
+    stub_deliver(fd, w.session, stub_seal(w, w.session, "{\"id\":5,\"jsonrpc\":\"2.0\",\"result\":\"0x${std.enc.hex_str([0xcdu8; 32])}\"}"))
+    let sealed = stub_seal(w, w.session, "{\"id\":${m.id},\"jsonrpc\":\"2.0\",$answer}")
+    if step == "drop" { w.late = sealed; return false }
+    stub_deliver(fd, w.session, sealed)
+    true
+}
+
+/// One relay request. Returns false to drop the connection.
+priv fn stub_frame(mut w: Stub, fd: std.os.Fd, text: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let keep = true
+    let read: Option<()> = try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(text))
+        let method = doc.str_or("method", "")?
+        if method.is_empty() { return true }
+        let id = doc.field("id")?.as_str()?
+        let params = doc.field("params")?
+        let ok = "{\"id\":\"$id\",\"jsonrpc\":\"2.0\",\"result\":true}"
+        if method == "irn_batchFetchMessages" {
+            let list: Vec<str> = []
+            for m in w.later { list.push("{\"topic\":\"${w.session}\",\"message\":\"${stub_seal(w, w.session, m)}\",\"publishedAt\":${list.len() + 1}}") }
+            w.later.clear()
+            stub_send(fd, "{\"id\":\"$id\",\"jsonrpc\":\"2.0\",\"result\":{\"messages\":[${join(list, ",")}],\"hasMore\":false}}")
+        } else if method == "wc_proposeSession" {
+            stub_send(fd, ok)
+            stub_propose(mut w, fd, params.field("pairingTopic")?.as_str()?, params.field("sessionProposal")?.as_str()?)?
+        } else if method == "irn_publish" {
+            stub_send(fd, ok)
+            let topic = params.field("topic")?.as_str()?
+            let sealed = params.field("message")?.as_str()?
+            for i in 0..w.keys.len() {
+                if w.keys[i].name != topic { continue }
+                let opened = open_envelope(w.keys[i].key, sealed)?
+                let m = read_wallet_message(opened) ?? continue
+                w.seen.push("${params.u64_or("tag", 0)?} ${m.method}")
+                if m.method == "wc_sessionRequest" { keep = stub_request(mut w, fd, m) }
+            }
+        } else {
+            stub_send(fd, ok)
+            let topic = params.str_or("topic", "")?
+            // The settlement waits until the CLI listens, and is sent twice as relays may do.
+            if topic == w.session && !w.settlement.is_empty() {
+                stub_deliver(fd, topic, w.settlement)
+                stub_deliver(fd, topic, w.settlement)
+                w.settlement = ""
+            }
+            if method == "irn_batchSubscribe" && !w.late.is_empty() { stub_deliver(fd, w.session, w.late) }
+        }
+    }
+    keep && read.is_some()
+}
+
+/// Serves one connection after the other until `done` is set, and returns what the wallet saw.
+priv fn stub_serve(listener: std.os.Fd, link: str, account: str, script: Vec<str>, later: Vec<str>, done: std.sync.Atomic<bool>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let w = Stub { link: link.clone(), account: account.clone(), script: script.clone(), later: later.clone() }
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while !done.load(.Acquire) && std.sys.Clock.now() < until {
+        if (try std.sys.Net.set_nonblocking(listener, true)).is_err() { break }
+        let came: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+        match move came {
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(5))
+            .Ok(fd) => {
+                let _blocking: Option<()> = try { std.sys.Net.set_nonblocking(fd, false)? }
+                stub_connection(mut w, fd)
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+    }
+    w.seen.clone()
+}
+
+priv fn stub_connection(mut w: Stub, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    let open = false
+    while (std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0) > 0 {
+        if !open {
+            let scanned: u64 = 0
+            let .Whole { head, .. } = http.next_head(rx, mut scanned, http.ConnLimits { max_head: 16_384 }) else { continue }
+            if !http.target(rx, head).starts_with("/?auth=eyJ") { return }
+            let tx = std.bytes.Bytes.new()
+            let _up = http.write_websocket_upgrade(mut tx, header_text(rx, head, "Sec-WebSocket-Key"), "", http.date_header(std.sys.Clock.wall()))
+            let _sent: Option<()> = try { std.sys.Net.send(fd, tx)? }
+            rx.clear()
+            open = true
+            continue
+        }
+        loop {
+            let .Frame { frame, consumed } = http.ws_decode_frame(rx, 1_000_000) else { break }
+            rx.consume(consumed)
+            if frame.opcode == http.WS_OPCODE_CLOSE { return }
+            if frame.opcode == http.WS_OPCODE_TEXT { if !stub_frame(mut w, fd, std.text.from_utf8_lossy(frame.payload)) { return } }
+        }
+    }
+}
+
+bundle WcTest = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, Stop.Never,
+    std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, std.tasks.PoolTasks,
+}
+
+/// What a whole run gave: the pairing record or failure, an answer for each request or why the
+/// session couldn't be opened, what the wallet saw, and which files are left before disconnecting.
+priv struct Run { paired: str, answers: Vec<str>, seen: Vec<str>, record: bool, keys: bool }
+
+priv fn answer_text(a: Answer) -> str { match a { .Sent(h) => h.clone(), .Refused(why) => "refused: $why", .Unavailable(why) => "unavailable: $why", .Unknown(why) => "unknown: $why", .Waited => "" } }
+
+/// Pairs, opens the session, asks for one transaction per step of `script`, and disconnects.
+priv fn play(script: Vec<str>, later: Vec<str>) -> Run needs { WalletIo, Stop, std.sys.Env.TestControl, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let dir = wallet_home()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let link = std.path.join(dir.path(), "link")
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Env.TestControl.set("WALLETCONNECT_RELAY_URL", "ws://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+    save_browser_wallet(Address.parse(WC_BOB)?, "Old wallet")?
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let run = Run { paired: "", answers: [], seen: [], record: false, keys: false }
+    let account = WC_ALICE
+    let seen = scope {
+        let t = fork { stub_serve(listener, link, account, script, later, done) }
+        play_cli(mut run, link, script)
+        done.store(true, .Release)
+        std.tasks.Task.join_ok(move t)
+    }
+    run.seen = move seen
+    run
+}
+
+priv fn play_cli(mut run: Run, link: str, script: Vec<str>) needs { WalletIo, Stop } {
+    let paired: Result<SessionRecord, Error> = try connect_wallet_connect(8453, { text => let _saved: Option<()> = try { write_private(link, text, false)? } })
+    match move paired {
+        .Err(e) => { run.paired = "failed: ${e.message}"; run.record = std.sys.Fs.exists(wallet_file(WC_RECORD)) ?? true; return }
+        .Ok(r) => { run.paired = "${r.peer} ${r.address.text()}" }
+    }
+    let tx = Tx { from: Address.parse(WC_ALICE) ?? ADDRESS_ZERO, to: Address.parse(WC_BOB) ?? ADDRESS_ZERO, data: [0x12, 0x34], value: u(15) }
+    let opened: Result<Phone, Error> = try Phone.open(8453, tx.from)
+    match move opened {
+        .Err(e) => run.answers.push("failed: ${e.message}")
+        .Ok(p) => {
+            for step in script { if step != "silent" { run.answers.push(answer_text(p.ask(tx, 8453))) } }
+            run.answers.push(answer_text(p.ask(tx, 10)))
+            p.wait(20)
+            p.close()
+        }
+    }
+    run.record = std.sys.Fs.exists(wallet_file(WC_RECORD)) ?? false
+    run.keys = std.sys.Fs.exists(wallet_file(WC_KEYS)) ?? false
+    let _gone: Option<bool> = try { disconnect_wallet_connect()? }
+}
+
+test "pairs, sends, refuses other chains and says goodbye" {
+    provide { WcTest } {
+        let run = play(["send", "reject", "fail", "bad-hash"], [])?
+        assert run.paired == "Stub[2J wallet $WC_ALICE"
+        assert run.answers[0] == "0x${std.enc.hex_str([0xabu8; 32])}"
+        assert run.answers[1].starts_with("refused: The wallet rejected")
+        assert run.answers[2] == "unknown: broken (code -32000)"
+        assert run.answers[3] == "unknown: the wallet returned an invalid transaction hash"
+        assert run.answers[4].contains("does not authorize this account and chain")
+        assert run.record && run.keys
+        let requests: Vec<str> = []
+        let kinds: Vec<str> = []
+        for s in run.seen { if s.starts_with("{") { requests.push(s.clone()) } else { kinds.push(s.clone()) } }
+        assert kinds == ["propose true", "1103 ", "1108 wc_sessionRequest", "1108 wc_sessionRequest", "1108 wc_sessionRequest", "1108 wc_sessionRequest", "1112 wc_sessionDelete"]
+        assert requests[0].starts_with("{\"request\":{\"method\":\"eth_sendTransaction\",\"params\":[{\"from\":\"$WC_ALICE\",\"to\":\"$WC_BOB\",\"data\":\"0x1234\",\"value\":\"0xf\"}],\"expiryTimestamp\":")
+        assert requests[0].ends_with("},\"chainId\":\"eip155:8453\"}")
+    }
+}
+
+test "a lost connection is renewed without asking twice" {
+    provide { WcTest } {
+        let run = play(["drop"], [])?
+        assert run.answers[0] == "0x${std.enc.hex_str([0xabu8; 32])}"
+        let asked: u64 = 0
+        for s in run.seen { if s == "1108 wc_sessionRequest" { asked += 1 } }
+        assert asked == 1
+    }
+}
+
+test "a declined or forged pairing selects nothing" {
+    provide { WcTest } {
+        let declined = play(["decline"], [])?
+        assert declined.paired == "failed: User rejected. (code 5000)" && !declined.record
+        let forged = play(["impostor"], [])?
+        assert forged.paired.contains("different wallet") && !forged.record
+    }
+}
+
+test "changes the wallet made while the CLI was away count before the next request" {
+    provide { WcTest } {
+        let ended = play(["silent"], [request_text(1766000000001000, "wc_sessionDelete", "{\"code\":6000,\"message\":\"bye\"}")])?
+        assert ended.answers == ["failed: the wallet ended the WalletConnect session; run: aero wallet connect"] && !ended.record && !ended.keys
+        let moved = play(["silent"], [request_text(1766000000001000, "wc_sessionUpdate", "{\"namespaces\":${space("eip155", "\"eth_sendTransaction\"", "\"eip155:8453:$WC_BOB\"")}}")])?
+        assert moved.answers[0].contains("does not authorize") && !moved.record && !moved.keys
+        let event = "{\"event\":{\"name\":\"accountsChanged\",\"data\":[\"@\"]},\"chainId\":\"eip155:8453\"}"
+        let switched = play(["silent"], [request_text(1766000000001000, "wc_sessionEvent", event.replace("@", WC_BOB))])?
+        assert switched.answers[0].contains("another account") && !switched.record
+        let same = play(["send"], [request_text(1766000000001000, "wc_sessionEvent", event.replace("@", "eip155:8453:$WC_ALICE"))])?
+        assert same.answers[0].starts_with("0xab") && same.record
+    }
+}
+
+test "a session that ends during a request ends the wait" {
+    provide { WcTest } {
+        let start = std.sys.Clock.now()
+        let run = play(["null-reject", "end"], [])?
+        assert run.answers[0].starts_with("refused: The wallet rejected")
+        assert run.answers[1] == "unknown: the wallet ended the WalletConnect session; run: aero wallet connect"
+        assert run.answers[2].starts_with("unavailable:") && !run.record && !run.keys
+        assert std.sys.Clock.now() - start < 10_000_000_000
+    }
+}
+
+test "only the account in use on a supported chain counts as unchanged" {
+    let mine = Address.parse(WC_ALICE)?
+    for x in [(WC_ALICE, true), ("eip155:8453:$WC_ALICE", true), ("eip155:5:$WC_ALICE", false), ("x$WC_ALICE", false), (WC_BOB, false), ("", false)] {
+        assert keeps_account("{\"event\":{\"data\":[\"${x.0}\"]}}", mine) == x.1
+    }
+}
+
+test "an old session update can't undo a newer one" {
+    provide { WcTest } {
+        let narrow = "{\"namespaces\":${space("eip155", "\"eth_sendTransaction\"", "\"eip155:8453:$WC_BOB\"")}}"
+        let wide = "{\"namespaces\":${space("eip155", "\"eth_sendTransaction\"", "\"eip155:8453:$WC_ALICE\"")}}"
+        let run = play(["send"], [request_text(1766000000002000, "wc_sessionUpdate", wide), request_text(1766000000001000, "wc_sessionUpdate", narrow)])?
+        assert run.answers[0].starts_with("0xab") && run.record
+    }
+}

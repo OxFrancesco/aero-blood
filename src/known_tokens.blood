@@ -47,3 +47,11 @@ pub fn known_tokens(chain_id: u64) -> Vec<KnownToken> {
         _ => []
     }
 }
+
+/// The usual name of a bridged token whose contract calls itself the same as the real one.
+pub fn bridged_name(chain_id: u64, a: Address) -> Option<str> {
+    let old: str = match chain_id { 10 => "0x7F5c764cBc14f9669B88837ca1490cCa17c31607", 42161 => "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8", _ => return .None }
+    let it: Option<Address> = try { Address.parse(old)? }
+    if it is .Some(x) { if x == a { return .Some("USDC.e") } }
+    .None
+}

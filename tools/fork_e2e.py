@@ -9,7 +9,7 @@ could be replayed on a live network. Needs `anvil`.
 `fork_state.py` keeps the state of the pinned block in ~/.cache/aero-fork, so only the first run
 fetches it. Needs `faketime` to skip ahead in time.
 """
-import json, os, shutil, signal, subprocess, sys, tempfile, time, urllib.request
+import hashlib, json, os, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.request
 
 AERO_BIN = os.path.abspath(sys.argv[1])
 ONLY = sys.argv[2:]
@@ -26,7 +26,13 @@ class Fork:
     def __init__(self, port):
         self.url = f'http://127.0.0.1:{port}'
         self.home = tempfile.mkdtemp(prefix='aero-fork-')
-        if WARM: shutil.copytree(WARM, self.home, dirs_exist_ok=True)
+        if WARM:
+            shutil.copytree(WARM, self.home, dirs_exist_ok=True)
+            # Saved facts are filed by endpoint, and the fork is another endpoint than the one they came from.
+            tag = lambda url: hashlib.sha256(url.encode()).hexdigest()[:16]
+            for d, _, files in os.walk(self.home):
+                for name in files:
+                    if tag(UPSTREAM) in name: shutil.copy(os.path.join(d, name), os.path.join(d, name.replace(tag(UPSTREAM), tag(self.url))))
         self.log = open(os.path.join(self.home, 'anvil.log'), 'w')
         self.anvil = subprocess.Popen(['anvil', '--fork-url', UPSTREAM, '--port', str(port), '--chain-id', '31337', '--auto-impersonate', '--retries', '10', '--timeout', '30000', '--silent', '--fork-block-number', BLOCK], stdout=self.log, stderr=self.log)
         for _ in range(100):
@@ -55,11 +61,15 @@ class Fork:
     def run(self, *words):
         """Builds a plan and executes it. Returns the plan and the receipts."""
         plan = self.aero(*words, '--dry-run', '--wallet', ME)
+        self.note(words)
         done = []
         for t in plan['transactions']:
             tx = {'from': ME, 'to': t['to'], 'data': t['data'], 'value': hex(int(t.get('value') or 0)), 'gas': hex(12_000_000)}
             h = self.rpc('eth_sendTransaction', tx)
-            r = self.rpc('eth_getTransactionReceipt', h)
+            for _ in range(600):
+                r = self.rpc('eth_getTransactionReceipt', h)
+                if r: break
+                time.sleep(0.05)
             if int(r['status'], 16) != 1:
                 try: self.rpc('eth_call', {**tx}, 'latest'); why = 'no reason'
                 except RuntimeError as e: why = str(e)[:500]
@@ -67,12 +77,15 @@ class Fork:
             done.append(r)
         return plan, done
 
+    def note(self, words):
+        if os.environ.get('AERO_FORK_STEPS'): print(f'      {time.time() - START:5.1f}s  planned {" ".join(map(str, words))}', flush=True)
+
     def balance(self, token, who=ME):
         if token == 'ETH': return int(self.rpc('eth_getBalance', who, 'latest'), 16)
         return int(self.rpc('eth_call', {'to': token, 'data': '0x70a08231' + who[2:].lower().rjust(64, '0')}, 'latest'), 16)
 
     def pass_time(self, seconds):
-        self.rpc('evm_increaseTime', seconds); self.rpc('evm_mine'); self.ahead += seconds
+        self.rpc('anvil_mine', hex(200), hex(seconds // 200)); self.ahead += seconds
 
     def stop(self, save=False):
         """An interrupt makes anvil write the state it read to ~/.foundry/cache, where the next fork finds it."""
@@ -95,7 +108,8 @@ def swaps(f):
     check('swap USDC to ETH', f.balance('ETH') > before)
     before = f.balance(WETH); f.run('swap', '100', 'USDC', WETH)
     check('swap USDC to WETH', f.balance(WETH) > before)
-    f.run('swap', '0.1', 'ETH', 'WETH'); check('wrap ETH', f.balance(WETH) >= before + 10**17)
+    refused = f.aero('swap', '0.1', 'ETH', 'WETH', '--dry-run', '--wallet', ME, ok=False)
+    check('swapping ETH for WETH is refused in plain words', 'same coin' in str(refused), str(refused).strip()[:120])
     token = token_of(f); before = f.balance(token); f.run('swap', '0.2', 'ETH', 'AERO')
     check('swap ETH to AERO', f.balance(token) > before, f'{(f.balance(token) - before) / 1e18:.2f} AERO')
     f.run('swap', '10', 'AERO', 'USDC'); check('swap AERO to USDC', True)
@@ -117,6 +131,8 @@ def liquidity(f, pool, name):
     value = position_usdc(mine[0]); check(f'{name} deposit is worth what was paid', 300 < value < 500, f'{value:.2f} USDC')
     f.run('stake', ident)
     held = position(f, pool, ident); check(f'{name} stake', held['staked'] != '0')
+    refused = f.aero('claim-emissions', ident, '--dry-run', '--wallet', ME, ok=False)
+    check(f'{name} claiming right away is refused, because it would lose the reward', 'moments ago' in str(refused), str(refused).strip()[:150])
     f.pass_time(3600)
     held = position(f, pool, ident); check(f'{name} earns AERO', int(held['emissions_earned']) > 0, f"{int(held['emissions_earned']) / 1e18:.6f} AERO in an hour")
     before = f.balance(token_of(f)); f.run('claim-emissions', ident)
@@ -214,15 +230,21 @@ if len(ONLY) != 1:
     time.sleep(1)
     bad = 0
     try:
-        os.environ['AERO_WARM'] = globals()['WARM'] = warm()
         done = f'{cache}/{BLOCK}.primed'
+        if os.path.exists(done): ask('/quiet')
+        os.environ['AERO_WARM'] = globals()['WARM'] = warm()
         if not os.path.exists(done):
             first = Fork(18544)
             for words in READS: first.aero(*words)
             first.stop(save=True); open(done, 'w').close()
         print(f'ready after {time.time() - START:.0f}s', flush=True)
-        jobs = [(g, subprocess.Popen([sys.executable, __file__, AERO_BIN, g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for g in (ONLY or GROUPS)]
-        for g, p in jobs: out = p.communicate()[0]; bad += p.returncode != 0; print(f'== {g}\n{out}', end='', flush=True)
+        jobs = [(g, subprocess.Popen([sys.executable, '-u', __file__, AERO_BIN, g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for g in (ONLY or GROUPS)]
+        def show(name, lines):
+            for line in lines: print(f'{name:8}{line}', end='', flush=True)
+        readers = [threading.Thread(target=show, args=(g, p.stdout)) for g, p in jobs]
+        for r in readers: r.start()
+        for r in readers: r.join()
+        bad = sum(p.wait() != 0 for _, p in jobs)
         print('state:', ask('/save'), f'{time.time() - START:.0f}s')
     finally: state.terminate()
     sys.exit(1 if bad else 0)

@@ -17,7 +17,7 @@ KEPT = {'eth_getStorageAt', 'eth_getCode', 'eth_getBalance', 'eth_getTransaction
 kept = json.load(open(FILE)) if os.path.exists(FILE) else {}
 kept = {k: v for k, v in kept.items() if not k.startswith('eth_call ')}
 wanted, lock, turn, last = set(), threading.Lock(), threading.Lock(), [0.0]
-misses, missed, refused = [0], [], {}
+misses, missed, refused, tracing = [0], [], {}, [True]
 
 
 def post(url, body, tries=8):
@@ -37,7 +37,9 @@ def post(url, body, tries=8):
 def key(method, params): return method + ' ' + json.dumps(params).lower()
 
 
-def pinned(params): return [BLOCK if p in ('latest', 'pending') else p for p in params]
+def pinned(params):
+    # anvil names the block by its hash. There is only one block here.
+    return [BLOCK if p in ('latest', 'pending') or isinstance(p, dict) and 'blockHash' in p else p for p in params]
 
 
 def answer(call):
@@ -47,7 +49,7 @@ def answer(call):
     if method == 'net_version': return {'result': '8453'}
     k = key(method, params)
     if k in kept: return {'result': kept[k]}
-    if method == 'eth_call':
+    if method == 'eth_call' and tracing[0]:
         # Which slots the call reads, so a fork that repeats it finds them here.
         traced = post(TRACER, {'jsonrpc': '2.0', 'id': 1, 'method': 'eth_createAccessList', 'params': [{'from': '0x' + '11' * 20, **params[0]}, params[1]]})
         if 'error' in traced: refused['trace: ' + str(traced['error'])[:120]] = refused.get('trace: ' + str(traced['error'])[:120], 0) + 1
@@ -55,7 +57,7 @@ def answer(call):
             for a in traced.get('result', {}).get('accessList', []):
                 wanted.add((a['address'].lower(), None)); wanted.update((a['address'].lower(), s) for s in a['storageKeys'])
             wanted.add((params[0]['to'].lower(), None))
-    else: misses[0] += 1; missed.append(k[:150])
+    elif method != 'eth_call': misses[0] += 1; missed.append(k[:150])
     a = post(STATE if method != 'eth_call' or len(params) < 3 else TRACER, {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params})
     if 'result' in a and method in KEPT and a['result'] is not None:
         with lock: kept[k] = a['result']
@@ -97,11 +99,14 @@ def slot_key(params):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    # Headers and body leave together. Two small writes would cost 40 ms on every request.
+    disable_nagle_algorithm, wbufsize = True, -1
     def log_message(self, *_): pass
     def do_POST(self):
         body = self.rfile.read(int(self.headers['content-length'] or 0))
         try:
             if self.path == '/fill': out = fill()
+            elif self.path == '/quiet': tracing[0] = False; out = {}
             elif self.path == '/save': save(); out = {'misses': misses[0], 'kept': len(kept), 'last': missed[-3:]}
             else:
                 calls = json.loads(body); many = isinstance(calls, list); done = []
@@ -112,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e: out = {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32000, 'message': f'{type(e).__name__}: {e}'}}
         data = json.dumps(out).encode()
         self.send_response(200); self.send_header('content-type', 'application/json'); self.send_header('content-length', str(len(data))); self.end_headers()
-        try: self.wfile.write(data)
+        try: self.wfile.write(data); self.wfile.flush()
         except OSError: pass
 
 

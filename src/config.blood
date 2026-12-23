@@ -189,7 +189,7 @@ pub fn read_backups(url: str) -> Vec<str> {
     match url {
         "https://base-mainnet.g.alchemy.com/public" => ["https://base.gateway.tenderly.co", "https://mainnet.base.org", "https://base.drpc.org"]
         "https://optimism-mainnet.wallet.coinbase.com" => ["https://mainnet.optimism.io", "https://optimism.gateway.tenderly.co", "https://optimism.drpc.org"]
-        "https://ethereum-rpc.publicnode.com" => ["https://eth.drpc.org", "https://ethereum.gateway.tenderly.co"]
+        "https://ethereum-rpc.publicnode.com" => ["https://eth.drpc.org", "https://ethereum.gateway.tenderly.co", "https://cloudflare-eth.com"]
         "https://arb1.arbitrum.io/rpc" => ["https://arbitrum.drpc.org", "https://arbitrum.gateway.tenderly.co"]
         "https://ink.drpc.org" => ["https://rpc-gel.inkonchain.com", "https://rpc-qnd.inkonchain.com"]
         _ => []

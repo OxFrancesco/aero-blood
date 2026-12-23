@@ -140,7 +140,8 @@ pub fn split_stake(total: uint.U256, weights: [u64]) -> Vec<uint.U256> {
 /// Gas the local message to Base's own voter may use.
 const LOCAL_GAS: u64 = 5_000_000
 
-/// Points the whole of a stake at `pools` on Base. `weights` are in hundredths of a percent.
+/// Points a stake at `pools` on Base, except for a part that already directs rewards on another
+/// network. `weights` are in hundredths of a percent.
 pub fn Client.allocate(mut c: Client, id: uint.U256, pools: [Address], weights: [u64]) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
     let voter = root_only(c.settings.voter)?
     if pools.is_empty() || pools.len() != weights.len() { fail bad("Name at least one pool and its share") }
@@ -150,13 +151,14 @@ pub fn Client.allocate(mut c: Client, id: uint.U256, pools: [Address], weights: 
     let stake = c.get_stake(id)?
     let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
     if stake.free_at > now { fail bad("Stake #${dec(id)} can change its pools again in ${wait_text(stake.free_at - now)}") }
-    let reads: Vec<Read> = [read_of("allocationChainAmounts", voter, "allocationChainAmounts(uint256,uint256)", [.U(id), n(ROOT_CHAIN)]), read_of("chains", voter, "tokenStates(uint256)", [.U(id)])]
+    let reads: Vec<Read> = [read_of("allocationChainAmounts", voter, "allocationChainAmounts(uint256,uint256)", [.U(id), n(ROOT_CHAIN)]), read_of("allocationChainAmounts", voter, "allocationChainAmounts(uint256,uint256)", [.U(id), n(0)])]
     for p in pools { reads.push(read_of("targetToGauge", c.settings.registry, "targetToGauge(address)", [.A(p)])) }
     let data = c.read_all(reads)?
-    let budget = word_at(data[0], 0)?
-    let elsewhere = word_at(data[1], 0)?
-    if elsewhere.gt(budget) { fail bad("Part of stake #${dec(id)} directs rewards on another network. Move it back at app.aero.xyz first.") }
-    let parts = split_stake(stake.amount, weights)
+    // Power that directs nothing is parked on a chain numbered 0, and is moved to Base from there.
+    let parked = word_at(data[1], 0)?
+    let budget = word_at(data[0], 0)?.wrapping_add(parked)
+    if budget.is_zero() { fail bad(if stake.amount.is_zero() { "Stake #${dec(id)} is empty" } else { "All of stake #${dec(id)} directs rewards on another network. Move it back at app.aero.xyz first." }) }
+    let parts = split_stake(budget, weights)
     let rows: Vec<(Address, uint.U256)> = []
     for i in 0..pools.len() {
         let gauge = address_at(data[2 + i], 0)?
@@ -166,8 +168,8 @@ pub fn Client.allocate(mut c: Client, id: uint.U256, pools: [Address], weights: 
     }
     rows.sort_by { x, y => if x.0 < y.0 { .Less } else { .Greater } }
     let gauges: Vec<Val> = [.Tuple([.A(r.0), .U(r.1), .Bytes([])]) for r in rows]
-    // A new stake first gives its whole power to Base.
-    let chains: Vec<Val> = if stake.amount.gt(budget) { [.Tuple([n(ROOT_CHAIN), .U(stake.amount.wrapping_sub(budget)), n(LOCAL_GAS), n(0)])] } else { [] }
+    // Sent even when nothing is parked, because it also tells the voter about a stake that was extended.
+    let chains: Vec<Val> = [.Tuple([n(ROOT_CHAIN), .U(parked), n(LOCAL_GAS), n(0)])]
     [call_tx(c, voter, "allocate(uint256,(uint256,uint128,uint256,uint256)[],(uint256,uint256,uint256,(address,uint128,bytes)[])[],address)", [
         .U(id), .Array(move chains), .Array([.Tuple([n(ROOT_CHAIN), n(LOCAL_GAS), n(0), .Array(move gauges)])]), .A(c.signer()?),
     ])?]

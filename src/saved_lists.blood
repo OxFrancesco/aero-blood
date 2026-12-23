@@ -1,16 +1,15 @@
 namespace aero
 
-// The pool and token lists take hundreds of requests to read and hardly change, so they're kept on
-// disk. Prices, balances, reserves and quotes always come from the chain.
+// The pool and token lists take many requests to read and what they say never changes, such as a
+// pool's tokens or a token's symbol, so they're kept on disk. Prices, balances, reserves and quotes
+// always come from the chain.
 
 /// How long saved lists are used. A pool made since then is missing from routes until it ends.
 const SCAN_MAX_AGE_MS: u64 = 21_600_000
-/// Sugar's `forSwaps(uint256,uint256)` and `tokens(uint256,uint256,address,address[])`.
 /// `tryAggregate(bool,(address,bytes)[])`, which `Client.many` uses only for facts that don't change.
 const FACTS: str = "bce38bd7"
 
-/// Which saved list a request belongs to. A read of a few named tokens has a longer argument list
-/// than a page of the full scan, and always goes to the chain.
+/// Which saved list a request belongs to.
 priv fn scan_of(body: str) -> Option<str> {
     let start = "\"data\":\"0x"
     let .Some(at) = (try body.find(start)).ok() else { return .None }
