@@ -296,7 +296,8 @@ priv fn is_same_plan(a: Execution, b: Execution) -> bool {
 /// `url` is the chain's RPC. With a `key` this program signs and broadcasts. Without one, `wallet`
 /// does both; either way it's told when there is nothing to do but wait.
 ///
-/// A plan that fails before any step went out is cancelled, so it doesn't block the wallet.
+/// A plan that fails before any step went out is cancelled, so it doesn't block the wallet. A
+/// saved plan stays when only the wallet could not be reached, or the person stopped Aero.
 pub fn send_plan(mut e: Execution, url: str, name: str, key: Option<[u8; 32]>, wallet: Ask -> Answer from { wallet }) -> Vec<str>
     needs { Rpc, Curve, Stop, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { Error }
 {
@@ -313,7 +314,9 @@ pub fn send_guarded_plan(mut e: Execution, url: str, name: str, key: Option<[u8;
     let can_sign = key.is_some() || e.needs_signer()
     let lock = lock_wallet(e.chain_id, e.sender)?
     defer unlock_wallet(lock)
+    let saved = false
     if load_execution(e.id)? is .Some(stored) {
+        saved = true
         if !is_same_plan(stored, e) { fail bad("Stored execution does not match the reviewed plan") }
         e.status = stored.status
         for i in 0..e.steps.len() { e.steps[i].state = stored.steps[i].state; e.steps[i].hash = stored.steps[i].hash.clone() }
@@ -327,18 +330,20 @@ pub fn send_guarded_plan(mut e: Execution, url: str, name: str, key: Option<[u8;
         }
     }
     save_execution(e)?
-    let sent: Result<Vec<str>, Error> = try send_steps(mut e, url, name, key, wallet, guard, log)
+    let unreached = false
+    let sent: Result<Vec<str>, Error> = try send_steps(mut e, url, name, key, wallet, guard, log, mut unreached)
     match move sent {
         .Ok(hashes) => hashes
         .Err(error) => {
             let why = error.message.clone()
-            if e.status is .Active && e.is_untouched() { e.status = .Cancelled; save_execution(e)? }
+            let keep = saved && (unreached || Stop.requested())
+            if e.status is .Active && e.is_untouched() && !keep { e.status = .Cancelled; save_execution(e)? }
             fail bad(why)
         }
     }
 }
 
-priv fn send_steps(mut e: Execution, url: str, name: str, key: Option<[u8; 32]>, wallet: Ask -> Answer from { wallet }, guard: () -> Option<Error>, log: (str) -> ()) -> Vec<str>
+priv fn send_steps(mut e: Execution, url: str, name: str, key: Option<[u8; 32]>, wallet: Ask -> Answer from { wallet }, guard: () -> Option<Error>, log: (str) -> (), mut unreached: bool) -> Vec<str>
     needs { Rpc, Curve, Stop, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error }
 {
     let hashes: Vec<str> = []
@@ -354,8 +359,9 @@ priv fn send_steps(mut e: Execution, url: str, name: str, key: Option<[u8; 32]>,
                 if now_ms() >= e.expires_ms { fail bad("Plan expired; cancel unsubmitted steps and build a new plan") }
                 if guard() is .Some(blocked) { fail bad(blocked.message) }
                 if now_ms() >= e.expires_ms { fail bad("Plan expired before submission") }
+                if Stop.requested() { fail bad("stopped") }
                 log("$label: sending via $name...")
-                if key is .Some(k) { broadcast_step(mut e, i, url, k)? } else { ask_wallet(mut e, i, wallet)? }
+                if key is .Some(k) { broadcast_step(mut e, i, url, k)? } else { ask_wallet(mut e, i, wallet, mut unreached)? }
             }
         }
         let hash = e.steps[i].hash.clone()
@@ -388,7 +394,7 @@ priv fn set_step(mut e: Execution, i: u64, state: StepState, hash: str) needs { 
 
 /// Has an external wallet send step `i`. The step is `submitting` while the wallet decides, and
 /// goes back to `ready` only when the transaction certainly wasn't sent.
-priv fn ask_wallet(mut e: Execution, i: u64, wallet: Ask -> Answer from { wallet }) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+priv fn ask_wallet(mut e: Execution, i: u64, wallet: Ask -> Answer from { wallet }, mut unreached: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
     set_step(mut e, i, .Submitting, "")?
     match wallet(.Send { tx: e.steps[i].tx.clone() }) {
         .Sent(hash) => {
@@ -398,6 +404,11 @@ priv fn ask_wallet(mut e: Execution, i: u64, wallet: Ask -> Answer from { wallet
             }
         }
         .Refused(why) => {
+            set_step(mut e, i, .Ready, "")?
+            fail bad(why)
+        }
+        .Unavailable(why) => {
+            unreached = true
             set_step(mut e, i, .Ready, "")?
             fail bad(why)
         }

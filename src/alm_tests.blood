@@ -171,16 +171,25 @@ test "recovery records receipts and only cancels what was never sent" {
                 let found = reconcile_cycle(cycle, "")?
                 assert found[0].steps[0].state is .Confirmed
                 assert found[0].status is .Active
-                assert (try resolve_cycle(cycle, " ")).is_err()
-                let done = resolve_cycle(cycle, " rebuilt by hand ")?
+                assert (try resolve_cycle(cycle, found, " ")).is_err()
+                // Another command changed a step after the person saw it.
+                let changed = found[0].clone()
+                changed.steps[0].state = .Reverted
+                save_execution(changed)?
+                let late: Result<AlmCycle, Error> = try resolve_cycle(cycle, found, "rebuilt")
+                assert (if late is .Err(e) { e.message.contains("while you were deciding") } else { false })
+                assert (load_execution(id)? ?? changed).status is .Active
+                save_execution(found[0])?
+                let done = resolve_cycle(cycle, found, " rebuilt by hand ")?
                 assert done.status == CycleStatus.Resolved("rebuilt by hand")
                 let saved = load_execution(id)? ?? fail bad("the execution is gone")
                 assert saved.status is .Cancelled
                 assert saved.steps[1].state is .Ready
                 // An unknown submission blocks the cycle until someone finds out what happened.
                 let unknown = test_cycle([test_execution([.Submitting])?])
-                assert reconcile_cycle(unknown, "")?.len() == 1
-                assert (try resolve_cycle(unknown, "checked")).is_err()
+                let seen = reconcile_cycle(unknown, "")?
+                let blocked: Result<AlmCycle, Error> = try resolve_cycle(unknown, seen, "checked")
+                assert (if blocked is .Err(e) { e.message.contains("unknown or pending submission") } else { false })
                 assert (try reconcile_cycle(test_cycle([TEST_CYCLE_ID]), "")).is_err()
             }
             provide { Rpc.Receipts(test_receipt(false), 8453) } {
@@ -190,8 +199,9 @@ test "recovery records receipts and only cancels what was never sent" {
             }
             provide { Rpc.Receipts("null", 8453) } {
                 let pending = test_cycle([test_execution([.Submitted])?])
-                assert reconcile_cycle(pending, "")?[0].steps[0].state is .Submitted
-                assert (try resolve_cycle(pending, "checked")).is_err()
+                let seen = reconcile_cycle(pending, "")?
+                assert seen[0].steps[0].state is .Submitted
+                assert (try resolve_cycle(pending, seen, "checked")).is_err()
             }
             provide { Rpc.Receipts("null", 10) } { assert (try reconcile_cycle(test_cycle([]), "")).is_err() }
         }

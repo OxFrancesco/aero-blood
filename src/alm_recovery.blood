@@ -75,12 +75,16 @@ priv fn reconcile_phase(c: AlmCycle, id: str, url: str) -> Execution needs { Rpc
 pub fn reconcile_cycle(c: AlmCycle, url: str) -> Vec<Execution> needs { std.sys.Process, Rpc, Stop, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     if quantity(url, "eth_chainId", "[]")? != u(c.chain) { fail bad("Recovery RPC chain differs from the ALM cycle") }
     let out: Vec<Execution> = []
-    for p in c.phases { out.push(reconcile_phase(c, p.text, url)?) }
+    for p in c.phases {
+        out.push(reconcile_phase(c, p.text, url)?)
+        if Stop.requested() { fail bad("stopped") }
+    }
     out
 }
 
-/// Marks a cycle as repaired by hand and cancels the steps that were never sent.
-pub fn resolve_cycle(c: AlmCycle, note: str) -> AlmCycle needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+/// Marks a cycle as repaired by hand and cancels the steps that were never sent. `reviewed` is
+/// what the person saw of its executions.
+pub fn resolve_cycle(c: AlmCycle, reviewed: Vec<Execution>, note: str) -> AlmCycle needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     if !(c.status is .Active) { fail bad("ALM cycle is not active") }
     let reason = note.trim().clone()
     if reason.is_empty() { fail bad("A recovery note describing the manually verified outcome is required") }
@@ -91,6 +95,9 @@ pub fn resolve_cycle(c: AlmCycle, note: str) -> AlmCycle needs { std.sys.Process
     for e in current {
         for s in e.steps { if s.state is .Submitted | .Submitting { fail bad("Cannot resolve an unknown or pending submission; inspect wallet activity and reconcile first") } }
     }
+    let same = current.len() == reviewed.len()
+    for i in 0..current.len() { if same && current[i].json() != reviewed[i].json() { same = false } }
+    if !same { fail bad("The cycle changed while you were deciding; review it again") }
     for e in mut current {
         if e.status is .Active { e.status = .Cancelled; save_execution(e)? }
     }

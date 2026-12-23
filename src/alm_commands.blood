@@ -213,19 +213,19 @@ priv fn alm_resolve(m: Matches, id: str) needs { AlmHost, std.sys.Signals, std.s
     say_line("Future ALM cycles will track NFT $nft in pool ${cycle.pool.text()}")
     if !confirm("Have you verified the receipts, balances, NFT ownership and staking, and manually repaired this cycle? Resolving permits future ALM cycles.")? { return }
     let tracked = if position is .Some(p) { p.id } else { cycle.position_id }
-    provide { Stop.Signals } { finish_cycle_by_hand(cycle, m.text("note") ?? "", tracked)? }
+    provide { Stop.Signals } { finish_cycle_by_hand(cycle, reviewed.1, m.text("note") ?? "", tracked)? }
     say_line("Cycle resolved. Unsubmitted steps were cancelled. Attempt cooldowns and caps remain in effect; run aero serve --once in dry-run mode before restarting execution.")
 }
 
 /// Resolves a reviewed cycle, unless something else changed it while the person decided.
-priv fn finish_cycle_by_hand(reviewed: AlmCycle, note: str, tracked: uint.U256) needs { AlmHost, Stop } fails { Error } {
+priv fn finish_cycle_by_hand(reviewed: AlmCycle, executions: Vec<Execution>, note: str, tracked: uint.U256) needs { AlmHost, Stop } fails { Error } {
     let lock = lock_alm_state()?
     defer unlock_wallet(lock)
     let state = load_alm_state()?
     let found = find_cycle(state, reviewed.id)?
     if found.1 != reviewed { fail bad("The cycle changed while you were deciding; review it again") }
     if Stop.requested() { fail bad("stopped") }
-    let resolved = resolve_cycle(found.1, note)?
+    let resolved = resolve_cycle(found.1, executions, note)?
     let entry = state.entries.lookup(found.0) ?? AlmEntry {}
     entry.managed_id = .Some(tracked)
     resolved.result_id = .Some(tracked)

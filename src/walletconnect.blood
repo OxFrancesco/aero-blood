@@ -385,7 +385,8 @@ priv fn read_wallet_message(text: str) -> Option<WalletMessage> {
         if !error.is_empty() {
             let e = std.json.Cursor.new(std.bytes.of_str(error))
             code = e.i64_or("code", 0) ?? 0
-            message = e.str_or("message", "the wallet returned an error") ?? "the wallet returned an error"
+            message = e.str_or("message", "") ?? ""
+            if message.is_empty() { message = "the wallet returned an error" }
         }
         WalletMessage { id: doc.field("id")?.as_u64()?, method: doc.str_or("method", "")?, params: raw_field(doc, "params")?, result: raw_field(doc, "result")?, code, error: terminal_text(message) }
     }
@@ -626,10 +627,11 @@ pub fn Phone.ask(mut p: Phone, tx: Tx, chain_id: u64) -> Answer needs { Stop, Wa
         // Changes the wallet made since the last request count before this one goes out.
         phone_listen(mut p, std.sys.Clock.now() + 100_000_000)?
         if !p.revoked.is_empty() { fail bad(p.revoked) }
+        if Stop.requested() { fail bad("Aero was stopped. No transaction was submitted for this step.") }
         let _ = session_record(p.session, .Some(chain_id), .Some(tx.from), now_s())?
         .Ok(())
     } catch { Error { message, kind } => .Err(Error { message, kind }) }
-    if ready is .Err(e) { return .Refused { why: e.message.clone() } }
+    if ready is .Err(e) { return .Unavailable { why: e.message.clone() } }
     if check_request(tx, p.address, chain_id) is .Some(refused) { return refused }
     say_err("Approve the transaction in your wallet...")
     let id = relay_id(mut p.relay, 3)

@@ -83,6 +83,8 @@ elif section == 'build':
         shutil.rmtree(clone, ignore_errors=True)
         subprocess.run(['git', 'clone', '-q', str(ROOT), str(clone)], check=True)
         blood.setdefault('release build, fresh clone', []).append(timed(['blood', 'build', '-o', 'aero'], clone))
+        blood.setdefault('first check, fresh clone', []).append(timed(['blood', 'check'], clone))
+        timed(['blood', 'build', '--dev', '-o', 'aero-dev'], clone)
         for name, args in (('release build, one line changed', ['blood', 'build', '-o', 'aero']), ('dev build, one line changed', ['blood', 'build', '--dev', '-o', 'aero-dev']), ('check, one line changed', ['blood', 'check'])):
             f = clone / 'src/cli_tree.blood'
             f.write_text(f.read_text().replace('VERSION: str = "0.1.', 'VERSION: str = "0.1.1', 1))

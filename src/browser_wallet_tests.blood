@@ -270,12 +270,12 @@ test "a page that leaves or stays silent ends the connection without another req
         for step in ["leave", "ignore"] {
             let run = answers([step.clone(), "send"], 300, PAGE_ACCOUNT)?
             assert (if run.0[0] is .Unknown(why) { why.contains("may have been submitted") } else { false })
-            assert (if run.0[1] is .Refused(why) { why.contains("disconnected") } else { false })
+            assert (if run.0[1] is .Unavailable(why) { why.contains("disconnected") } else { false })
         }
         // A message the bridge can't take ends the connection too, at once.
         let broken = answers(["huge", "send"], 3000, PAGE_ACCOUNT)?
         assert (if broken.0[0] is .Unknown(why) { why.contains("lost its connection") } else { false })
-        assert broken.0[1] is .Refused(_)
+        assert broken.0[1] is .Unavailable(_)
     }
 }
 
@@ -284,7 +284,7 @@ test "an account change ends the connection before the next request" {
         let run = answers(["switch-first"], 300, PAGE_ACCOUNT)?
         assert run.2
         let middle = answers(["switch", "send"], 3000, PAGE_ACCOUNT)?
-        assert middle.2 && middle.0[0] is .Unknown(_) && middle.0[1] is .Refused(_)
+        assert middle.2 && middle.0[0] is .Unknown(_) && middle.0[1] is .Unavailable(_)
     }
 }
 

@@ -396,10 +396,11 @@ pub fn Bridge.ask(mut b: Bridge, tx: Tx, chain_id: u64, wait_ms: u64) -> Answer 
     bridge_wake(mut b)
     // An account change may be waiting. It has to count before this transaction goes out.
     while b.pump(0) {}
-    let account = b.account() ?? return .Refused { why: "Browser wallet disconnected; reconnect from Aero. ${b.stopped}" }
+    let account = b.account() ?? return .Unavailable { why: "Browser wallet disconnected; reconnect from Aero. ${b.stopped}" }
     if check_request(tx, account, chain_id) is .Some(refused) { return refused }
     let open = for t in b.tabs { if t.state is .Page { break true } } else { false }
-    if !open { return .Refused { why: "Browser wallet disconnected; reconnect from Aero." } }
+    if !open { return .Unavailable { why: "Browser wallet disconnected; reconnect from Aero." } }
+    if Stop.requested() { return .Unavailable { why: "Aero was stopped. No transaction was submitted for this step." } }
     let uuid = std.Uuid.v4() ?? return .Refused { why: "no random bytes available" }
     let id = uuid.text()
     b.pending = id.clone()
@@ -452,7 +453,7 @@ pub fn connect_browser_wallet(chain_id: u64) -> (Address, str) needs { Stop, Wal
 /// Asks the page to send, if the wallet it belongs to is still the selected one.
 priv fn ask_browser(mut b: Bridge, tx: Tx, chain_id: u64, address: Address) -> Answer needs { Stop, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     let same = if load_browser() is .Some(w) { w.address() == address } else { false }
-    if !same { return .Refused { why: "The selected wallet changed in Aero. Reconnect to continue." } }
+    if !same { return .Unavailable { why: "The selected wallet changed in Aero. Reconnect to continue." } }
     say_err("Approve the transaction in ${b.peer}.")
     let answer = b.ask(tx, chain_id, 300_000)
     // A wallet that disconnects or switches accounts has to be selected again.

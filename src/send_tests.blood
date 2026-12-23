@@ -245,6 +245,49 @@ test "a stored plan that differs from the reviewed one is refused" {
     }
 }
 
+/// Asks to stop once this file exists.
+layer Stop.File(move path: str): Stop needs { std.sys.Fs } { fn requested() -> bool { std.sys.Fs.exists(path) ?? false } }
+
+test "a stop after one step asks the wallet for nothing more" {
+    provide { SendTest } {
+        let dir = wallet_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let node = std.sync.Shared.new(Node { journals: journal_dir() })
+        defer std.sync.Shared.release(move node)
+        let flag = std.path.join(dir.path(), "stop")
+        provide { Rpc.Node(node.share()), Stop.File(flag.clone()) } {
+            let e = test_plan(2)?
+            let asked: u64 = 0
+            let got: Result<Vec<str>, Error> = try send_plan(mut e, "", "test", .None, { ask =>
+                if ask is .Send(_) { asked += 1; let _made: Option<()> = try { write_private(flag, "", false)? }; .Sent { hash: test_hash(asked) } } else { .Waited }
+            })
+            assert got.is_err() && asked == 1
+            let after = stored(e.id)?
+            assert after.status is .Active && after.steps[0].state is .Confirmed && after.steps[1].state is .Ready && no_locks()
+        }
+    }
+}
+
+test "a saved plan stays when its wallet can't be reached, and is cancelled when it is refused" {
+    provide { SendTest } {
+        let dir = wallet_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let node = std.sync.Shared.new(Node { journals: journal_dir() })
+        defer std.sync.Shared.release(move node)
+        provide { Rpc.Node(node.share()) } {
+            let fresh = test_plan(1)?
+            assert send_with(mut fresh, .Unavailable { why: "gone" }) == "gone"
+            assert stored(fresh.id)?.status is .Cancelled
+            let e = test_plan(1)?
+            save_execution(e)?
+            assert send_with(mut e, .Unavailable { why: "gone" }) == "gone"
+            assert stored(e.id)?.status is .Active && stored(e.id)?.is_untouched() && no_locks()
+            assert send_with(mut e, .Refused { why: "no" }) == "no"
+            assert stored(e.id)?.status is .Cancelled
+        }
+    }
+}
+
 test "a journal with anything unexpected in it blocks sending" {
     provide { SendTest } {
         let dir = wallet_home()?

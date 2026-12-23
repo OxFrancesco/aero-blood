@@ -21,6 +21,8 @@ pub enum Answer {
     Sent { hash: str }
     /// The transaction was certainly not sent: the person refused it, or the wallet never saw it.
     Refused { why: str }
+    /// The transaction was certainly not sent, because the wallet could not be reached.
+    Unavailable { why: str }
     /// It may have been sent.
     Unknown { why: str }
     Waited
