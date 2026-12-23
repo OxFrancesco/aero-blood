@@ -2,25 +2,25 @@
  "TypeScript": {
   "code": {
    "files": 103,
-   "code": 15904,
-   "comments": 1070
+   "code": 15932,
+   "comments": 1078
   },
   "tests": {
-   "files": 54,
-   "code": 6687,
-   "comments": 52
+   "files": 55,
+   "code": 6861,
+   "comments": 55
   }
  },
  "Blood": {
   "code": {
    "files": 51,
-   "code": 13146,
-   "comments": 856
+   "code": 13172,
+   "comments": 860
   },
   "tests": {
    "files": 10,
-   "code": 1891,
-   "comments": 66
+   "code": 1956,
+   "comments": 68
   }
  }
 }
