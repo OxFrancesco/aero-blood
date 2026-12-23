@@ -14,7 +14,7 @@ priv fn chosen_wallet(m: Matches, missing: str) -> Address needs { std.sys.Env, 
 
 const NO_WALLET: str = "no wallet: connect one (aero wallet connect/create) or pass --wallet"
 
-pub fn run_serve(m: Matches) needs { AlmHost, std.sys.Tty } fails { Error } {
+pub fn run_serve(m: Matches) needs { AlmHost, std.sys.Signals, std.sys.Tty } fails { Error } {
     let config = load_alm_config(alm_path(m))?
     config.poll_seconds = m.num("interval") ?? config.poll_seconds
     if !config.poll_seconds.is_finite() || config.poll_seconds < 1.0 { fail bad("ALM poll interval must be at least one second") }
@@ -38,7 +38,8 @@ pub fn run_serve(m: Matches) needs { AlmHost, std.sys.Tty } fails { Error } {
         wallet = chosen_wallet(m, "dry-run needs a wallet: connect one (aero wallet connect/create) or pass --wallet")?
         owner = "wallet ${wallet.text()}"
     }
-    let pause_ms = js_round(config.poll_seconds * 1000.0).to_i64()
+    // Decades are as good as forever, and fit the clock's nanoseconds.
+    let pause_ms = js_round(std.num.min(config.poll_seconds * 1000.0, 1e12)).to_u64()
     let lines: Vec<str> = [
         "aero serve — self-hosted ALM (${if execute { "EXECUTE mode: will sign and broadcast" } else { "dry-run: printing and notifying only" }})",
         "  chain ${config.chain} | $owner | ${config.positions.len()} position(s) | poll every ${js_num(config.poll_seconds)}s",
@@ -47,10 +48,13 @@ pub fn run_serve(m: Matches) needs { AlmHost, std.sys.Tty } fails { Error } {
     if !execute { lines.push("  Pass --execute once the dry-run output looks right.") }
     let engine = AlmEngine.new(move config, wallet, key, !m.flag("allow-unsimulated"))?
     say_line(join(lines, "\n"))
-    engine.run_pass()
-    while !m.flag("once") {
-        std.sys.Clock.sleep(std.time.millis(pause_ms))
+    provide { Stop.Signals } {
         engine.run_pass()
+        while !m.flag("once") {
+            pause(pause_ms)
+            if Stop.requested() { break }
+            engine.run_pass()
+        }
     }
 }
 
@@ -153,18 +157,26 @@ priv fn find_cycle(state: AlmState, id: str) -> (str, AlmCycle) fails { Error } 
     fail bad("ALM cycle not found; run aero alm status")
 }
 
-priv fn alm_recover(id: str) needs { AlmHost } fails { Error } {
-    let lock = lock_alm_state()?
-    defer unlock_wallet(lock)
-    let cycle = find_cycle(load_alm_state()?, id)?.1
-    let executions = reconcile_cycle(cycle, get_chain_settings(cycle.chain)?.rpc_url)?
+/// A cycle and its executions, after checking their receipts. A signal releases the locks.
+priv fn review_cycle(id: str) -> (AlmCycle, Vec<Execution>) needs { AlmHost, std.sys.Signals } fails { Error } {
+    provide { Stop.Signals } {
+        let lock = lock_alm_state()?
+        defer unlock_wallet(lock)
+        let cycle = find_cycle(load_alm_state()?, id)?.1
+        let executions = reconcile_cycle(cycle, get_chain_settings(cycle.chain)?.rpc_url)?
+        (cycle, executions)
+    }
+}
+
+priv fn alm_recover(id: str) needs { AlmHost, std.sys.Signals } fails { Error } {
+    let reviewed = review_cycle(id)?
     let j = Json.new()
     j.obj()
     j.key("cycle")
-    cycle_json(cycle, mut j)
+    cycle_json(reviewed.0, mut j)
     j.key("executions")
     j.arr()
-    for e in executions {
+    for e in reviewed.1 {
         j.obj()
         j.f_str("id", e.id)
         j.f_str("status", e.status.name())
@@ -178,21 +190,17 @@ priv fn alm_recover(id: str) needs { AlmHost } fails { Error } {
     say_line("Receipts checked without signing. Repair any partial position manually, then use aero alm resolve --id <id> --note <verified outcome>. Unknown submissions must be reconciled first.")
 }
 
-priv fn alm_resolve(m: Matches, id: str) needs { AlmHost, std.sys.Tty } fails { Error } {
-    let lock = lock_alm_state()?
-    defer unlock_wallet(lock)
-    let state = load_alm_state()?
-    let found = find_cycle(state, id)?
-    let key = found.0.clone()
-    let cycle = found.1.clone()
-    let executions = reconcile_cycle(cycle, get_chain_settings(cycle.chain)?.rpc_url)?
+/// Nothing is locked while the question is open, so a kill there leaves nothing behind.
+priv fn alm_resolve(m: Matches, id: str) needs { AlmHost, std.sys.Signals, std.sys.Tty } fails { Error } {
+    let reviewed = review_cycle(id)?
+    let cycle: view AlmCycle = reviewed.0
     let j = Json.new()
     j.obj()
     j.key("cycle")
     cycle_json(cycle, mut j)
     j.key("steps")
     j.arr()
-    for e in executions { e.steps_json(mut j) }
+    for e in reviewed.1 { e.steps_json(mut j) }
     j.end_arr()
     j.end_obj()
     say_line(j.text())
@@ -204,18 +212,29 @@ priv fn alm_resolve(m: Matches, id: str) needs { AlmHost, std.sys.Tty } fails { 
     if !usable { fail bad("Recovery needs an owned, funded CL NFT; rebuild the position and pass --position-id") }
     say_line("Future ALM cycles will track NFT $nft in pool ${cycle.pool.text()}")
     if !confirm("Have you verified the receipts, balances, NFT ownership and staking, and manually repaired this cycle? Resolving permits future ALM cycles.")? { return }
-    let resolved = resolve_cycle(cycle, m.text("note") ?? "")?
-    let entry = state.entries.lookup(key) ?? AlmEntry {}
     let tracked = if position is .Some(p) { p.id } else { cycle.position_id }
-    entry.managed_id = .Some(tracked)
-    resolved.result_id = .Some(tracked)
-    entry.cycle = .Some(move resolved)
-    state.entries.insert(move key, move entry)
-    save_alm_state(state)?
+    provide { Stop.Signals } { finish_cycle_by_hand(cycle, m.text("note") ?? "", tracked)? }
     say_line("Cycle resolved. Unsubmitted steps were cancelled. Attempt cooldowns and caps remain in effect; run aero serve --once in dry-run mode before restarting execution.")
 }
 
-pub fn run_alm(sub: str, m: Matches) needs { AlmHost, std.sys.Tty } fails { Error } {
+/// Resolves a reviewed cycle, unless something else changed it while the person decided.
+priv fn finish_cycle_by_hand(reviewed: AlmCycle, note: str, tracked: uint.U256) needs { AlmHost, Stop } fails { Error } {
+    let lock = lock_alm_state()?
+    defer unlock_wallet(lock)
+    let state = load_alm_state()?
+    let found = find_cycle(state, reviewed.id)?
+    if found.1 != reviewed { fail bad("The cycle changed while you were deciding; review it again") }
+    if Stop.requested() { fail bad("stopped") }
+    let resolved = resolve_cycle(found.1, note)?
+    let entry = state.entries.lookup(found.0) ?? AlmEntry {}
+    entry.managed_id = .Some(tracked)
+    resolved.result_id = .Some(tracked)
+    entry.cycle = .Some(move resolved)
+    state.entries.insert(found.0.clone(), move entry)
+    save_alm_state(state)?
+}
+
+pub fn run_alm(sub: str, m: Matches) needs { AlmHost, std.sys.Signals, std.sys.Tty } fails { Error } {
     if sub == "init" { alm_init(m)? }
     else if sub == "status" { alm_status(m)? }
     else if sub == "recover" { alm_recover(m.text("id") ?? "")? }

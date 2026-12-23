@@ -211,15 +211,15 @@ priv fn bridge_frames(mut b: Bridge, i: u64) {
         let step = http.ws_decode_frame(b.tabs[i].input, MESSAGE_LIMIT)
         match step {
             .Incomplete => return
-            .TooLarge { .. } => tab_close(mut b.tabs[i], 1009, "Message too large")
-            .Malformed => tab_close(mut b.tabs[i], 1002, "Invalid frame")
+            .TooLarge { .. } => bridge_reject(mut b, i, 1009, "Message too large")
+            .Malformed => bridge_reject(mut b, i, 1002, "Invalid frame")
             .Frame { frame, consumed } => {
                 b.tabs[i].input.consume(consumed)
-                if !frame.masked { tab_close(mut b.tabs[i], 1002, "Invalid frame") }
+                if !frame.masked { bridge_reject(mut b, i, 1002, "Invalid frame") }
                 else if frame.opcode == http.WS_OPCODE_PING { http.ws_encode_frame_into(mut b.tabs[i].output, true, http.WS_OPCODE_PONG, frame.payload, .None) }
                 else if frame.opcode == http.WS_OPCODE_PONG {}
                 else if frame.opcode == http.WS_OPCODE_CLOSE { bridge_lost(mut b, i); tab_close(mut b.tabs[i], 1000, "") }
-                else if frame.opcode != http.WS_OPCODE_TEXT || !frame.fin { tab_close(mut b.tabs[i], 1003, "Unsupported message") }
+                else if frame.opcode != http.WS_OPCODE_TEXT || !frame.fin { bridge_reject(mut b, i, 1003, "Unsupported message") }
                 else { bridge_message(mut b, i, std.text.from_utf8_lossy(frame.payload)) }
             }
         }
@@ -248,7 +248,7 @@ priv fn read_page_message(text: str) -> Option<PageMessage> {
 }
 
 priv fn bridge_message(mut b: Bridge, i: u64, text: str) {
-    let .Some(m) = read_page_message(text) else { bridge_reject(mut b, i, "Invalid message"); return }
+    let .Some(m) = read_page_message(text) else { bridge_reject(mut b, i, 1008, "Invalid message"); return }
     if b.tabs[i].state is .Waiting {
         let taken = for t in b.tabs { if t.state is .Page { break true } } else { false }
         if m.kind != "authenticate" || taken || !std.crypto.ct_eq(std.bytes.of_str(m.token), std.bytes.of_str(b.token)) { tab_close(mut b.tabs[i], 1008, "Unauthorized"); return }
@@ -258,9 +258,9 @@ priv fn bridge_message(mut b: Bridge, i: u64, text: str) {
         return
     }
     if m.kind == "connected" {
-        if b.address.is_some() { bridge_reject(mut b, i, "Already connected"); return }
+        if b.address.is_some() { bridge_reject(mut b, i, 1008, "Already connected"); return }
         let hidden = for c in m.peer.chars() { if is_hidden_char(c) { break true } } else { false }
-        if !is_address(m.address) || m.peer.is_empty() || m.peer.len() > 480 || hidden { bridge_reject(mut b, i, "Invalid message"); return }
+        if !is_address(m.address) || m.peer.is_empty() || m.peer.len() > 480 || hidden { bridge_reject(mut b, i, 1008, "Invalid message"); return }
         let address = Address.parse(m.address) ?? ADDRESS_ZERO
         if b.expected is .Some(a) {
             if a != address { bridge_stop(mut b, "The browser account differs from the reviewed sender. Reconnect the expected account."); return }
@@ -271,19 +271,19 @@ priv fn bridge_message(mut b: Bridge, i: u64, text: str) {
         b.ended = true
         bridge_stop(mut b, "Wallet disconnected. Reconnect from Aero to continue.")
     } else if m.kind == "result" || m.kind == "error" {
-        if m.kind == "result" && !is_tx_hash(m.hash) { bridge_reject(mut b, i, "Invalid message"); return }
+        if m.kind == "result" && !is_tx_hash(m.hash) { bridge_reject(mut b, i, 1008, "Invalid message"); return }
         // An answer to anything but the open request is ignored, also when it comes a second time.
         if b.pending.is_empty() || m.id != b.pending { return }
         b.pending = ""
         let why = terminal_text(cut(m.message, 0, m.message.floor_char_boundary(std.num.min(m.message.len(), 500u64))))
         b.answer = .Some(if m.kind == "result" { .Sent { hash: std.text.lower(m.hash) } } else if m.refused { .Refused { why } } else { .Unknown { why } })
-    } else { bridge_reject(mut b, i, "Invalid message") }
+    } else { bridge_reject(mut b, i, 1008, "Invalid message") }
 }
 
 /// Drops a tab that broke the protocol. For the page itself that ends the connection.
-priv fn bridge_reject(mut b: Bridge, i: u64, why: str) {
+priv fn bridge_reject(mut b: Bridge, i: u64, code: u16, why: str) {
     let page = b.tabs[i].state is .Page
-    tab_close(mut b.tabs[i], 1008, why)
+    tab_close(mut b.tabs[i], code, why)
     if page { bridge_stop(mut b, "The browser tab closed or lost its connection. Reconnect from Aero.") }
 }
 
@@ -398,6 +398,8 @@ pub fn Bridge.ask(mut b: Bridge, tx: Tx, chain_id: u64, wait_ms: u64) -> Answer 
     while b.pump(0) {}
     let account = b.account() ?? return .Refused { why: "Browser wallet disconnected; reconnect from Aero. ${b.stopped}" }
     if check_request(tx, account, chain_id) is .Some(refused) { return refused }
+    let open = for t in b.tabs { if t.state is .Page { break true } } else { false }
+    if !open { return .Refused { why: "Browser wallet disconnected; reconnect from Aero." } }
     let uuid = std.Uuid.v4() ?? return .Refused { why: "no random bytes available" }
     let id = uuid.text()
     b.pending = id.clone()

@@ -70,19 +70,19 @@ priv fn AlmEngine.notify(e: AlmEngine, html: str) needs { std.sys.Clock, std.sys
 }
 
 /// Looks at every position once. Failures are logged, and an ALM that signs stops at the first.
-pub fn AlmEngine.run_pass(mut e: AlmEngine) needs { AlmHost } {
+pub fn AlmEngine.run_pass(mut e: AlmEngine) needs { AlmHost, Stop } {
     let done: Result<(), Error> = try locked_pass(mut e)
     if done is .Err(x) { alm_log("ALM pass blocked: ${x.message}") }
 }
 
-priv fn locked_pass(mut e: AlmEngine) needs { AlmHost } fails { Error } {
+priv fn locked_pass(mut e: AlmEngine) needs { AlmHost, Stop } fails { Error } {
     if e.key.is_none() { pass(mut e)?; return }
     let lock = lock_alm_state()?
     defer unlock_wallet(lock)
     pass(mut e)?
 }
 
-priv fn pass(mut e: AlmEngine) needs { AlmHost } fails { Error } {
+priv fn pass(mut e: AlmEngine) needs { AlmHost, Stop } fails { Error } {
     let url = e.client.settings.rpc_url.clone()
     e.state = load_alm_state()?
     if e.key.is_some() { if quantity(url, "eth_chainId", "[]")? != u(e.config.chain) { fail bad("ALM RPC chain differs from configured chain") } }
@@ -93,9 +93,12 @@ priv fn pass(mut e: AlmEngine) needs { AlmHost } fails { Error } {
     }
     if !pending.is_empty() { return }
     for i in 0..e.slots.len() {
+        if Stop.requested() { return }
         let done: Result<(), Error> = try position_pass(mut e, i)
         let .Err(x) = done else { e.slots[i].last_error = ""; continue }
         let pool = e.slots[i].config.pool.text()
+        // Stopping before a cycle began isn't a failure. An interrupted cycle is worth a message.
+        if Stop.requested() && e.state.pending(e.config.chain, e.wallet).is_empty() { alm_log("[$pool] stopped"); return }
         alm_log("[$pool] pass failed: ${x.message}")
         if e.slots[i].last_error != x.message {
             e.slots[i].last_error = x.message.clone()
@@ -113,9 +116,9 @@ priv fn sample(mut e: AlmEngine, i: u64, tick: i64, now: u64) {
 }
 
 /// Why the price at `tick` can't be trusted, from the pool's average or else from our own samples.
-priv fn price_block(e: AlmEngine, i: u64, tick: i64, now: u64) -> Option<str> needs { Rpc, std.sys.Clock } {
+priv fn price_block(e: AlmEngine, i: u64, tick: i64, now: u64) -> Option<str> needs { Rpc, std.sys.Clock } fails { Error } {
     let p = e.slots[i].config
-    let average = read_twap_tick(e.client, p.pool, p.twap_seconds)
+    let average = read_twap_tick(e.client, p.pool, p.twap_seconds)?
     if average.is_none() { average = average_tick(e.slots[i].samples, p.twap_seconds.to_u64() * 1000, now, e.config.poll_seconds * 2000.0) }
     twap_block(tick, average, p.max_twap_deviation)
 }
@@ -125,7 +128,7 @@ priv fn guarded_tick(mut e: AlmEngine, i: u64) -> i64 needs { Rpc, std.sys.Clock
     let tick = read_pool_tick(e.client, e.slots[i].config.pool)?
     let now = now_ms()
     sample(mut e, i, tick, now)
-    if price_block(e, i, tick, now) is .Some(reason) { fail bad(reason) }
+    if price_block(e, i, tick, now)? is .Some(reason) { fail bad(reason) }
     tick
 }
 
@@ -148,7 +151,7 @@ priv fn read_snapshot(mut e: AlmEngine, i: u64) -> Option<Position> needs { Rpc,
     .Some(position)
 }
 
-priv fn position_pass(mut e: AlmEngine, i: u64) needs { AlmHost } fails { Error } {
+priv fn position_pass(mut e: AlmEngine, i: u64) needs { AlmHost, Stop } fails { Error } {
     let p = e.slots[i].config
     let now = now_ms()
     let tick = read_pool_tick(e.client, p.pool)?
@@ -169,7 +172,7 @@ priv fn position_pass(mut e: AlmEngine, i: u64) needs { AlmHost } fails { Error 
             let to = range
             let why = reason.clone()
             let block = rebalance_block(entry_of(e, i), now, p.cooldown_minutes, p.max_rebalances_per_day)
-            if block.is_none() { block = price_block(e, i, tick, now) }
+            if block.is_none() { block = price_block(e, i, tick, now)? }
             if block is .Some(b) { alm_log("[$symbol] rebalance wanted ($why) but $b"); return }
             let note = RebalanceNote { dry_run: e.key.is_none(), symbol: symbol.clone(), chain_name: position.chain_name.clone(), strategy: settings.strategy, reason: why.clone(), from, to }
             if note.dry_run { report_dry_run(mut e, i, position, note, tick)?; return }
@@ -210,9 +213,11 @@ priv fn put_entry(mut e: AlmEngine, i: u64, move entry: AlmEntry) needs { std.sy
 }
 
 /// Records a new cycle. It counts toward the limits even if it fails later.
-priv fn begin_cycle(mut e: AlmEngine, i: u64, kind: CycleKind, position: Position, range: TickRange) needs { AlmHost } fails { Error } {
+priv fn begin_cycle(mut e: AlmEngine, i: u64, kind: CycleKind, position: Position, range: TickRange) needs { AlmHost, Stop } fails { Error } {
     let entry = entry_of(e, i)
     if entry.cycle is .Some(c) { if c.status is .Active { fail bad("ALM cycle requires recovery") } }
+    // From here on a stop leaves a cycle that someone has to look at.
+    if Stop.requested() { fail bad("stopped") }
     let id = try { std.Uuid.v4()? } catch { std.os.Errno { .. } => fail bad("no random bytes available") }
     let now = now_ms()
     entry.configured_id = e.slots[i].config.position_id
@@ -244,7 +249,7 @@ priv fn finish_cycle(mut e: AlmEngine, i: u64) needs { std.sys.Env, std.sys.Fs, 
 }
 
 /// Simulates, journals, signs and sends one phase, and returns its hashes.
-priv fn send_phase(mut e: AlmEngine, i: u64, symbol: str, phase: str, txs: [Tx]) -> Vec<str> needs { AlmHost } fails { Error } {
+priv fn send_phase(mut e: AlmEngine, i: u64, symbol: str, phase: str, txs: [Tx]) -> Vec<str> needs { AlmHost, Stop } fails { Error } {
     let .Some(key) = e.key else { fail bad("this ALM can't sign") }
     if txs.is_empty() { return [] }
     let url = e.client.settings.rpc_url.clone()
@@ -258,15 +263,14 @@ priv fn send_phase(mut e: AlmEngine, i: u64, symbol: str, phase: str, txs: [Tx])
         }
     }
     let _ = guarded_tick(mut e, i)?
+    if Stop.requested() { fail bad("stopped") }
     let plan = Execution.new(e.config.chain, e.wallet, txs)?
     let cycle = active_cycle(e, i)?
     cycle.phases.push(NamedText { name: phase.clone(), text: plan.id.clone() })
     put_cycle(mut e, i, move cycle)?
     save_execution(plan)?
     alm_log("[$symbol] $phase: sending $count tx(s)")
-    let hashes = provide { Stop.Never } {
-        send_guarded_plan(mut plan, url, "local wallet", .Some(key), { ask => if ask is .Wait(ms) { pause(ms) }; .Waited }, { => (try guarded_tick(mut e, i)).err() }, { line => alm_log("[$symbol] $line") })?
-    }
+    let hashes = send_guarded_plan(mut plan, url, "local wallet", .Some(key), { ask => if ask is .Wait(ms) { pause(ms) }; .Waited }, { => (try guarded_tick(mut e, i)).err() }, { line => alm_log("[$symbol] $line") })?
     // Everything read before this phase is out of date.
     e.client.invalidate()
     e.slots[i].snapshot = .None
@@ -303,7 +307,7 @@ priv fn record_balances(mut e: AlmEngine, i: u64, held: Pair, emissions: Option<
     put_cycle(mut e, i, move cycle)?
 }
 
-priv fn execute_rebalance(mut e: AlmEngine, i: u64, range: TickRange) -> Vec<str> needs { AlmHost } fails { Error } {
+priv fn execute_rebalance(mut e: AlmEngine, i: u64, range: TickRange) -> Vec<str> needs { AlmHost, Stop } fails { Error } {
     let p = e.slots[i].config
     let hashes: Vec<str> = []
     let position = cycle_position(mut e, i)? ?? fail bad("position disappeared before rebalancing")
@@ -385,7 +389,7 @@ priv fn fit_deposit(c: Client, pool: Pool, range: TickRange, funds: Pair, too_mu
 // Compounding
 
 /// Adds earned emissions to a staked position, at most once a day.
-priv fn maybe_compound(mut e: AlmEngine, i: u64, position: Position) needs { AlmHost } fails { Error } {
+priv fn maybe_compound(mut e: AlmEngine, i: u64, position: Position) needs { AlmHost, Stop } fails { Error } {
     let p = e.slots[i].config
     if !p.compound || e.config.safe.is_some() || position.staked.is_zero() { return }
     let .Some(token) = position.pool.emissions_token else { return }
@@ -398,7 +402,7 @@ priv fn maybe_compound(mut e: AlmEngine, i: u64, position: Position) needs { Alm
     let now = now_ms()
     sample(mut e, i, tick, now)
     // A price that can't be trusted yet isn't a failure. The other positions still get their turn.
-    if price_block(e, i, tick, now) is .Some(reason) { alm_log("[$symbol] compound wanted but $reason"); return }
+    if price_block(e, i, tick, now)? is .Some(reason) { alm_log("[$symbol] compound wanted but $reason"); return }
     if e.key.is_none() {
         alm_log("[$symbol] DRY-RUN would compound $shown ${token.symbol} into the position")
         // Emissions grow on every pass, so the amount can't be part of what was already reported.
@@ -415,7 +419,7 @@ priv fn maybe_compound(mut e: AlmEngine, i: u64, position: Position) needs { Alm
     e.notify(compound_html(false, symbol, earned, token.symbol, hashes))
 }
 
-priv fn execute_compound(mut e: AlmEngine, i: u64) -> Vec<str> needs { AlmHost } fails { Error } {
+priv fn execute_compound(mut e: AlmEngine, i: u64) -> Vec<str> needs { AlmHost, Stop } fails { Error } {
     let p = e.slots[i].config
     let hashes: Vec<str> = []
     let gone = "staked position disappeared before compounding"

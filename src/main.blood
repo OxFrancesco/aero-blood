@@ -142,7 +142,8 @@ priv fn run_command(m: Matches) needs { AlmHost, WalletIo, std.sys.Signals, std.
             return
         }
         let .Some(e) = load_execution(id)? else { fail bad("Execution not found") }
-        say_err("Chain ${e.chain_id}, sender ${e.sender.text()}")
+        if load_alm_state()?.has_execution(id) { fail bad("ALM phases cannot be resumed independently; use aero alm recover and manually repair the cycle") }
+        show_steps(e)
         if !confirm("Reconcile receipts and continue unsubmitted steps of this reviewed plan?")? { return }
         let hashes = sign_and_send(mut e, get_chain_settings(e.chain_id)?.rpc_url)?
         let j = Json.compact()

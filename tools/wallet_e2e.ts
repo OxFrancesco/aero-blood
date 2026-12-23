@@ -1,8 +1,8 @@
 // Drives a built `aero` with the software its users have: Chromium running the browser page, and
 // the official WalletConnect SDK as the phone. The relay, the RPC and both wallets are stubs on
 // localhost, and no key signs anything. Run from BeeGreat/packages/sugar:
-//   bun <this file> <aero binary> [browser|walletconnect|reconcile]
-// The browser and reconcile suites also accept the TypeScript CLI, as a script that runs src/cli.ts.
+//   bun <this file> <aero binary> [browser|walletconnect|reconcile|alm]
+// The browser, reconcile and alm suites also accept the TypeScript CLI, as a script that runs src/cli.ts.
 import { createRequire } from 'node:module'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -27,10 +27,14 @@ const hashOf = (n: number) => `0x${n.toString(16).padStart(2, '0').repeat(32)}`
 // The chain: every known hash has a receipt. `transactions` answers eth_getTransactionByHash.
 const transactions = new Map<string, object>()
 const rpcMethods: string[] = []
+// Requests for the method in `hold` wait until `release` is called.
+let hold = '', held = 0, release = () => {}
 const rpc = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
   const call = await request.json() as { id: number; method: string; params: string[] }
   rpcMethods.push(call.method)
-  const result = call.method === 'eth_getTransactionReceipt' ? { status: '0x1', blockNumber: '0x10', transactionHash: call.params[0] }
+  if (call.method === hold) await new Promise<void>((resolve) => { release = resolve; held++ })
+  const result = call.method === 'eth_getTransactionReceipt' ? { status: '0x1', blockNumber: '0x10', transactionHash: call.params[0], from: sender, logs: [] }
+    : call.method === 'eth_chainId' ? '0x2105'
     : call.method === 'eth_getTransactionByHash' ? transactions.get(call.params[0]!) ?? null : undefined
   return Response.json(result === undefined ? { jsonrpc: '2.0', id: call.id, error: { code: -32601, message: 'unexpected method' } } : { jsonrpc: '2.0', id: call.id, result })
 } })
@@ -41,11 +45,12 @@ function home(name: string, env: Record<string, string> = {}) {
   // The CLI asks the desktop to open the page. Record it and open nothing.
   writeFileSync(join(bin, 'xdg-open'), `#!/bin/sh\nprintf '%s\\n' "$1" >> ${join(bin, 'opened')}\n`)
   chmodSync(join(bin, 'xdg-open'), 0o755)
+  const settings = { ...process.env, PATH: `${bin}:${process.env.PATH}`, SUGAR_WALLET_DIR: dir, SUGAR_RPC_URI_8453: `http://127.0.0.1:${rpc.port}`, ...env }
   const run = (args: string, answers: string[] = []) => {
     // `script` gives the CLI a terminal, so its questions work.
     const child = Bun.spawn(['script', '-qfec', `${aero} ${args}`, '/dev/null'], {
       stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SUGAR_WALLET_DIR: dir, SUGAR_RPC_URI_8453: `http://127.0.0.1:${rpc.port}`, ...env },
+      env: settings,
     })
     const state = { output: '', code: undefined as number | undefined, child, exited: Promise.resolve(0) }
     const read = (async () => {
@@ -61,15 +66,15 @@ function home(name: string, env: Record<string, string> = {}) {
     return state
   }
   const journal = (id: string) => JSON.parse(readFileSync(join(dir, 'executions', `${id}.json`), 'utf8'))
-  const plan = (steps: { kind: string; hash?: string }[]) => {
+  const plan = (steps: { kind: string; hash?: string }[], owner = sender) => {
     const id = crypto.randomUUID()
     mkdirSync(join(dir, 'executions'), { recursive: true, mode: 0o755 })
     const now = Date.now()
-    writeFileSync(join(dir, 'executions', `${id}.json`), JSON.stringify({ status: 'active', steps, plan: { id, chainId: 8453, sender, createdAt: now, expiresAt: now + 600_000,
-      steps: steps.map((_, i) => ({ role: i + 1 < steps.length ? 'approval' : 'action', transaction: { from: sender, to: target, data: `0x12${i}4`, value: '15' } })) } }))
+    writeFileSync(join(dir, 'executions', `${id}.json`), JSON.stringify({ status: 'active', steps, plan: { id, chainId: 8453, sender: owner, createdAt: now, expiresAt: now + 600_000,
+      steps: steps.map((_, i) => ({ role: i + 1 < steps.length ? 'approval' : 'action', transaction: { from: owner, to: target, data: `0x12${i}4`, value: '15' } })) } }))
     return id
   }
-  return { dir, bin, run, journal, plan, locks: () => readdirSync(join(dir, 'executions')).filter((name) => name.endsWith('.lock')), mode: (name: string) => statSync(join(dir, name)).mode & 0o777 }
+  return { dir, bin, settings, run, journal, plan, locks: () => readdirSync(join(dir, 'executions')).filter((name) => name.endsWith('.lock')), mode: (name: string) => statSync(join(dir, name)).mode & 0o777 }
 }
 
 async function browser() {
@@ -309,12 +314,47 @@ async function reconcile() {
   await resume.exited
   check('without a wallet the plan stays as it is', resume.output.includes('no wallet configured') && h.journal(id).status === 'active', resume.output)
   writeFileSync(join(h.dir, 'browser-wallet.json'), JSON.stringify({ version: 1, address: sender, peer: 'Rabby' }))
+  check('the steps are shown before the question', resume.output.includes(hashOf(9)) && resume.output.indexOf(hashOf(9)) < resume.output.indexOf('[y/N] '), resume.output)
   const done = h.run(`executions resume --id ${id}`, ['y'])
   check('resume completes from the receipt without opening a wallet', await done.exited === 0 && h.journal(id).status === 'complete' && !readdirSync(h.bin).includes('opened'), done.output)
 }
 
+/** Stops the ALM while it reads receipts and holds both locks. It has nothing to sign: its cycle is unfinished. */
+async function alm() {
+  // "test test ... junk", sealed by the TypeScript CLI. Never fund it.
+  const owner = '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266', pool = target, cycle = crypto.randomUUID()
+  const sealed = '{"version":1,"kind":"mnemonic","address":"0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","sealed":{"v":1,"kdf":"scrypt","n":32768,"r":8,"p":1,"salt":"s8ioT7dG+J+VwYOUqyIMWw==","iv":"AOtg7PecgzdK63sU","tag":"87ZOkxCBam5tFSEgyAA8/w==","ciphertext":"TfXrjfYxGRUpOKuiZDA3lbcVQQJrU+fTNSFId47Tte3h1gL9R6Vu0CUsv2AMGO+mUna53T88c5a+AVQ="}}'
+  const h = home('alm', { SUGAR_WALLET_PASSPHRASE: 'correct horse' })
+  const id = h.plan([{ kind: 'submitted', hash: hashOf(5) }, { kind: 'submitted', hash: hashOf(6) }], owner)
+  const before = JSON.stringify(h.journal(id))
+  writeFileSync(join(h.dir, 'wallet.enc'), Buffer.from(sealed).toString('base64'))
+  writeFileSync(join(h.dir, 'alm.json'), JSON.stringify({ version: 1, positions: [{ pool }] }))
+  writeFileSync(join(h.dir, 'alm-state.json'), JSON.stringify({ [`8453:${owner.toLowerCase()}:${pool}`]: { rebalances: [], cycle: { id: cycle, kind: 'rebalance', chain: 8453, wallet: owner, pool, positionId: '42',
+    tickLower: 0, tickUpper: 100, startedAt: 1, balances: {}, phases: [{ name: 'withdraw', executionId: id }], status: { kind: 'active' } } } }))
+  const locks = () => (readdirSync(h.dir, { recursive: true }) as string[]).filter((name) => name.endsWith('.lock')).sort()
+  for (const args of ['serve --execute', `alm recover --id ${cycle}`, `alm resolve --id ${cycle} --note checked`]) {
+    const name = args.split(' --')[0]
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+      hold = 'eth_getTransactionReceipt'; held = 0
+      const child = Bun.spawn([aero!, ...args.split(' ')], { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', env: h.settings })
+      await until(`${name} asks for a receipt`, () => held > 0)
+      check(`${name} holds both locks`, JSON.stringify(locks()) === JSON.stringify(['alm-state.json.lock', `executions/8453-${owner}.lock`]), locks())
+      child.kill(signal)
+      await Bun.sleep(100)
+      hold = ''; release()
+      const ended = await Promise.race([child.exited, Bun.sleep(5000).then(() => 'still running')])
+      if (ended === 'still running') child.kill('SIGKILL')
+      check(`${signal} ends ${name}, releases both locks and leaves its transactions to recover`, ended !== 'still running' && locks().length === 0 && JSON.stringify(h.journal(id)) === before, [ended, locks(), h.journal(id)])
+    }
+  }
+  const alone = h.run(`executions resume --id ${id}`)
+  check('an ALM phase cannot be resumed alone', await alone.exited !== 0 && alone.output.includes('ALM phases cannot be resumed independently'), alone.output)
+  const recover = h.run(`alm recover --id ${cycle}`)
+  check('the cycle can still be recovered', await recover.exited === 0 && h.journal(id).status === 'complete' && locks().length === 0, recover.output)
+}
+
 try {
-  const suites = { browser, walletconnect, reconcile }
+  const suites = { browser, walletconnect, reconcile, alm }
   for (const [name, suite] of Object.entries(suites)) if (!only || only === name) await suite()
   check('nothing was broadcast', !rpcMethods.includes('eth_sendRawTransaction'))
   console.log(`${checks.length} checks passed\n  ${checks.join('\n  ')}`)

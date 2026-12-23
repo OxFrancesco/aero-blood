@@ -369,8 +369,10 @@ priv fn relay_publish(mut r: Relay, topic: str, text: str, tag: u64, ttl_s: u64,
 /// The parts of a message between the two sides that this program uses.
 priv struct WalletMessage { id: u64, method: str, params: str, result: str, code: i64, error: str }
 
+/// A field as JSON text. Empty when it's missing or null.
 priv fn raw_field(doc: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
     let found = doc.get_field(name)? ?? return ""
+    if found.kind()? is .Null { return "" }
     std.text.from_utf8_lossy(found.raw()?)
 }
 
@@ -536,12 +538,13 @@ priv fn phone_catch_up(mut p: Phone, chain_id: u64) needs { Stop, WalletIo } fai
     save_session(p.session, record)?
 }
 
-/// Handles what the wallet sends until `until`, or until it answers the open request.
+/// Handles what the wallet sends until `until`, until it answers the open request, or until it
+/// ends the session.
 priv fn phone_listen(mut p: Phone, until: u64) needs { Stop, WalletIo } fails { Error } {
     loop {
         let note = relay_next(mut p.relay, until)? ?? return
         phone_note(mut p, note.text)?
-        if p.answer.is_some() { return }
+        if p.answer.is_some() || !p.revoked.is_empty() { return }
     }
 }
 
@@ -555,13 +558,16 @@ priv fn phone_revoke(mut p: Phone, why: str) needs { std.sys.Env, std.sys.Fs } f
     forget_session()?
 }
 
-/// Whether the first account in an `accountsChanged` event is the one in use.
+/// Whether the first account in an `accountsChanged` event is the one in use, as a plain address
+/// or on a supported chain. Anything else counts as a switch.
 priv fn keeps_account(params: str, address: Address) -> bool {
     let first: Option<str> = try {
         let list = std.json.Cursor.new(std.bytes.of_str(params)).field("event")?.field("data")?
         list.index(0)?.as_str()?
     }
-    std.text.lower(first ?? "").ends_with(std.text.lower(address.text()))
+    let text = first ?? ""
+    if parse_chain_account(text) is .Some(a) { return a.address == address && is_supported_chain(a.chain_id) }
+    std.text.lower(text) == std.text.lower(address.text())
 }
 
 priv fn phone_note(mut p: Phone, text: str) needs { Stop, WalletIo } fails { Error } {
@@ -570,7 +576,7 @@ priv fn phone_note(mut p: Phone, text: str) needs { Stop, WalletIo } fails { Err
         if p.pending == 0 || m.id != p.pending { return }
         p.pending = 0
         let hash: Option<str> = try { std.json.Cursor.new(std.bytes.of_str(m.result)).as_str()? }
-        p.answer = .Some(if m.result.is_empty() {
+        p.answer = .Some(if m.result.is_empty() && m.error.is_empty() { .Unknown { why: "the wallet returned no transaction hash" } } else if m.result.is_empty() {
             if m.code == 4001 || m.code == 5000 { .Refused { why: "The wallet rejected this transaction. No transaction was submitted for this step." } } else { .Unknown { why: "${m.error} (code ${m.code})" } }
         } else if is_tx_hash(hash ?? "") { .Sent { hash: std.text.lower(hash ?? "") } } else { .Unknown { why: "the wallet returned an invalid transaction hash" } })
     } else if m.method == "wc_sessionDelete" { phone_revoke(mut p, "the wallet ended the WalletConnect session")? }
@@ -639,5 +645,6 @@ pub fn Phone.ask(mut p: Phone, tx: Tx, chain_id: u64) -> Answer needs { Stop, Wa
     } catch { Error { message, kind } => .Err(Error { message, kind }) }
     p.pending = 0
     if std.mem.replace(mut p.answer, .None) is .Some(answer) { return answer }
+    if !p.revoked.is_empty() { return .Unknown { why: p.revoked.clone() } }
     match asked { .Err(e) => .Unknown { why: e.message.clone() }, .Ok(_) => .Unknown { why: "the wallet did not answer in time" } }
 }

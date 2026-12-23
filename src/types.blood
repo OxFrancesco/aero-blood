@@ -218,6 +218,7 @@ pub struct Withdrawal {
 }
 
 /// A transaction for a wallet to sign. This package's SDK layer never signs or sends one.
+@derive(Eq)
 pub struct Tx {
     pub from: Address
     pub to: Address

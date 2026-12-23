@@ -105,7 +105,8 @@ priv fn stub_request(mut w: Stub, fd: std.os.Fd, m: WalletMessage) -> bool needs
     w.step += 1
     w.seen.push(m.params.clone())
     let hash = "0x${std.enc.hex_str([0xabu8; 32])}"
-    let answer = if step == "send" || step == "drop" { "\"result\":\"$hash\"" }
+    if step == "end" { stub_deliver(fd, w.session, stub_seal(w, w.session, request_text(1766000000003000, "wc_sessionDelete", "{\"code\":6000,\"message\":\"bye\"}"))); return true }
+    let answer = if step == "null-reject" { "\"result\":null,\"error\":{\"code\":4001,\"message\":\"no\"}" } else if step == "send" || step == "drop" { "\"result\":\"$hash\"" }
         else if step == "reject" { "\"error\":{\"code\":4001,\"message\":\"no\"}" }
         else if step == "fail" { "\"error\":{\"code\":-32000,\"message\":\"broken\"}" }
         else { "\"result\":\"0x12\"" }
@@ -309,6 +310,24 @@ test "changes the wallet made while the CLI was away count before the next reque
         assert switched.answers[0].contains("another account") && !switched.record
         let same = play(["send"], [request_text(1766000000001000, "wc_sessionEvent", event.replace("@", "eip155:8453:$WC_ALICE"))])?
         assert same.answers[0].starts_with("0xab") && same.record
+    }
+}
+
+test "a session that ends during a request ends the wait" {
+    provide { WcTest } {
+        let start = std.sys.Clock.now()
+        let run = play(["null-reject", "end"], [])?
+        assert run.answers[0].starts_with("refused: The wallet rejected")
+        assert run.answers[1] == "unknown: the wallet ended the WalletConnect session; run: aero wallet connect"
+        assert run.answers[2].starts_with("refused:") && !run.record && !run.keys
+        assert std.sys.Clock.now() - start < 10_000_000_000
+    }
+}
+
+test "only the account in use on a supported chain counts as unchanged" {
+    let mine = Address.parse(WC_ALICE)?
+    for x in [(WC_ALICE, true), ("eip155:8453:$WC_ALICE", true), ("eip155:1:$WC_ALICE", false), ("x$WC_ALICE", false), (WC_BOB, false), ("", false)] {
+        assert keeps_account("{\"event\":{\"data\":[\"${x.0}\"]}}", mine) == x.1
     }
 }
 

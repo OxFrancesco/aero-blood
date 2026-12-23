@@ -114,6 +114,8 @@ priv fn check_position(p: AlmPosition) fails { Error } {
     if p.cooldown_minutes < 0.0 { fail bad("cooldownMinutes for $pool must be >= 0") }
     if p.max_rebalances_per_day < 1 { fail bad("maxRebalancesPerDay for $pool must be >= 1") }
     if p.twap_seconds < 1 { fail bad("twapSeconds for $pool must be >= 1") }
+    // Pools take this as a uint32. The limit also keeps sums of ticks over time within 64 bits.
+    if p.twap_seconds > 4_294_967_295 { fail bad("twapSeconds for $pool must be <= 4294967295") }
     if p.max_twap_deviation < 1 { fail bad("maxTwapDeviationTicks for $pool must be >= 1") }
     if p.min_compound_emissions < 0.0 { fail bad("minCompoundEmissionsDecimal for $pool must be >= 0") }
 }
@@ -157,10 +159,11 @@ pub fn load_alm_config(path: str) -> AlmConfig needs { std.sys.Fs } fails { Erro
     try { parse_alm_config(value)? } catch { Error { message, .. } => fail bad("invalid ALM config at $path: $message") }
 }
 
-/// Writes a file only its owner can read, in a directory that is private if it's new.
-pub fn save_private(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+/// Writes a file only its owner can read, in a directory that is private if it's new. The wallet
+/// directory becomes private in any case.
+pub fn save_private(path: str, text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
     let dir = std.path.parent(path) ?? ""
-    if !dir.is_empty() { private_dir(dir)? }
+    if dir == wallet_dir() { own_dir(dir)? } else if !dir.is_empty() { private_dir(dir)? }
     write_private(path, text, true)?
 }
 
