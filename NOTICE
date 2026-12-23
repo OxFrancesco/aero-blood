@@ -5,6 +5,30 @@ sponsored by, or maintained by Aerodrome Finance, Velodrome Finance,
 Dromos Labs, or Mellow Protocol. Names identify compatibility or source
 attribution only. All trademarks belong to their respective owners.
 
+Blood port
+This repository is a port of packages/sugar in OxFrancesco/BeeGreat from
+TypeScript to Blood. It is a modified version of that package and carries
+the same origins and open questions. File names below that start with src/
+and end in .ts are the TypeScript package's. Their Blood counterparts:
+- Python Sugar SDK origin (Apache-2.0): src/client.blood, models.blood,
+  types.blood, config.blood, known_tokens.blood, quotes.blood,
+  planner.blood, transactions.blood, superswap.blood, actions.blood and
+  num.blood. The contract signatures in abi.blood, client.blood and
+  venfts.blood follow the JSON artifacts named below.
+- Mellow reference (see the BUSL-1.1 section): src/strategy.blood holds the
+  strategies. alm_config.blood, alm_chain.blood and alm_engine.blood
+  also reference Mellow behavior.
+- src/wallet_page.blood embeds the TypeScript package's own browser page.
+
+libsecp256k1
+https://github.com/bitcoin-core/secp256k1
+The program links the system's libsecp256k1 (MIT) for key derivation and
+signing. Its source is not included here.
+
+BIP-39 word list
+https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt
+src/bip39_words.blood holds the English list (MIT).
+
 Python Sugar SDK
 Copyright 2025 Velodrome Finance
 https://github.com/velodrome-finance/sugar-sdk
