@@ -69,7 +69,7 @@ priv fn run_action(action: Action, move p: Params, c: Command, move typed: Match
     let id = chain.to_u64()
     if account.is_none() {
         if action.is_tx() { fail bad(NOBODY_SIGNS) }
-        if action is .Positions && !request.has("owner") { fail bad("No wallet is connected. Connect one with aero wallet connect --browser, or look up any address: aero positions 0xADDRESS") }
+        if action is .Positions | .Stakes && !request.has("owner") { fail bad("No wallet is connected. Connect one with aero wallet connect --browser, or look up any address: aero ${action.name()} 0xADDRESS") }
     }
     let client = Client.new(id, account)?
     if action is .Swap | .Quote | .Pools | .Deposit { settle_tokens(mut client, action, mut request, mut m, mut ask)? }
@@ -77,11 +77,13 @@ priv fn run_action(action: Action, move p: Params, c: Command, move typed: Match
     if action is .Deposit { complete_deposit(mut client, mut request, mut m, mut ask)? }
     if account is .Some(owner) {
         if action is .Withdraw | .Stake | .Unstake | .ClaimEmissions | .ClaimFees && !request.has("pool") && !request.has("position") { pick_position(mut client, action, mut request, mut m, owner, mut ask)? }
+        if action is .AddToStake | .ExtendStake | .Unlock | .Allocate | .ClaimRewards && !request.has("stake") { pick_stake(mut client, action, mut request, mut m, owner, mut ask)? }
     }
     if ask.asked { say_err("Next time: ${short_command(c, m)}\n") }
     explain_raw(mut client, action, request, c.name)?
     if request.num("slippage") is .Some(x) { if x >= 0.05 && x < 1.0 && std.sys.Stdio.is_tty(2) { say_err("Slippage is ${fraction_words(js_num(x))}. You could receive that much less than quoted.") } }
     if reads_wallet { if account is .Some(a) { request.set("wallet", .Text(a.text())) } }
+    if style.readable && action is .Rewards && !request.has("limit") { request.set("limit", .Num(25.0)) }
     if style.readable && action is .Pools { show_pools(mut client, move request, style)?; return }
     let result: ActionResult = waiting_for(reading_label(action), { =>
         try { execute_action(mut client, action, request)? }
@@ -114,7 +116,7 @@ priv fn run_action(action: Action, move p: Params, c: Command, move typed: Match
     // With the result piped, the plan is still shown to the person who has to confirm it.
     let beside = !style.readable && std.sys.Stdio.is_tty(2)
     if beside { say_err(plan_text(Style { readable: true, color: false, width: 80 }, action, result.json, result.summary, result.transactions, id, owner, client.settings.native_symbol)) }
-    else if !style.readable { say_err("Chain ${plan.chain_id}, sender ${owner.text()}\nPlan: ${kebab(action.name())} ($count transaction${if count == 1 { "" } else { "s" }}${if count > 1 { ", approvals first" } else { "" }})\n${join(result.summary, "\n")}") }
+    else if !style.readable { say_err("Chain ${plan.chain_id}, sender ${owner.text()}\nPlan: ${kebab(action.name())} ($count transaction${if count == 1 { "" } else { "s" }}${if (for t in result.transactions { if t.is_approval() { break true } } else { false }) { ", approvals first" } else { "" }})\n${join(result.summary, "\n")}") }
     if !m.flag("yes") {
         if !std.sys.Stdio.is_tty(0) || (!style.readable && !std.sys.Stdio.is_tty(2)) { fail bad("There is no terminal to confirm in. Add --yes to sign and send, or --dry-run to preview.") }
         if !confirm(if style.readable || beside { "\nSign and send?" } else { "Sign and broadcast?" })? { ask_text("Cancelled. Nothing was sent.\n"); return }

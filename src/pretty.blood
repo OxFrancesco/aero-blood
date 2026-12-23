@@ -246,12 +246,11 @@ priv fn rewards_text(s: Style, json: str) -> str fails { std.json.Bad } {
     let list = std.json.Cursor.new(std.bytes.of_str(json))
     while list.next_elem()? is .Some(x) {
         total += 1
-        if total > 25 { continue }
         rows.push([c_of(x.str_or("symbol", "?")?), c_of(format_usd(x.f64_or("tvl", 0.0)?)), c_of(format_number(x.opt_f64("weekly_emissions")? ?? 0.0)), c_in(GREEN, apr_text(x.f64_or("apr", 0.0)?)), c_of(format_number(x.f64_or("allocated", 0.0)?)), c_of(apr_text(x.f64_or("staker_apr", 0.0)?)), c_in(CYAN, x.str_or("lp", "")?)])
     }
     if rows.is_empty() { return "No pool pays AERO on this network now." }
     let out = table_text(s, [left("POOL"), spare("LIQUIDITY", 2), right("AERO/WEEK"), right("AERO APR"), spare("STAKED FOR IT", 3), spare("STAKERS EARN", 1), left("ADDRESS")], rows)
-    if total > rows.len() { out.push(s.ink(DIM, "\n${total - rows.len()} more pools. --json lists all of them.")) }
+    if total == 25 { out.push(s.ink(DIM, "\nThe best paid ones. --limit 100 shows more.")) }
     out
 }
 
@@ -276,8 +275,10 @@ priv fn stakes_text(s: Style, json: str) -> str fails { std.json.Bad } {
         if parse_f64(x.str_or("amount", "0")?) <= 0.0 { empty += 1; continue }
         if !out.is_empty() { out.push("") }
         let forever = x.bool_or("permanent", false)?
+        let ended = x.bool_or("ended", false)?
+        let ends = x.opt_str("ends_at")? ?? ""
         out.push(s.ink(BOLD, "Stake ${x.str_or("id", "?")?}, ${amount_text(parse_f64(x.str_or("amount", "0")?))} AERO"))
-        let facts: Vec<(str, Cell)> = [("Ends", c_of(if forever { "never, it's permanent" } else { cut(x.str_or("ends_at", "")?, 0, 10) })), ("Power", c_of(amount_text(parse_f64(x.str_or("power", "0")?))))]
+        let facts: Vec<(str, Cell)> = [("Ends", c_of(if forever { "never, it's permanent" } else { "${cut(ends, 0, std.num.min(ends.len(), 10))}${if ended { ". It has ended, so take it out with: aero unlock ${x.str_or("id", "")?}" } else { "" }}" })), ("Power", c_of(amount_text(parse_f64(x.str_or("power", "0")?))))]
         let pools = x.field("pools")?
         let earned = 0.0
         let any = false
@@ -290,9 +291,9 @@ priv fn stakes_text(s: Style, json: str) -> str fails { std.json.Bad } {
             if p.get_field("extras")? is .Some(list) { while list.next_elem()? is .Some(x) { if x.opt_str("amount")? is .Some(n) { more.push("${amount_text(parse_f64(n))} ${terminal_text(x.str_or("symbol", "?")?)}") } } }
             if !more.is_empty() { facts.push(("", c_of("including ${join(more, ", ")} on top of the fees"))) }
         }
-        if !any { facts.push(("Points at", c_in(YELLOW, "nothing, so it earns nothing"))) }
-        let at = x.str_or("can_change_at", "")?
-        if !at.is_empty() { facts.push(("Can change", c_of("from ${at.replace("T", " ").replace(".000Z", " UTC")}"))) }
+        if !any && !ended { facts.push(("Points at", c_in(YELLOW, "nothing, so it earns nothing"))) }
+        let at = x.opt_str("can_change_at")? ?? ""
+        if x.u64_or("change_in_seconds", 0)? > 0 && !ended { facts.push(("Can change", c_of("from ${at.replace("T", " ").replace(".000Z", " UTC")}"))) }
         out.push(facts_text(s, facts))
     }
     if out.is_empty() { return "No staked AERO. Stake some with: aero lock 100 1y" }
@@ -419,14 +420,27 @@ priv fn tick_price(tick: i64) -> f64 {
 priv fn price_range(json: str) -> str fails { std.json.Bad } {
     let d = std.json.Cursor.new(std.bytes.of_str(json)).field("deposit")?
     let pool = d.field("pool")?
-    // Raw over decimal amounts gives each token's scale.
-    let scale = parse_f64(d.str_or("amount0", "0")?) / d.f64_or("amount0_decimal", 0.0)? / (parse_f64(d.str_or("amount1", "0")?) / d.f64_or("amount1_decimal", 0.0)?)
+    let scale = js_pow(10.0, pool.f64_or("token0_decimals", 18.0)? - pool.f64_or("token1_decimals", 18.0)?)
     let low = tick_price(d.field("tick_lower")?.as_i64()?) * scale
     let high = tick_price(d.field("tick_upper")?.as_i64()?) * scale
     let ticks = "ticks ${d.field("tick_lower")?.as_i64()?} to ${d.field("tick_upper")?.as_i64()?}"
     if !low.is_finite() || !high.is_finite() { return ticks }
     "${amount_text(low)} to ${amount_text(high)} ${pool.str_or("token1", "?")?} per ${pool.str_or("token0", "?")?} ($ticks)"
 }
+
+/// What a line of a plan is called on screen.
+pub fn plan_label(action: Action, name: str) -> str {
+    match name {
+        "pool" => "Pool", "position" => "Position", "token0 asset" => "First token", "token1 asset" => "Second token", "stake" => if action is .Lock { "You stake" } else { "Stake" }
+        "holds" => "Holds", "for" => "For", "add" => "You add", "receive" => "You receive", "upgrade" => "You upgrade", "note" => "Note", "warning" => "Warning", "earns" => "Earns", "unstakes first" => "Unstakes first"
+        "amount0" | "amount1" => if action is .Withdraw { "You receive" } else { "You add" }
+        "slippage" => "Slippage", "creates pool" => "New pool", "collect fees" => "Collect fees", "unwrap native" => "Unwrap ETH", "burn" => "Burn the NFT", "tick range" => "Tick range", "amount" => "Amount"
+        _ => name.clone()
+    }
+}
+
+/// Whether a line says what goes in or out.
+pub fn is_key_line(action: Action, name: str) -> bool { name == "amount0" || name == "amount1" || name == "add" || name == "receive" || name == "upgrade" || name == "for" || (name == "stake" && action is .Lock) }
 
 /// The summary lines of a plan under plainer names.
 priv fn plan_facts(action: Action, json: str, summary: [str]) -> Vec<(str, Cell)> {
@@ -449,16 +463,15 @@ priv fn plan_facts(action: Action, json: str, summary: [str]) -> Vec<(str, Cell)
             if gap is .Some(k) { value = "${amount_text(js_number(cut(value, 0, k)))}${cut(value, k, value.len())}" }
         }
         if name == "slippage" { value = "${trim_zeros(fixed(js_number(value) * 100.0, 3))}%" }
-        let label = match name {
-            "pool" => "Pool", "position" => "Position", "token0 asset" => "First token", "token1 asset" => "Second token", "stake" => if action is .Lock { "You stake" } else { "Stake" }, "for" => "For", "add" => "You add", "receive" => "You receive", "upgrade" => "You upgrade", "note" => "Note", "warning" => "Warning"
-            "amount0" | "amount1" => if action is .Withdraw { "You receive" } else { "You add" }
-            "slippage" => "Slippage", "creates pool" => "New pool", "collect fees" => "Collect fees", "unwrap native" => "Unwrap ETH", "burn" => "Burn the NFT", "tick range" => "Tick range", "amount" => "Amount"
-            _ => name.clone()
-        }
-        out.push((label, c_in(if name == "amount0" || name == "amount1" || name == "add" || name == "receive" || name == "upgrade" || (name == "stake" && action is .Lock) { BOLD } else if name == "warning" { YELLOW } else if name.ends_with(" asset") { DIM } else { "" }, value)))
+        if name == "for" { value = if value == "permanent" { "permanent. You can never take it back." } else { "$value. You can't take it back earlier." } }
+        let label = plan_label(action, name)
+        out.push((label, c_in(if is_key_line(action, name) { BOLD } else if name == "warning" { YELLOW } else if name.ends_with(" asset") { DIM } else { "" }, value)))
     }
     out
 }
+
+/// A gauge's `withdraw(uint256)`.
+priv fn is_unstake(t: Tx) -> bool { t.data.len() == 36 && t.data[0] == 0x2e && t.data[1] == 0x1a && t.data[2] == 0x7d && t.data[3] == 0x4d }
 
 /// Everything a person should see before signing: the trade, who pays, and each transaction.
 pub fn plan_text(s: Style, action: Action, json: str, summary: [str], txs: [Tx], chain: u64, owner: Address, native: str) -> str {
@@ -478,7 +491,7 @@ pub fn plan_text(s: Style, action: Action, json: str, summary: [str], txs: [Tx],
         let approval = txs[i].is_approval()
         let value = if txs[i].value.is_zero() { "" } else { ", sends ${format_units(txs[i].value, 18)} $native" }
         let name = std.text.lower(action_title(action))
-        out.push("  ${s.ink(DIM, "${i + 1}.")} ${fit(if approval { "approve" } else { name }, if txs.len > 1 { std.num.max(name.len(), 7) } else { name.len() })}  ${s.ink(DIM, txs[i].to.text())}$value")
+        out.push("  ${s.ink(DIM, "${i + 1}.")} ${fit(if approval { "approve" } else if action is .Withdraw && is_unstake(txs[i]) { "unstake" } else { name }, if txs.len > 1 { std.num.max(name.len(), 7) } else { name.len() })}  ${s.ink(DIM, txs[i].to.text())}$value")
     }
     join(out, "\n")
 }

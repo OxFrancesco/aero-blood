@@ -330,6 +330,7 @@ pub fn parse_command_line(root: Command, raw: [str], columns: u64) -> Outcome {
     match current.short {
         .Trade => { for name in ["from-token", "to-token"] { if !seen.contains(name) { missing.push(name.clone()) } } }
         .Withdraw | .Position => { if !seen.contains("position") && !seen.contains("pool") { missing.push("position") } }
+        .Lock | .Extend => { if !seen.contains("weeks") && !is_true(seen.lookup("permanent") ?? "") { missing.push("weeks") } }
         .Deposit => { if !seen.contains("pool") && !(seen.contains("token0") && seen.contains("token1")) { missing.push("pool") } }
         _ => {}
     }

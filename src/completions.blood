@@ -20,7 +20,7 @@ priv fn function_name(path: [str]) -> str {
 priv fn forms(f: Flag, negated: bool) -> Vec<str> {
     let out: Vec<str> = ["--${f.name}"]
     if !f.alias.is_empty() { out.push("-${f.alias}") }
-    if negated && f.kind is .Boolean { out.push("--no-${f.name}") }
+    if negated && f.kind is .Boolean && !f.name.starts_with("no-") { out.push("--no-${f.name}") }
     out
 }
 
@@ -214,10 +214,10 @@ priv fn zsh_specs(c: Command) -> Vec<str> {
     let out: Vec<str> = []
     for f in c.flags {
         let description = if f.description.is_empty() { "" } else { "[${zsh_text(f.description)}]" }
-        let action = match f.kind { .Boolean => "", .Int => ":integer:", .Finite => ":float:", .Text => ":value:", .Choice => ":value:(${choice_list(f.choices)})" }
+        let action = if !f.choices.is_empty() { ":value:(${choice_list(f.choices)})" } else { match f.kind { .Boolean => "", .Int => ":integer:", .Finite => ":float:", .Text => ":value:", .Choice => ":value:" } }
         let others = "(${join(forms(f, true), " ")})"
         for form in forms(f, false) { out.push("'$others$form$description$action'") }
-        if f.kind is .Boolean { out.push("'$others--no-${f.name}${if f.description.is_empty() { "" } else { "[Disable ${f.name}]" }}'") }
+        if f.kind is .Boolean && !f.name.starts_with("no-") { out.push("'$others--no-${f.name}${if f.description.is_empty() { "" } else { "[Disable ${f.name}]" }}'") }
     }
     if c.arg is .Some(a) { out.push("':${zsh_text(a.description)}:(${choice_list(a.choices)})'") }
     out
@@ -284,9 +284,9 @@ priv fn fish_lines(c: Command, parents: [str], mut out: Vec<str>) {
         let parts = "complete -c aero -n '$base$unused' -l ${f.name}"
         if !f.alias.is_empty() { parts.push(" -s ${f.alias}") }
         if !f.description.is_empty() { parts.push(" -d '${fish_text(f.description)}'") }
-        if !boolean { parts.push(if f.kind is .Choice { " -r -f -a '${fish_text(choice_list(f.choices))}'" } else { " -r -f" }) }
+        if !boolean { parts.push(if !f.choices.is_empty() { " -r -f -a '${fish_text(choice_list(f.choices))}'" } else { " -r -f" }) }
         out.push(parts)
-        if boolean { out.push("complete -c aero -n '$base$unused' -l no-${f.name} -d 'Disable ${f.name}'") }
+        if boolean && !f.name.starts_with("no-") { out.push("complete -c aero -n '$base$unused' -l no-${f.name} -d 'Disable ${f.name}'") }
     }
     for f in c.flags {
         let bare = "${base}not string match -q -- \"-*\" (commandline -ct); and ${fish_unused(f)}"

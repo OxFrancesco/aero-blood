@@ -125,7 +125,7 @@ pub fn Action.spec(a: Action) -> ActionSpec {
             p_token("token0", "Token 0", "First pool token", false), p_token("token1", "Token 1", "Second pool token", false), p_pool_type(),
             Param { name: "sort", kind: .Choice, label: "Sort", choices: ["tvl", "volume", "fees", "apr"], description: "Order of the pools (default tvl)" },
             p_num("limit", .Integer, "Limit", "20", "Return at most this many pools (1-100)", .Always)],
-            examples: [Example { command: "aero pools --token0 ETH --token1 USDC --full --limit 5", description: "Top ETH/USDC pools with reserves and TVL" }] }
+            examples: [Example { command: "aero pools --token0 ETH --token1 USDC --limit 5", description: "Top ETH/USDC pools with reserves and TVL" }] }
         .Rewards => ActionSpec { title: "Rewards", description: "Pools that pay AERO now, the best paid first", params: [p_pool_type(), p_num("limit", .Integer, "Limit", "20", "Return at most this many pools (1-100)", .Always)] }
         .History => ActionSpec { title: "Pool history", description: "Volume and fees of one pool, day by day", params: [
             Param { name: "lp", kind: .Address, label: "Pool", required: true, picker: .Pool, placeholder: "0x address", description: "Pool address to inspect" },
@@ -311,7 +311,7 @@ pub fn validate_request(action: Action, p: Params) fails { Error } {
     if action is .Lock | .ExtendStake {
         let weeks = p.num("weeks") ?? 0.0
         let forever = p.flag("permanent", false)
-        if forever == (weeks > 0.0) { fail bad("give weeks, or permanent") }
+        if forever == (weeks > 0.0) { fail bad("Say for how long, either weeks or permanent") }
         if weeks < 0.0 || weeks > MAX_STAKE_WEEKS.to_f64() { fail bad("weeks must be between 1 and $MAX_STAKE_WEEKS") }
     }
     let chain = p.num("chain") ?? -1.0

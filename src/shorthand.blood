@@ -144,6 +144,9 @@ priv fn Words.put_length(mut w: Words, text: str) -> bool {
     true
 }
 
+/// A number as lists show it, with or without its `#`.
+priv fn bare_id(text: str) -> str { if text.starts_with("#") { cut(text, 1, text.len()) } else { text.clone() } }
+
 priv fn joins_words(s: str) -> bool { let l = std.text.lower(s); l == "to" || l == "for" || l == "into" || l == "of" || l == "and" || l == "with" || l == "->" || l == "→" }
 
 /// Words with `ETH/USDC` split. A joining word is left out only between two others, at `slot`:
@@ -239,12 +242,12 @@ priv fn read_words(c: Command, args: [str], move seen: Map<str, str>, usage: str
         }
         .Extend => {
             if args.len() > 2 { w.errors.push("\"${args[2]}\" is one word too many. $shape") }
-            if args.len() > 0 { w.put("stake", args[0], "the stake") }
+            if args.len() > 0 { w.put("stake", bare_id(args[0]), "the stake") }
             if args.len() > 1 { if !w.put_length(args[1]) { w.errors.push("\"${args[1]}\" isn't a length of time. Write: aero extend-stake ${args[0]} 2y (up to 4y, or permanent)") } }
         }
         .AddStake => {
             if args.len() > 2 { w.errors.push("\"${args[2]}\" is one word too many. $shape") }
-            if args.len() > 0 { w.put("stake", args[0], "the stake") }
+            if args.len() > 0 { w.put("stake", bare_id(args[0]), "the stake") }
             if args.len() > 1 { if is_human_amount(args[1]) { w.put_amount(args[1]) } else { w.errors.push("\"${args[1]}\" isn't an amount. $shape") } }
         }
         .Amount => {
@@ -252,7 +255,7 @@ priv fn read_words(c: Command, args: [str], move seen: Map<str, str>, usage: str
             if args.len() > 0 { if is_human_amount(args[0]) { w.put_amount(args[0]) } else { w.errors.push("\"${args[0]}\" isn't an amount. $shape") } }
         }
         .Allocate => {
-            if args.len() > 0 { w.put("stake", args[0], "the stake") }
+            if args.len() > 0 { w.put("stake", bare_id(args[0]), "the stake") }
             if args.len() == 2 && !args[1].contains("=") { w.put("pools", "${args[1]}=100", "the pools") }
             else if args.len() > 1 {
                 let list: Vec<str> = []

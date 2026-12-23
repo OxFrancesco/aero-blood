@@ -10,7 +10,9 @@ priv fn fraction_words(text: str) -> str { "${trim_zeros(fixed(js_number(text) *
 /// The shortest command line with these values.
 pub fn short_command(c: Command, m: Matches) -> str {
     let words: Vec<str> = []
-    let used: Vec<str> = ["json", "use-decimals", "pair-0", "pair-1", "side-amount", "side-token"]
+    let used: Vec<str> = ["json", "pair-0", "pair-1", "side-amount", "side-token"]
+    // An amount without a flag is in whole tokens already.
+    if c.short is .Trade | .Lock | .AddStake | .Amount || m.values.contains("side-amount") { used.push("use-decimals") }
     let human = m.flag("use-decimals")
     let take = if human || !(c.short is .Trade | .Lock | .AddStake | .Amount) { ["amount"] } else { [""] }
     let names: Vec<str> = match c.short {
@@ -22,8 +24,8 @@ pub fn short_command(c: Command, m: Matches) -> str {
         .Deposit => ["pool", "side-amount", "side-token"]
         .Withdraw => [if m.values.contains("position") { "position" } else { "pool" }, "fraction"]
         .Position => [if m.values.contains("position") { "position" } else { "pool" }]
-        .Lock => [take[0].clone(), if m.values.contains("permanent") { "permanent" } else { "weeks" }]
-        .Extend => ["stake", if m.values.contains("permanent") { "permanent" } else { "weeks" }]
+        .Lock => [take[0].clone(), if m.flag("permanent") { "permanent" } else { "weeks" }]
+        .Extend => ["stake", if m.flag("permanent") { "permanent" } else { "weeks" }]
         .AddStake => ["stake", take[0].clone()]
         .Amount => [take[0].clone()]
         .Allocate => ["stake", "pools"]
@@ -73,6 +75,8 @@ priv fn refuse_raw(m: Matches) fails { Error } {
 /// Asks for the missing values that don't depend on the chain.
 pub fn ask_missing(c: Command, mut m: Matches, names: [str]) needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
     for name in names {
+        // Which stake is asked later, from a list of them.
+        if name == "stake" { continue }
         match c.short {
             .Trade | .Withdraw | .Position | .Deposit => continue
             .Stock => {
@@ -241,6 +245,42 @@ priv fn pick_position(mut c: Client, action: Action, mut p: Params, mut m: Match
     }
 }
 
+/// Lets a person choose one of their stakes that the action applies to.
+priv fn pick_stake(mut c: Client, action: Action, mut p: Params, mut m: Matches, owner: Address, mut ask: Dialogue)
+    needs { Rpc, Waiting, std.sys.Clock, std.sys.Tty } fails { Error }
+{
+    let all: Vec<Stake> = waiting_for("Reading your stakes", { => try { c.get_stakes(owner)? } })?
+    let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+    let held = [s.clone() for s in all if !s.amount.is_zero()]
+    if held.is_empty() { fail bad("This wallet has no staked AERO. Stake some with: aero lock 100 1y") }
+    let fit_for: Vec<Stake> = []
+    for s in held {
+        let ended = !s.permanent && s.ends_at <= now
+        let fits = match action {
+            .Unlock => ended
+            .ClaimRewards => (for a in s.allocations { if a.is_owed() { break true } } else { false })
+            .ExtendStake => !s.permanent && !ended
+            .Allocate => !ended && s.free_at <= now
+            _ => !ended
+        }
+        if fits { fit_for.push(s.clone()) }
+    }
+    if fit_for.is_empty() {
+        fail bad(match action {
+            .Unlock => "None of your stakes has ended. See them with: aero stakes"
+            .ClaimRewards => "None of your stakes has anything to claim yet."
+            .ExtendStake => "None of your stakes can be extended: they're permanent or have ended."
+            .Allocate => "None of your stakes can change its pools now. See when with: aero stakes"
+            _ => "All your stakes have ended. Withdraw one with: aero unlock"
+        })
+    }
+    let titles = ["#${dec(s.id)}  ${amount_text(units_to_f64(s.amount, 18))} AERO, ${if s.permanent { "permanent" } else { "ends ${cut(iso_date(s.ends_at), 0, 10)}" }}${if s.allocations.is_empty() { ", points at no pool" } else { "" }}" for s in fit_for]
+    let id = dec(fit_for[pick_from("Which stake?", titles)?].id)
+    ask.asked = true
+    p.set("stake", .Text(id.clone()))
+    m.values.insert("stake", id)
+}
+
 /// Token1 per token0 now.
 priv fn price_now(pool: Pool) -> f64 {
     let root = u256_to_f64(pool.sqrt_ratio) / 79228162514264337593543950336.0
@@ -337,7 +377,7 @@ priv fn explain_raw(mut c: Client, action: Action, p: Params, c_name: str) needs
         return
     }
     for name in ["amount", "amount0", "amount1"] {
-        if !(action is .Lock | .Deposit) { break }
+        if !(action is .Lock | .Deposit | .AddToStake | .Upgrade) { break }
         let .Some(text) = p.text(name) else { continue }
         if text.contains(".") { fail bad("--$name $text counts the token's smallest units, so it has to be a whole number. For whole tokens add --use-decimals.") }
         if std.sys.Stdio.is_tty(2) { say_err("--$name $text counts the token's smallest units. For whole tokens add --use-decimals.") }

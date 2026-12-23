@@ -336,19 +336,26 @@ pub fn Client.claim_fees(c: Client, p: Position, burn: bool, unwrap: bool) -> Ve
     [call_tx(c, p.pool.nfpm, "multicall(bytes[])", [bytes_array(calls)])?]
 }
 
-/// The blocks a position has to stay staked before leaving stops costing its unclaimed AERO, and
-/// whether `p` is still inside them.
-pub fn Client.leaves_early(c: Client, p: Position) -> bool needs { Rpc, std.sys.Clock } fails { Error } {
-    if p.staked.is_zero() || p.pool.gauge.is_zero() { return false }
-    if !p.pool.is_cl() { return !c.read_word("isPenaltyActive", p.pool.gauge, "isPenaltyActive(address)", [.A(c.signer()?)])?.is_zero() }
+/// Arbitrum's own block number. Its contracts see Ethereum's in `block.number`, and its gauges don't use that.
+const ARB_SYS: str = "0x0000000000000000000000000000000000000064"
+
+/// How many blocks `p` has to stay staked before leaving or claiming stops costing its unclaimed AERO.
+pub fn Client.blocks_to_wait(c: Client, p: Position) -> u64 needs { Rpc, std.sys.Clock } fails { Error } {
+    if p.staked.is_zero() || p.pool.gauge.is_zero() { return 0 }
     let factory = c.read_address("gaugeFactory", p.pool.gauge, "gaugeFactory()", [])?
-    let data = c.read_all([
-        read_of("depositBlock", p.pool.gauge, "depositBlock(uint256)", [.U(p.id)]),
-        read_of("effectivePenaltyConfig", factory, "effectivePenaltyConfig(address)", [.A(p.pool.gauge)]),
-        read_of("getBlockNumber", Address.parse(MULTICALL3)?, "getBlockNumber()", []),
-    ])?
-    let since = u64_at(data[0], 0)?
-    let least = u64_at(data[1], 0)?
-    let rate = word_at(data[1], 32)?
-    !rate.is_zero() && u64_at(data[2], 0)? < since + least
+    let clock = if c.settings.chain_id == 42161 { read_of("arbBlockNumber", Address.parse(ARB_SYS)?, "arbBlockNumber()", []) } else { read_of("getBlockNumber", Address.parse(MULTICALL3)?, "getBlockNumber()", []) }
+    let since = if p.pool.is_cl() { read_of("depositBlock", p.pool.gauge, "depositBlock(uint256)", [.U(p.id)]) } else { read_of("depositBlock", p.pool.gauge, "depositBlock(address)", [.A(c.signer()?)]) }
+    let data = c.read_all([since, read_of("effectivePenaltyConfig", factory, "effectivePenaltyConfig(address)", [.A(p.pool.gauge)]), clock])?
+    let end = u64_at(data[0], 0)? + u64_at(data[1], 0)?
+    let now = u64_at(data[2], 0)?
+    if word_at(data[1], 32)?.is_zero() || now >= end { 0 } else { end - now }
+}
+
+pub fn Client.leaves_early(c: Client, p: Position) -> bool needs { Rpc, std.sys.Clock } fails { Error } { c.blocks_to_wait(p)? > 0 }
+
+/// About how long `blocks` take on a network.
+pub fn blocks_text(chain: u64, blocks: u64) -> str {
+    let ms: u64 = match chain { 8453 => 200, 1 => 12_100, 42161 => 270, 57073 => 1000, 4663 => 110, 5042 => 500, _ => 2000 }
+    let seconds = blocks * ms / 1000 + 1
+    if seconds < 90 { "$seconds second${if seconds == 1 { "" } else { "s" }}" } else { wait_text(seconds) }
 }

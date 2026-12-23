@@ -182,8 +182,10 @@ priv fn plan_pool_json(p: Pool, mut j: Json) {
     j.f_str("type_label", pool_type_label(p.kind))
     j.f_str("token0", p.token0.symbol)
     j.f_str("token0_address", p.token0.id_text())
+    j.f_int("token0_decimals", p.token0.decimals.to_i64())
     j.f_str("token1", p.token1.symbol)
     j.f_str("token1_address", p.token1.id_text())
+    j.f_int("token1_decimals", p.token1.decimals.to_i64())
     j.end_obj()
 }
 
@@ -468,9 +470,12 @@ priv fn run_withdraw(mut c: Client, p: Params, mut j: Json, mut lines: Vec<str>)
     if unwrap { line(mut lines, "unwrap native", "yes") }
     if w.burn { line(mut lines, "burn", "yes") }
     if from_gauge { line(mut lines, "unstakes first", "yes") }
+    if from_gauge && pool.is_cl() && w.liquidity.lt(position.liquidity) { line(mut lines, "note", "What stays in the position is no longer staked") }
     if early { line(mut lines, "warning", EARLY_EXIT) }
     txs
 }
+
+priv fn pair_amounts(p: Pool, a: uint.U256, b: uint.U256) -> str { "${format_units(a, p.token0.decimals)} ${p.token0.symbol} and ${format_units(b, p.token1.decimals)} ${p.token1.symbol}" }
 
 priv fn run_position_action(mut c: Client, action: Action, p: Params, mut j: Json, mut lines: Vec<str>) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
     let position = find_position(mut c, p)?
@@ -479,19 +484,28 @@ priv fn run_position_action(mut c: Client, action: Action, p: Params, mut j: Jso
     let burn = p.flag("burn", false)
     let unwrap = p.flag("unwrap_native", false)
     let txs = match action {
-        .Stake => c.stake(position)?
+        .Stake => {
+            line(mut lines, "holds", pair_amounts(position.pool, position.amount0, position.amount1))
+            line(mut lines, "earns", "AERO instead of trading fees")
+            c.stake(position)?
+        }
         .Unstake => {
             let amount: Option<uint.U256> = if p.text("amount") is .Some(t) { .Some(big_to_u256(js_bigint(t)?)?) } else { .None }
             if amount is .Some(x) { if !position.pool.is_cl() { line(mut lines, "amount", "${dec(x)} LP units") } }
+            line(mut lines, "holds", pair_amounts(position.pool, position.staked0, position.staked1))
+            line(mut lines, "earns", "trading fees again, instead of AERO")
             if c.leaves_early(position)? { line(mut lines, "warning", EARLY_EXIT) }
             c.unstake(position, amount)?
         }
         .ClaimEmissions => {
             // The gauge would keep the reward, and the position would start again from zero.
-            if c.leaves_early(position)? { fail bad("This was staked moments ago, and claiming now would give up the AERO it earned. Try again in half a minute.") }
+            let left = c.blocks_to_wait(position)?
+            if left > 0 { fail bad("This was staked moments ago, and claiming now would give up the AERO it earned. Try again in about ${blocks_text(c.settings.chain_id, left)}.") }
+            line(mut lines, "receive", "${format_units(position.emissions_earned, 18)} AERO")
             c.claim_emissions(position)?
         }
         _ => {
+            line(mut lines, "receive", pair_amounts(position.pool, position.unstaked_earned0, position.unstaked_earned1))
             if burn { line(mut lines, "burn", "yes") }
             if unwrap { line(mut lines, "unwrap native", "yes") }
             c.claim_fees(position, burn, unwrap)?
@@ -510,6 +524,8 @@ priv fn aero_token(mut c: Client) -> Token needs { Rpc, std.sys.Clock } fails { 
     let .Some(t) = c.get_token(c.settings.token.text())? else { fail bad("AERO can't be read on ${c.settings.chain_name}") }
     t
 }
+
+priv fn stake_text(s: Stake) -> str { "${format_units(s.amount, 18)} AERO, ${if s.permanent { "permanent" } else { "ends ${cut(iso_date(s.ends_at), 0, 10)}" }}" }
 
 priv fn stake_id(p: Params) -> uint.U256 fails { Error } { big_to_u256(js_bigint(p.text("stake") ?? "")?)? }
 
@@ -544,8 +560,8 @@ priv fn run_staking(mut c: Client, action: Action, p: Params, mut j: Json, mut l
     if action is .AddToStake | .ExtendStake | .Unlock | .Allocate | .ClaimRewards { line(mut lines, "stake", "#${dec(stake_id(p)?)}") }
     let txs = match action {
         .Lock => { line(mut lines, "stake", "${format_units(amount, 18)} AERO"); line(mut lines, "for", length); c.create_stake(amount, weeks, forever)? }
-        .AddToStake => { line(mut lines, "add", "${format_units(amount, 18)} AERO"); c.increase_stake(stake_id(p)?, amount)? }
-        .ExtendStake => { line(mut lines, "for", length); if forever { c.make_stake_permanent(stake_id(p)?)? } else { c.extend_stake(stake_id(p)?, weeks)? } }
+        .AddToStake => { line(mut lines, "holds", stake_text(c.get_stake(stake_id(p)?)?)); line(mut lines, "add", "${format_units(amount, 18)} AERO"); c.increase_stake(stake_id(p)?, amount)? }
+        .ExtendStake => { line(mut lines, "holds", stake_text(c.get_stake(stake_id(p)?)?)); line(mut lines, "for", length); if forever { c.make_stake_permanent(stake_id(p)?)? } else { c.extend_stake(stake_id(p)?, weeks)? } }
         .Unlock => {
             let s = c.get_stake(stake_id(p)?)?
             let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
@@ -564,7 +580,22 @@ priv fn run_staking(mut c: Client, action: Action, p: Params, mut j: Json, mut l
             line(mut lines, "note", "The next change is possible after 47 hours")
             out
         }
-        .ClaimRewards => c.claim_stake_rewards(stake_id(p)?)?
+        .ClaimRewards => {
+            let stake = c.get_stake(stake_id(p)?)?
+            let used: Vec<Address> = [a.pool for a in stake.allocations]
+            let chosen: Vec<SwapPool> = [x.clone() for x in c.get_pools_for_swaps()? if used.contains(x.lp)]
+            let known: Map<Address, Pool> = Map.new()
+            for x in c.read_pools(chosen)? { known.insert(x.lp, x.clone()) }
+            for a in stake.allocations {
+                if !a.is_owed() { continue }
+                let parts: Vec<str> = []
+                let name = a.pool.text()
+                if known.get_view(a.pool) is .Some(x) { name = x.symbol.clone(); parts.push(pair_amounts(x, a.earned0, a.earned1)) }
+                for x in a.extras { if c.get_token(x.token.text())? is .Some(t) { parts.push("${format_units(x.amount, t.decimals)} ${t.symbol} on top") } }
+                line(mut lines, "receive", "${join(parts, ", ")}, from $name")
+            }
+            c.claim_stake_rewards(stake.id)?
+        }
         _ => { line(mut lines, "upgrade", "${format_units(amount, 18)} old AERO"); line(mut lines, "receive", "${format_units(amount, 18)} AERO"); c.upgrade_aero(amount)? }
     }
     plan_json(txs, mut j)

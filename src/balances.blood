@@ -12,6 +12,8 @@ pub fn Client.get_holdings(mut c: Client, owner: Address) -> Vec<Held> needs { R
     let asked: Vec<Token> = []
     let native: Option<Token> = .None
     for t in c.get_all_tokens(true)? { if t.native { native = .Some(t.clone()) } else { asked.push(t.clone()) } }
+    // The token AERO was before October 2026 isn't listed any more, but it can still be upgraded.
+    if c.settings.chain_id == 8453 { asked.push(Token { chain_id: 8453, chain_name: c.settings.chain_name.clone(), symbol: "old AERO", address: Address.parse(OLD_AERO)?, decimals: 18, listed: false, emerging: false }) }
     let multicall = Address.parse(MULTICALL3)?
     let bodies: Vec<str> = []
     let from: u64 = 0
