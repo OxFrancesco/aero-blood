@@ -17,8 +17,8 @@ pub const C_BORDER_ACTIVE: u32 = 0x3d4660
 /// Means "keep the background that is already there".
 pub const NO_BG: u32 = 0xffffffff
 
-/// A run of text in one colour.
-pub struct Span { pub text: str, pub fg: u32, pub bold: bool = false }
+/// A run of text in one colour. `bg` is set only where it differs from the row's.
+pub struct Span { pub text: str, pub fg: u32, pub bold: bool = false, pub bg: u32 = NO_BG }
 
 /// One row of text. `bg` fills the whole row.
 pub struct Line { pub spans: Vec<Span> = [], pub bg: u32 = NO_BG }
@@ -50,7 +50,7 @@ pub fn Line.text(l: Line) -> str {
 /// The row in the selection colours.
 pub fn Line.selected(l: Line) -> Line {
     let out = Line { bg: C_PRIMARY }
-    for s in l.spans { out.spans.push(Span { text: s.text.clone(), fg: C_PAGE, bold: s.bold }) }
+    for s in l.spans { out.spans.push(Span { text: s.text.clone(), fg: C_PAGE, bold: s.bold, bg: C_PRIMARY }) }
     out
 }
 
@@ -190,7 +190,7 @@ pub fn paint(mut g: terminal.Grid, x: u64, y: u64, width: u64, l: Line, under: u
     let at: u64 = 0
     for s in l.spans {
         if at >= room { break }
-        at = terminal.put_str_clipped(mut g, x + at, y, room - at, s.text, style_of(s, bg)) - x
+        at = terminal.put_str_clipped(mut g, x + at, y, room - at, s.text, style_of(s, if s.bg == NO_BG { bg } else { s.bg })) - x
     }
 }
 

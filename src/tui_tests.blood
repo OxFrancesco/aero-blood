@@ -187,3 +187,24 @@ test "charts label what they draw" {
     assert(fixed(1.005, 2) == "1.00" || fixed(1.005, 2) == "1.01")
     assert(format_number(0.0000123) == "1.23e-5" && format_usd(1_234_567.0) == "$$1.23M")
 }
+
+test "the selected row is readable on every list" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        for case in [("home", "Swap"), ("wallet", "Connect browser wallet"), ("pools", "CL1-A/B")] {
+            let a = owned_app()
+            a.pools.items = [PoolRow { lp: OWNER, symbol: "CL1-A/B", kind: "cl-1", is_cl: true, tvl: 5.0, gauge: true }]
+            a.pools.loaded = true
+            a.pools.live_ms = a.now
+            a.go(case.0)
+            let g = terminal.new_grid(100, 30)
+            a.draw(mut g)
+            let lines = grid_text(g).lines()
+            for y in 0..lines.len() {
+                if !lines[y].contains(case.1) { continue }
+                let at = lines[y].find(case.1)?
+                let style = terminal.cell_style(g, text_cols(cut(lines[y], 0, at)), y)
+                assert style.bg == terminal.hex_color(C_PRIMARY) && style.fg == terminal.hex_color(C_PAGE)
+            }
+        }
+    }
+}

@@ -83,9 +83,10 @@ priv fn App.pools_page(a: App, width: u64) -> Page {
             l.add("${fit(r.kind, 9)} ", if r.is_cl { C_SUCCESS } else { C_MUTED })
             l.add("${fit(format_usd(r.tvl), 10)} ", C_TEXT)
             l.add(if r.gauge { "● live  " } else { "        " }, C_SUCCESS)
-            l.spans.push(bar(r.tvl, max, bar_width, C_PRIMARY, i))
         }
-        p.body.push(pick_row(l, i == s.cursor))
+        let shown = pick_row(l, i == s.cursor)
+        if near(i, s.cursor) { shown.spans.push(if i == s.cursor { Span { bg: C_PRIMARY, ..bar(r.tvl, max, bar_width, C_TEXT, i) } } else { bar(r.tvl, max, bar_width, C_PRIMARY, i) }) }
+        p.body.push(shown)
     }
     p
 }
@@ -417,7 +418,7 @@ priv fn App.fields_page(a: App, s: Screen, spec: ActionSpec, mut p: Page, width:
         else { l.add(v.text, C_TEXT) }
         if f.kind is .Token { let name = a.token_name(v.text); if !name.is_empty() && name != v.text { l.add("  $name", C_SUCCESS) } }
         if on {
-            help = f.description.clone()
+            help = f.description.replace("(raw units, or human units with --use-decimals)", "(turn Human units off to type the token's smallest units)")
             if f.kind is .Token || !(f.picker is .None) { keys.push(("enter", "choose from a list")) }
             else if f.kind is .Boolean || !f.choices.is_empty() { keys.push(("←→", "change")) }
             else { keys.push(("enter", if k + 1 == rows.len() { "submit" } else { "accept" })) }
@@ -552,7 +553,7 @@ priv fn put_pair(mut out: Vec<Line>, a: [Line], b: [Line], wide: bool, width: u6
 
 priv fn App.health_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     let out: Vec<Line> = []
-    let tvl: (Option<f64>, str) = if a.onchain is .Some(o) { (.Some(o.tvl), "on-chain") } else if a.llama is .Some(l) { (l.tvl, "DefiLlama") } else { (.None, "") }
+    let tvl: (Option<f64>, str) = if a.onchain is .Some(o) { (.Some(o.tvl), if a.chain == 8453 || a.chain == 10 { "legacy contracts" } else { "on-chain" }) } else if a.llama is .Some(l) { (l.tvl, "DefiLlama") } else { (.None, "") }
     let aero = 0.0
     let base = 0.0
     if a.dune is .Some(d) { for r in d.rivals { base += r.volume; if std.text.lower(r.name).contains("aerodrome") { aero += r.volume } } }
@@ -801,7 +802,7 @@ priv fn App.status_lines(a: App, keys: [(str, str)], width: u64) -> Vec<Line> {
     let left = Line.new()
     for k in keys { left.add_bold(k.0, C_TEXT); left.add(" ${k.1}  ", C_MUTED) }
     let right = Line.new()
-    right.add("⬡ ${chain_title(a.chain)}  ", C_SECONDARY)
+    right.add("◆ ${chain_title(a.chain)}  ", C_SECONDARY)
     if a.wallet is .Some(w) {
         right.add("● ", C_SUCCESS)
         right.add(short_address(w.address()), C_TEXT)
