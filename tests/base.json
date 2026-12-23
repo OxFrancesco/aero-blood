@@ -434,7 +434,8 @@
 "--amount",
 "1"
 ]
-]
+],
+"differs": "error"
 },
 {
 "steps": [
@@ -482,7 +483,8 @@
 "ETH",
 "--amount=1.5"
 ]
-]
+],
+"differs": "error"
 },
 {
 "steps": [
@@ -559,7 +561,8 @@
 "--amount",
 "1"
 ]
-]
+],
+"differs": "error"
 },
 {
 "steps": [
@@ -572,7 +575,8 @@
 "--amount",
 "1"
 ]
-]
+],
+"differs": "error"
 },
 {
 "steps": [
@@ -596,7 +600,8 @@
 "--amount",
 "1"
 ]
-]
+],
+"differs": "error"
 },
 {
 "steps": [
@@ -852,7 +857,8 @@
 "--owner",
 "0x000000000000000000000000000000000000dEaD"
 ]
-]
+],
+"differs": "error"
 },
 {
 "steps": [
@@ -1326,7 +1332,8 @@
 "--pool",
 "0xcDAC0d6c6C59727a65F871236188350531885C43"
 ]
-]
+],
+"differs": "error"
 },
 {
 "steps": [
@@ -1444,7 +1451,8 @@
 "--price-upper",
 "2000"
 ]
-]
+],
+"differs": "error"
 },
 {
 "steps": [

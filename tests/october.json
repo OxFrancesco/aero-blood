@@ -764,7 +764,8 @@
 "1",
 "--use-decimals"
 ]
-]
+],
+"differs": "error"
 },
 {
 "steps": [
@@ -782,7 +783,8 @@
 "1",
 "--use-decimals"
 ]
-]
+],
+"differs": "error"
 },
 {
 "steps": [
@@ -832,7 +834,8 @@
 "1",
 "--use-decimals"
 ]
-]
+],
+"differs": "error"
 },
 {
 "steps": [
@@ -850,6 +853,7 @@
 "1",
 "--use-decimals"
 ]
-]
+],
+"differs": "error"
 }
 ]

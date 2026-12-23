@@ -3,7 +3,8 @@
 "steps": [
 []
 ],
-"clock": false
+"clock": false,
+"differs": "help"
 },
 {
 "steps": [
@@ -11,7 +12,8 @@
 "--help"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "help"
 },
 {
 "steps": [
@@ -19,7 +21,8 @@
 "-h"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "help"
 },
 {
 "steps": [
@@ -56,7 +59,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -68,7 +72,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -80,7 +85,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -92,7 +98,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -104,7 +111,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -116,7 +124,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -128,7 +137,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -140,7 +150,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -152,7 +163,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -164,7 +176,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -176,7 +189,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -188,7 +202,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -200,7 +215,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -212,7 +228,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -224,7 +241,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -237,7 +255,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -250,7 +269,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -263,7 +283,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -271,7 +292,8 @@
 "stocks"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "help"
 },
 {
 "steps": [
@@ -283,7 +305,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -296,7 +319,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -309,7 +333,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -322,7 +347,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -335,7 +361,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -348,7 +375,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -361,7 +389,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -369,7 +398,8 @@
 "index"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "help"
 },
 {
 "steps": [
@@ -381,7 +411,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -394,7 +425,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -407,7 +439,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -420,7 +453,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -433,7 +467,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -446,7 +481,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -459,7 +495,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -467,7 +504,8 @@
 "wallet"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "help"
 },
 {
 "steps": [
@@ -479,7 +517,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -491,7 +530,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -504,7 +544,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -517,7 +558,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -530,7 +572,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -543,7 +586,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -556,7 +600,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -564,7 +609,8 @@
 "alm"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "help"
 },
 {
 "steps": [
@@ -576,7 +622,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -589,7 +636,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -602,7 +650,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -615,7 +664,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -623,7 +673,8 @@
 "executions"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "help"
 },
 {
 "steps": [
@@ -635,7 +686,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "help"
 },
 {
 "steps": [
@@ -644,7 +696,8 @@
 "getting-started"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "guide"
 },
 {
 "steps": [
@@ -653,7 +706,8 @@
 "wallet"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "guide"
 },
 {
 "steps": [
@@ -662,7 +716,8 @@
 "swap"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "guide"
 },
 {
 "steps": [
@@ -671,7 +726,8 @@
 "liquidity"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "guide"
 },
 {
 "steps": [
@@ -680,7 +736,8 @@
 "staking"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "guide"
 },
 {
 "steps": [
@@ -689,7 +746,8 @@
 "rewards"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "guide"
 },
 {
 "steps": [
@@ -698,7 +756,8 @@
 "venft"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "guide"
 },
 {
 "steps": [
@@ -725,7 +784,8 @@
 "chains"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "guide"
 },
 {
 "steps": [
@@ -734,7 +794,8 @@
 "completions"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "guide"
 },
 {
 "steps": [
@@ -743,7 +804,8 @@
 "nope"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "guide"
 },
 {
 "steps": [
@@ -751,7 +813,8 @@
 "guide"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "guide"
 },
 {
 "steps": [
@@ -761,7 +824,8 @@
 "extra"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -772,7 +836,8 @@
 "b"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -784,7 +849,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "completions"
 },
 {
 "steps": [
@@ -796,7 +862,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "completions"
 },
 {
 "steps": [
@@ -808,7 +875,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "completions"
 },
 {
 "steps": [
@@ -820,7 +888,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "completions"
 },
 {
 "steps": [
@@ -832,7 +901,8 @@
 "clock": false,
 "env": {
 "AERO_ALM_CONFIG": "/tmp/alm.json"
-}
+},
+"differs": "completions"
 },
 {
 "steps": [
@@ -840,7 +910,8 @@
 "--completions"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "completions"
 },
 {
 "steps": [
@@ -848,7 +919,8 @@
 "nope"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -856,7 +928,8 @@
 "swp"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -865,7 +938,8 @@
 "crate"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -873,7 +947,8 @@
 "quote"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -884,7 +959,8 @@
 "--nope"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -894,7 +970,8 @@
 "1"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -904,7 +981,8 @@
 "abc"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -914,7 +992,8 @@
 "1.5"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -923,7 +1002,8 @@
 "--limit"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -932,7 +1012,8 @@
 "--limit="
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -942,7 +1023,8 @@
 "x"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -951,7 +1033,8 @@
 "--pool-type"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -961,7 +1044,8 @@
 "maybe"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -970,7 +1054,8 @@
 "--no-full=1"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -980,7 +1065,8 @@
 "true"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -989,7 +1075,8 @@
 "--full=maybe"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -998,7 +1085,8 @@
 "extra"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1008,7 +1096,8 @@
 "b"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1017,7 +1106,8 @@
 "-x"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1026,7 +1116,8 @@
 "--yess"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1038,7 +1129,8 @@
 "1"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1048,7 +1140,8 @@
 "--pool"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1060,7 +1153,8 @@
 "1"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1070,7 +1164,8 @@
 "x"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1081,7 +1176,8 @@
 "status"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1116,7 +1212,8 @@
 "--bad"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1126,7 +1223,8 @@
 "pools"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1134,7 +1232,8 @@
 "epochs"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1143,7 +1242,8 @@
 "--lp"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1153,7 +1253,8 @@
 "1"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1164,7 +1265,8 @@
 "NVDA"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1175,7 +1277,8 @@
 "x"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1184,7 +1287,8 @@
 "cancel"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1195,7 +1299,8 @@
 "x"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1205,7 +1310,8 @@
 "9007199254740993"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1217,7 +1323,8 @@
 "Infinity"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1229,7 +1336,8 @@
 "1e400"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1259,7 +1367,8 @@
 "1"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1269,7 +1378,8 @@
 "-5"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1298,7 +1408,8 @@
 "positions"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1328,7 +1439,8 @@
 "0x1111111111111111111111111111111111111111"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1350,7 +1462,8 @@
 "0x1111111111111111111111111111111111111111"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1404,7 +1517,8 @@
 "-1"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1430,7 +1544,8 @@
 "2"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1444,7 +1559,8 @@
 "1"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1458,7 +1574,8 @@
 "0"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1468,7 +1585,8 @@
 "0x1111111111111111111111111111111111111111"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1482,7 +1600,8 @@
 "0x1111111111111111111111111111111111111111"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1498,7 +1617,8 @@
 "cl"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1516,7 +1636,8 @@
 "1"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1530,7 +1651,8 @@
 "0x1111111111111111111111111111111111111111"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [
@@ -1575,7 +1697,8 @@
 "0x1111111111111111111111111111111111111111"
 ]
 ],
-"clock": false
+"clock": false,
+"differs": "error"
 },
 {
 "steps": [

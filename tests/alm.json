@@ -108,7 +108,8 @@
     "--wallet",
     "nope"
    ]
-  ]
+  ],
+  "differs": "error"
  },
  {
   "steps": [
@@ -630,6 +631,7 @@
     "--id",
     "x"
    ]
-  ]
+  ],
+  "differs": "error"
  }
 ]

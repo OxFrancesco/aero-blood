@@ -91,6 +91,7 @@ priv fn run_action(action: Action, move p: Params, c: Command, move typed: Match
     let owner = account ?? ADDRESS_ZERO
     let balanced = result.transactions.is_empty()
     if style.readable && !balanced { say_line(plan_text(style, action, result.json, result.summary, result.transactions, id, owner, client.settings.native_symbol)) }
+    if style.readable && action is .Swap { if short_of(mut client, request, owner) is .Some(text) { say_line("\n${style.ink(YELLOW, text)}") } }
     if dry_run || !mine {
         if style.readable {
             let note = if balanced { "Already balanced. No transactions needed." }

@@ -161,12 +161,23 @@ priv fn ask_swap_amount(mut c: Client, mut p: Params, mut m: Matches, account: O
         let raw: Option<uint.U256> = try { waiting_for("Reading your balance", { => try { c.get_token_balance(t, account)? } })? }
         if raw is .Some(x) { have = " (you have ${amount_text(units_to_f64(x, t.decimals))})" }
     }
-    let text = ask_amount("How much ${terminal_text(t.symbol)}$have?")?
+    let text = ask_amount("How much ${terminal_text(t.symbol)}?$have")?
     ask.asked = true
     p.set("amount", .Text(text.clone()))
     p.set("use_decimals", .Flag(true))
     m.values.insert("amount", text)
     m.values.insert("use-decimals", "true")
+}
+
+/// Says when the wallet can't pay for a swap, which the network would only report after signing.
+priv fn short_of(mut c: Client, p: Params, owner: Address) -> Option<str> needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let found: Option<Option<str>> = try {
+        let .Some(t) = c.get_token(p.text("from_token") ?? "")? else { return .None }
+        let have: uint.U256 = waiting_for("Reading the balance", { => try { c.get_token_balance(t, .Some(owner))? } })?
+        let need = parse_amount(t, p.text("amount") ?? "", p.flag("use_decimals", false), "")?
+        if have.lt(need) { .Some("This wallet has ${amount_text(units_to_f64(have, t.decimals))} ${terminal_text(t.symbol)}, which isn't enough for this swap.") } else { .None }
+    }
+    found ?? .None
 }
 
 /// Lets a person choose one of their positions that the action applies to.
