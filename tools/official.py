@@ -13,7 +13,7 @@ def aero(*a):
     p = subprocess.run([AERO, *a], env=ENV, capture_output=True, text=True)
     if p.returncode: raise RuntimeError(p.stderr.strip()[:200])
     return json.loads(p.stdout)
-# By address: the voter's whitelist, which the official SDK takes its listed tokens from, was emptied before the Aero launch.
+# By address, so both sides mean the same contracts whatever is listed that day.
 IDS = {'ETH': 'ETH', 'USDC': '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', 'AERO': '0x940181a94A35A4569E4529A3CDfB74e38FD98631', 'cbBTC': '0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf', 'DAI': '0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb', 'USDbC': '0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA'}
 PAIRS = [('ETH', 'USDC', 0.5), ('USDC', 'AERO', 1000), ('AERO', 'ETH', 250), ('cbBTC', 'ETH', 0.05), ('DAI', 'AERO', 40), ('USDC', 'USDbC', 500), ('ETH', 'cbBTC', 3), ('USDC', 'ETH', 25000)]
 OWNERS = ['0xb093da272a66d47b7445ca389cebdc6d3ac7753d', '0x4a4c71fd1cfa1971bbbed65bc0d699043fa474e4']

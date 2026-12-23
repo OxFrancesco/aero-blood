@@ -45,23 +45,31 @@ async function forward(chain: string, key: string, body: any): Promise<string> {
   }
 }
 
+async function answerOne(path: string, body: any): Promise<Response> {
+  body.params ??= []
+  const key = `${path}:${body.method}:${JSON.stringify(body.params.map((p: any) => (p && typeof p === 'object' ? { to: p.to, data: p.data } : p))).toLowerCase()}`
+  let answer = store.get(key)
+  log.push(`${answer ? 'hit' : 'miss'} ${key.slice(0, 160)} ${Bun.hash(key)}`)
+  if (!answer) {
+    if (mode === 'replay') return Response.json({ jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'not recorded' } })
+    if (!pending.has(key)) pending.set(key, forward(path, key, body).finally(() => pending.delete(key)))
+    try { answer = await pending.get(key)! } catch (e) { return new Response(String(e), { status: 503 }) }
+  }
+  if (latency) await Bun.sleep(latency)
+  return new Response(`{"jsonrpc":"2.0","id":${JSON.stringify(body.id)},${answer.slice(1)}`, { headers: { 'content-type': 'application/json' } })
+}
+
 Bun.serve({
   port: Number(port), hostname: '127.0.0.1', idleTimeout: 60, maxRequestBodySize: 64 << 20,
   async fetch(request) {
     const path = new URL(request.url).pathname.slice(1)
     if (path === 'log') { const out = log; log = []; return Response.json(out) }
     const body: any = await request.json()
-    body.params ??= []
-    const key = `${path}:${body.method}:${JSON.stringify(body.params.map((p: any) => (p && typeof p === 'object' ? { to: p.to, data: p.data } : p))).toLowerCase()}`
-    let answer = store.get(key)
-    log.push(`${answer ? 'hit' : 'miss'} ${key.slice(0, 160)} ${Bun.hash(key)}`)
-    if (!answer) {
-      if (mode === 'replay') return Response.json({ jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'not recorded' } })
-      if (!pending.has(key)) pending.set(key, forward(path, key, body).finally(() => pending.delete(key)))
-      try { answer = await pending.get(key)! } catch (e) { return new Response(String(e), { status: 503 }) }
-    }
-    if (latency) await Bun.sleep(latency)
-    return new Response(`{"jsonrpc":"2.0","id":${JSON.stringify(body.id)},${answer.slice(1)}`, { headers: { 'content-type': 'application/json' } })
+    // web3.py sends lists of requests.
+    if (!Array.isArray(body)) return answerOne(path, body)
+    const parts = await Promise.all(body.map((one) => answerOne(path, one)))
+    if (parts.some((p) => !p.ok)) return new Response('upstream failed', { status: 503 })
+    return new Response(`[${(await Promise.all(parts.map((p) => p.text()))).join(',')}]`, { headers: { 'content-type': 'application/json' } })
   },
 })
 console.log(`${mode} on ${port}, ${store.size} answers`)
