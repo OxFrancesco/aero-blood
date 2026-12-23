@@ -1,0 +1,4 @@
+23d22
+<             "aero_run", "aero_ask", "aero_take",
+27d25
+<         common: Link { ld_flags: ["--allow-undefined"] }

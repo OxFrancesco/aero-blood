@@ -1,0 +1,70 @@
+namespace aero
+
+// The SDK as one function for a JavaScript host, which has no blocking network. The host keeps the
+// answers. It notes each request it has no answer for, fetches those and calls again.
+
+pub shareable extern service Host {
+    /// The length of the answer to a request, or -1 when there is none yet.
+    fn ask(body: [u8]) -> i32 = "aero_ask";
+    /// Copies the answer to the last request that had one.
+    fn take(mut out: [u8]) = "aero_take";
+}
+
+layer Rpc.Hosted: Rpc needs { Host } {
+    fn send(_url: str, bodies: [str], _max_in_flight: u64, _timeout_ms: u64) -> Vec<Reply> {
+        let out: Vec<Reply> = []
+        for b in bodies {
+            let n = Host.ask(std.bytes.of_str(b))
+            if n < 0 { out.push(.Failed { code: .ReadFailed, retryable: false, revert: false, retry_after_ms: 0, detail: "waiting" }); continue }
+            let body: Vec<u8> = [0u8 for _ in 0..n.to_u64()]
+            Host.take(mut body)
+            out.push(parse_reply(move body, true))
+        }
+        out
+    }
+}
+
+/// The host's time. Nothing here waits.
+priv layer std.sys.Clock.Host(ms: u64): std.sys.Clock {
+    fn now() -> u64 { ms * 1_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (ms * 1_000_000).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn host_params(json: str) -> (str, Params) fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(std.bytes.of_str(json))
+    let p = Params.new()
+    let action = ""
+    while doc.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        match f.value.kind()? {
+            .Str => { let v = f.value.as_str()?; if name == "action" { action = v } else { p.set(name, .Text(v)) } }
+            .Number => p.set(name, .Num(f.value.as_f64()?))
+            .Bool => p.set(name, .Flag(f.value.as_bool()?))
+            _ => {}
+        }
+    }
+    (action, p)
+}
+
+priv fn run_for_host(request: str, ms: u64) -> str needs { Host } {
+    let asked: Option<(str, Params)> = try { host_params(request)? }
+    let .Some(a) = asked else { return "{\"error\":\"the request isn't JSON\"}" }
+    let result: Result<ActionResult, Error> = provide { Rpc.Hosted, std.sys.Clock.Host(ms), std.sys.Env.Empty } {
+        try {
+            let .Some(action) = Action.parse(a.0) else { fail bad("unknown action") }
+            let c = Client.new((a.1.num("chain") ?? 8453.0).to_u64(), .None)?
+            execute_action(mut c, action, a.1.clone())?
+        }
+    }
+    match result { .Ok(r) => "{\"result\":${r.json}}", .Err(e) => "{\"error\":${json_quote(e.message)}}" }
+}
+
+/// Writes the answer to `out` and returns its length, which can be more than `out` has room for.
+@export("aero_run") pub fn aero_run(request: [u8], ms: u64, mut out: [u8]) -> u32 needs { Host } {
+    let text = run_for_host(std.text.from_utf8_lossy(request), ms)
+    let bytes = std.bytes.of_str(text)
+    for i in 0..std.num.min(bytes.len(), out.len) { out[i] = bytes[i] }
+    bytes.len().to_u32()
+}
