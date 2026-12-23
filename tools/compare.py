@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 TS = Path(os.environ.get('TS_PACKAGE', ROOT.parent / 'ref/BeeGreat-fix/packages/sugar')) / 'src/cli.ts'
 BLOOD = Path(os.environ.get('AERO', ROOT / 'aero'))
 PROXY = os.environ.get('PROXY', 'http://127.0.0.1:8599')
+# Match the recording's day, so epochs and deadlines are the ones the chain answers belong to.
+CLOCK = os.environ.get('CLOCK', '2026-12-23 02:00:00')
 FAKETIME = '/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1'
 
 def run(argv, case, home):
@@ -23,7 +25,7 @@ def run(argv, case, home):
     env.update(case.get('env', {}))
     if case.get('clock', True):
         # Time passes at a thousandth of its speed, so both versions build the same deadlines.
-        env.update({'LD_PRELOAD': FAKETIME, 'FAKETIME': '@2026-12-23 02:00:00 x0.001', 'DONT_FAKE_MONOTONIC': '1'})
+        env.update({'LD_PRELOAD': FAKETIME, 'FAKETIME': f'@{CLOCK} x0.001', 'DONT_FAKE_MONOTONIC': '1'})
     out = []
     for step in case['steps']:
         p = subprocess.run(argv + [a.replace('HOME/', f'{home}/') for a in step], env=env, capture_output=True, text=True, timeout=110, stdin=subprocess.DEVNULL)

@@ -91,7 +91,7 @@ priv fn run_sdk_calls() needs { Rpc, std.sys.Env, std.sys.Clock, std.sys.Stdio }
     for amount in [u(1_000_000), u(2_500_000)] { if c.get_quote(usdc, weth, amount)? is .Some(q) { quotes.push(q.clone()) } }
     show_txs("basket", try c.swap_basket_from_quotes(quotes, 0.01))
     let op = Client.new(10, .Some(who))?
-    let domain = get_domain(op, 1135)?
+    let domain = get_domain(op, 130)?
     say_line("domain: $domain")
     show_text("bridge fee", try { dec(op.get_bridge_fee(domain)?) })
     show_text("xchain fee", try { dec(op.get_xchain_fee(domain)?) })
@@ -99,12 +99,12 @@ priv fn run_sdk_calls() needs { Rpc, std.sys.Env, std.sys.Clock, std.sys.Stdio }
     show_text("hook", try { op.get_ica_hook()?.text() })
     let held = op.get_bridge_token()?
     show_txs("bridge", try op.bridge(held, u(3_000_000), domain))
-    let away = Client.new(1135, .None)?
+    let away = Client.new(130, .None)?
     let there = away.get_bridge_token()?
-    show_text("superswap bridge", try superswap_case(10, 1135, held.address.text(), there.address.text(), u(3_000_000), who))
-    show_text("superswap in", try superswap_case(10, 1135, "ETH", there.address.text(), u(10_000_000_000_000_000), who))
-    show_text("superswap out", try superswap_case(10, 1135, held.address.text(), "ETH", u(3_000_000), who))
-    show_text("superswap both", try superswap_case(10, 1135, "ETH", "ETH", u(10_000_000_000_000_000), who))
+    show_text("superswap bridge", try superswap_case(10, 130, held.address.text(), there.address.text(), u(3_000_000), who))
+    show_text("superswap in", try superswap_case(10, 130, "ETH", there.address.text(), u(10_000_000_000_000_000), who))
+    show_text("superswap out", try superswap_case(10, 130, held.address.text(), "ETH", u(3_000_000), who))
+    show_text("superswap both", try superswap_case(10, 130, "ETH", "ETH", u(10_000_000_000_000_000), who))
 }
 
 test "SDK calls beyond the CLI print one line each" {

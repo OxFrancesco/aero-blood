@@ -399,7 +399,8 @@ priv fn maybe_compound(mut e: AlmEngine, i: u64, position: Position) needs { Alm
     if price_block(e, i, tick, now) is .Some(reason) { alm_log("[$symbol] compound wanted but $reason"); return }
     if e.key.is_none() {
         alm_log("[$symbol] DRY-RUN would compound $shown ${token.symbol} into the position")
-        let intent = "compound:${dec(position.emissions_earned)}"
+        // Emissions grow on every pass, so the amount can't be part of what was already reported.
+        let intent = "compound"
         if e.slots[i].reported == intent { return }
         e.slots[i].reported = intent
         e.notify(compound_html(true, symbol, earned, token.symbol, []))

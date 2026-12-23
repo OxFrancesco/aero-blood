@@ -7,9 +7,11 @@ import { join } from 'node:path'
 
 const [mode, dir, port] = process.argv.slice(2) as [string, string, string]
 const upstream: Record<string, string> = {
-  '10': 'https://mainnet.optimism.io', '130': 'https://mainnet.unichain.org', '1135': 'https://rpc.api.lisk.com',
+  '10': 'https://mainnet.optimism.io', '130': 'https://mainnet.unichain.org', '1135': 'https://lisk.drpc.org',
   '8453': 'https://base-mainnet.g.alchemy.com/public', '42220': 'https://forno.celo.org',
 }
+// BLOCKS=8453:0x4000000,10:0x9000000 answers `latest` from those blocks, to record an earlier day.
+const pinned = new Map((process.env.BLOCKS ?? '').split(',').filter(Boolean).map((x) => x.split(':') as [string, string]))
 mkdirSync(dir, { recursive: true })
 const store = new Map<string, string>()
 const file = join(dir, 'rpc.jsonl')
@@ -19,6 +21,8 @@ let log: string[] = []
 
 const pending = new Map<string, Promise<string>>()
 async function forward(chain: string, key: string, body: any): Promise<string> {
+  const block = pinned.get(chain)
+  if (block) body = { ...body, params: body.params.map((p: any) => (p === 'latest' ? block : p)) }
   for (let attempt = 0; ; attempt++) {
     const r = await fetch(upstream[chain]!, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: body.method, params: body.params }) }).catch(() => undefined)
     const text = r?.ok ? await r.text() : ''
