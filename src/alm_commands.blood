@@ -187,7 +187,7 @@ priv fn alm_recover(id: str) needs { AlmHost, std.sys.Signals } fails { Error } 
     j.end_arr()
     j.end_obj()
     say_line(j.text())
-    say_line("Receipts checked without signing. Repair any partial position manually, then use aero alm resolve --id <id> --note <verified outcome>. Unknown submissions must be reconciled first.")
+    say_err("Receipts checked without signing. Repair any partial position manually, then use aero alm resolve --id <id> --note <verified outcome>. Unknown submissions must be reconciled first.")
 }
 
 /// Nothing is locked while the question is open, so a kill there leaves nothing behind.
