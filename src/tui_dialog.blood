@@ -87,15 +87,24 @@ pub fn App.open_chains(mut a: App) {
     a.open(Dialog { kind: .Select, title: "Network", purpose: .Chain, items })
 }
 
-/// Everything a person can start from anywhere.
-pub fn commands() -> Vec<Item> {
+/// Everything a person can start from anywhere on this network.
+pub fn App.commands(a: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for x in all_commands() {
+        if x.value == "lock" && a.vote_token().is_empty() || x.value == "indices" && a.chain != 8453 { continue }
+        out.push(x.clone())
+    }
+    out
+}
+
+priv fn all_commands() -> Vec<Item> {
     [Item { label: "Swap tokens", value: "swap" }, Item { label: "Browse pools", detail: "and add liquidity", value: "pools" }, Item { label: "Create a pool", value: "new_pool" },
         Item { label: "Your positions", detail: "withdraw, stake, claim", value: "positions" }, Item { label: "Stocks", value: "stocks" }, Item { label: "Stock indices", detail: "baskets with target weights", value: "indices" },
         Item { label: "Votes", detail: "fees and incentives of each pool", value: "votes" }, Item { label: "Lock tokens for votes", value: "lock" }, Item { label: "Analytics", value: "analytics" },
         Item { label: "Wallet", detail: "connect, balances", value: "wallet" }, Item { label: "Switch network", value: "chain" }, Item { label: "Help", detail: "every key", value: "help" }, Item { label: "Quit", value: "quit" }]
 }
 
-pub fn App.open_commands(mut a: App) { a.open(Dialog { kind: .Select, title: "Go to", purpose: .Command, items: commands() }) }
+pub fn App.open_commands(mut a: App) { a.open(Dialog { kind: .Select, title: "Go to", purpose: .Command, items: a.commands() }) }
 
 // The token picker
 
@@ -123,6 +132,10 @@ pub fn App.pick_token_for(mut a: App, i: u64, typed: str) {
     if a.tokens.is_empty() && !a.tokens_error.is_empty() { a.tokens_error = ""; let _ = a.ask(0, true, .Tokens { saved: false }) }
     a.want(.Holdings, true, false)
     a.open(Dialog { kind: .Select, title: a.screens[a.top()].inputs[i].label.clone(), purpose: .PickToken(i), items: a.token_items(), field: Field.of(typed) })
+    // Without a search, the list starts at the token that's chosen now.
+    let d = a.dialogs.len() - 1
+    let now = a.screens[a.top()].inputs[i].value.text.clone()
+    if typed.is_empty() { for k in 0..a.dialogs[d].shown.len() { if a.dialogs[d].items[a.dialogs[d].shown[k]].value == now { a.dialogs[d].cursor = k; break } } }
 }
 
 /// Rebuilds an open token list with the tokens or balances that just arrived.
@@ -152,6 +165,8 @@ pub fn App.chosen(mut a: App, purpose: Purpose, v: Item) needs { std.sys.Env, st
             if a.screens[at].text_of(twin) == v.value { a.screens[at].set(twin, old) }
             a.screens[at].inputs[i].value = Field.of(v.value)
             for x in 0..a.screens[at].inputs.len() { a.screens[at].inputs[x].error = "" }
+            // An unlisted token's name and decimals have to be looked up.
+            if v.value.starts_with("0x") && a.decimals_of(v.value).is_none() { let _ = a.ask(0, true, .TokenNow(v.value.clone())) }
             a.changed(i)
         }
         .StockMenu(i) => {

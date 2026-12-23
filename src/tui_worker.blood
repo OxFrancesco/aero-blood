@@ -22,7 +22,10 @@ pub enum Job {
     Quote { from: str, to: str, amount: str }
     /// A deposit into an existing pool. `amount` is of token `lead`; the chain gives the other one.
     /// `native` pays the wrapped side with the chain's own currency.
-    Deposit { lp: str, lead: u64, amount: str, ticks: Option<(i64, i64)>, slippage: f64, native: bool }
+    Deposit { lp: str, lead: u64, amount: str, range: Option<RangeAsk>, slippage: f64, native: bool }
+    NewPool(NewPool)
+    /// A token by its address, for one that isn't listed.
+    TokenNow(str)
     /// The current state of one pool.
     PoolNow(str)
     History(str)
@@ -33,6 +36,22 @@ pub enum Job {
     Onchain { fresh: bool }
     Llama { fresh: bool }
     Dune { fresh: bool }
+}
+
+/// A pool to create, with its tokens in the order the person chose them. `price` is how much of the
+/// second token one of the first is worth.
+pub struct NewPool {
+    pub first: str
+    pub second: str
+    pub amount0: str
+    pub amount1: str
+    /// The amount that counts in a concentrated pool. The other one follows from it.
+    pub lead: u64
+    /// The tick spacing, 0 for stable and -1 for volatile.
+    pub kind: i64
+    pub price: f64
+    pub range: Option<RangeAsk>
+    pub slippage: f64
 }
 
 pub struct Task { pub id: u64, pub generation: u64, pub chain: u64, pub wallet: str, pub job: Job }
@@ -49,6 +68,7 @@ pub enum Loaded {
     Holdings(Vec<HeldInfo>)
     Quoted(QuoteInfo)
     Pool(PoolInfo)
+    Token(Token)
     History(Vec<EpochPoint>)
     Epochs(Vec<EpochRow>)
     Stocks(Vec<StockRow>)
@@ -170,37 +190,94 @@ priv fn read_list(mut c: Client, list: List, t: Task) -> str needs { Rpc, std.sy
 }
 
 /// Builds a deposit into an existing pool and what the review says about it.
-priv fn plan_deposit(mut c: Client, lp: str, lead: u64, amount: str, ticks: Option<(i64, i64)>, slippage: f64, native: bool) -> ActionView needs { Rpc, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn plan_deposit(mut c: Client, lp: str, lead: u64, amount: str, range: Option<RangeAsk>, slippage: f64, native: bool) -> ActionView needs { Rpc, std.sys.Clock, std.sys.Random } fails { Error } {
     let .Some(found) = c.get_pool_by_address(Address.parse(lp)?)? else { fail bad("This pool can't be found any more") }
     let pool = found
     if native {
         let own = native_token(c.settings)
         if pool.token0.address == own.address { pool.token0 = own } else if pool.token1.address == own.address { pool.token1 = own }
     }
-    let token = if lead == 0 { pool.token0.clone() } else { pool.token1.clone() }
-    let .Some(raw) = raw_amount(amount, token.decimals) else { fail bad("Enter an amount above zero") }
-    let amount0: Option<uint.U256> = if lead == 0 { .Some(raw) } else { .None }
-    let amount1: Option<uint.U256> = if lead == 0 { .None } else { .Some(raw) }
-    let quote = if pool.is_cl() {
-        let .Some(t) = ticks else { fail bad("Choose a price range") }
-        c.quote_concentrated_deposit(pool, ClDeposit { amount0, amount1, tick_lower: .Some(t.0), tick_upper: .Some(t.1) })?
-    } else { c.quote_basic_deposit(pool, amount0, amount1)? }
+    let info = pool_info(found, c.settings)
+    let raw = lead_amount(pool, lead, amount)?
+    // The pool was read a moment ago, so a range around the price is around today's price.
+    let ticks: Option<(i64, i64)> = if pool.is_cl() { .Some(checked_ticks(info, range, lead)?) } else { Option<(i64, i64)>.None }
+    let quote = if ticks is .Some(t) { c.quote_concentrated_deposit(pool, ClDeposit { amount0: raw.0, amount1: raw.1, tick_lower: .Some(t.0), tick_upper: .Some(t.1) })? }
+        else { c.quote_basic_deposit(pool, raw.0, raw.1)? }
+    let facts: Vec<Fact> = [fact("Pool", "${info.pair()}, ${std.text.lower(info.type_name())}, ${info.fee_text()} fee", "", false)]
+    if ticks is .Some(t) { facts.push(fact("Range", range_text(info, t), "", false)) }
+    finish_deposit(c, quote, info, facts, slippage, ["pool: ${terminal_text(found.symbol)}", "pool address: $lp"])?
+}
+
+/// The typed amount in the smallest units, on its side.
+priv fn lead_amount(pool: Pool, lead: u64, amount: str) -> (Option<uint.U256>, Option<uint.U256>) fails { Error } {
+    let .Some(raw) = raw_amount(amount, if lead == 0 { pool.token0.decimals } else { pool.token1.decimals }) else { fail bad("Enter an amount above zero") }
+    if lead == 0 { (.Some(raw), .None) } else { (.None, .Some(raw)) }
+}
+
+/// The ticks of a range, once it's certain that it takes the token whose amount was typed.
+priv fn checked_ticks(info: PoolInfo, range: Option<RangeAsk>, lead: u64) -> (i64, i64) fails { Error } {
+    let .Some(r) = range else { fail bad("Choose a price range") }
+    let .Some(t) = ask_ticks(info, r) else { fail bad("This range is narrower than the pool's price steps") }
+    match mix_in_range(info, t) {
+        .Both(_) => {}
+        .OnlyFirst => { if lead != 0 { fail bad("At today's price this range takes only ${terminal_text(info.t0)}. Enter that amount instead.") } }
+        .OnlySecond => { if lead != 1 { fail bad("At today's price this range takes only ${terminal_text(info.t1)}. Enter that amount instead.") } }
+    }
+    t
+}
+
+/// Creates a pool with a first deposit. The contracts want the tokens in the order of their
+/// addresses, so everything turns round together when they were chosen the other way.
+priv fn plan_new_pool(mut c: Client, n: NewPool) -> ActionView needs { Rpc, std.sys.Clock, std.sys.Random } fails { Error } {
+    let .Some(first) = c.get_token(n.first)? else { fail bad("The first token can't be found") }
+    let .Some(second) = c.get_token(n.second)? else { fail bad("The second token can't be found") }
+    if first.address == second.address { fail bad("Choose two different tokens. ${terminal_text(first.symbol)} and ${terminal_text(second.symbol)} are the same one here.") }
+    let turn = second.address < first.address
+    let token0 = if turn { second.clone() } else { first.clone() }
+    let token1 = if turn { first.clone() } else { second.clone() }
+    let price = if turn && n.price > 0.0 { 1.0 / n.price } else { n.price }
+    let lead = if turn { 1 - n.lead } else { n.lead }
+    for p in c.get_pools_for_swaps()? {
+        if p.token0 == token0.address && p.token1 == token1.address && p.kind == n.kind && (n.kind <= 0 || p.factory == c.settings.slipstream_factory) { fail bad("This pool exists already. Open it in Pools to add liquidity.") }
+    }
+    let pool = if n.kind > 0 { c.pool_spec(token0, token1, .Some(n.kind), .None)? } else { c.pool_spec(token0, token1, .None, .Some(n.kind == 0))? }
+    let info = PoolInfo { price, ..pool_info(pool, c.settings) }
+    let facts: Vec<Fact> = [fact("Pool", "Creates ${info.pair()}, ${std.text.lower(info.type_name())}", "", false)]
+    if n.kind <= 0 {
+        let amounts = if turn { (n.amount1.clone(), n.amount0.clone()) } else { (n.amount0.clone(), n.amount1.clone()) }
+        let quote = c.quote_basic_deposit(pool, lead_amount(pool, 0, amounts.0)?.0, lead_amount(pool, 1, amounts.1)?.1)?
+        return finish_deposit(c, quote, info, facts, n.slippage, [])?
+    }
+    if !(price > 0.0) { fail bad("Enter a starting price") }
+    let asked: Option<RangeAsk> = if n.range is .Some(r) { .Some(if turn { r.reversed() } else { r.clone() }) } else { .None }
+    let t = checked_ticks(info, asked, lead)?
+    let raw = lead_amount(pool, lead, if n.lead == 0 { n.amount0 } else { n.amount1 })?
+    let quote = c.quote_concentrated_deposit(pool, ClDeposit { amount0: raw.0, amount1: raw.1, tick_lower: .Some(t.0), tick_upper: .Some(t.1), initial_price: .Some(price) })?
+    facts.push(fact("Starting price", "1 ${first.symbol} = ${plain(n.price)} ${second.symbol}", "", false))
+    // Told the way round the starting price was typed.
+    let typed = if turn { PoolInfo { lp: "", t0: info.t1.clone(), t1: info.t0.clone(), d0: info.d1, d1: info.d0, ..info.clone() } } else { PoolInfo { lp: "", ..info.clone() } }
+    facts.push(fact("Range", range_text(typed, if turn { (0 - t.1, 0 - t.0) } else { t }), "", false))
+    finish_deposit(c, quote, info, facts, n.slippage, [])?
+}
+
+/// Checks the balances, builds the transactions and says what they do.
+priv fn finish_deposit(c: Client, quote: DepositQuote, info: PoolInfo, more: [Fact], slippage: f64, notes: [str]) -> ActionView needs { Rpc, std.sys.Clock, std.sys.Random } fails { Error } {
+    let pool: view Pool = quote.pool
     let owner = c.signer()?
     for side in [(pool.token0.clone(), quote.amount0), (pool.token1.clone(), quote.amount1)] {
         let have = c.get_token_balance(side.0, .Some(owner))?
-        if have.lt(side.1) { fail bad("This needs ${plain(units_to_f64(side.1, side.0.decimals))} ${side.0.symbol} and the wallet has ${plain(units_to_f64(have, side.0.decimals))}") }
+        if have.lt(side.1) { fail bad("This needs ${plain(units_to_f64(side.1, side.0.decimals))} ${terminal_text(side.0.symbol)} and the wallet has ${plain(units_to_f64(have, side.0.decimals))}") }
     }
     let txs = c.deposit(quote, 30.0, slippage)?
-    let info = pool_info(found, c.settings)
     let d0 = units_to_f64(quote.amount0, pool.token0.decimals)
     let d1 = units_to_f64(quote.amount1, pool.token1.decimals)
-    let facts: Vec<Fact> = [
-        fact("You deposit", "${plain(d0)} ${pool.token0.symbol}", worth(d0 * info.usd0), true), fact("", "${plain(d1)} ${pool.token1.symbol}", worth(d1 * info.usd1), true),
-        fact("Pool", "${info.pair()}, ${std.text.lower(info.type_name())}, ${info.fee_text()} fee", "", false),
-    ]
-    if ticks is .Some(t) { if pool.is_cl() { facts.push(fact("Range", range_text(info, t), "", false)) } }
+    let facts: Vec<Fact> = [fact("You deposit", "${plain(d0)} ${pool.token0.symbol}", worth(d0 * info.usd0), true), fact("", "${plain(d1)} ${pool.token1.symbol}", worth(d1 * info.usd1), true)]
+    for f in more { facts.push(f.clone()) }
     facts.push(fact("Slippage", percent_text(slippage), "", false))
-    ActionView { json: deposit_json(txs), facts, summary: ["pool: ${terminal_text(found.symbol)}", "pool address: $lp", "token0 asset: ${pool.token0.id_text()}", "token1 asset: ${pool.token1.id_text()}"], plan: .Some(Execution.new(c.settings.chain_id, owner, txs)?) }
+    let summary = [x.clone() for x in notes]
+    summary.push("token0 asset: ${pool.token0.id_text()}")
+    summary.push("token1 asset: ${pool.token1.id_text()}")
+    ActionView { json: deposit_json(txs), facts, summary, plan: .Some(Execution.new(c.settings.chain_id, owner, txs)?) }
 }
 
 priv fn deposit_json(txs: [Tx]) -> str {
@@ -430,7 +507,9 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
             let q: Option<QuoteInfo> = try { read_quote(json)? }
             .Quoted(q ?? fail bad("The quote could not be read"))
         }
-        .Deposit { lp, lead, amount, ticks, slippage, native } => .Ran(plan_deposit(mut c, lp, lead, amount, ticks, slippage, native)?)
+        .Deposit { lp, lead, amount, range, slippage, native } => .Ran(plan_deposit(mut c, lp, lead, amount, range, slippage, native)?)
+        .NewPool(n) => .Ran(plan_new_pool(mut c, n)?)
+        .TokenNow(id) => { let .Some(t) = c.get_token(id)? else { fail bad("no token there") }; .Token(t) }
         .PoolNow(lp) => {
             let .Some(p) = c.get_pool_by_address(Address.parse(lp)?)? else { fail bad("This pool can't be found any more") }
             .Pool(pool_info(p, c.settings))

@@ -125,7 +125,7 @@ pub fn App.health_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
         if a.onchain is .Some(o) {
             second.push(row("all ${turns(o.turnover[0])}   Slipstream ${turns(o.turnover[1])}   basic ${turns(o.turnover[2])}", C_TEXT))
             let list: Vec<Score> = []
-            for x in o.pools { if sane_turnover(x.tvl, x.volume) { list.push(x.clone()) } }
+            for x in o.pools { if x.sound && sane_turnover(x.tvl, x.volume) { list.push(x.clone()) } }
             list.sort_by { x, y => descending(x.turnover(), y.turnover()) }
             for i in 0..std.num.min(list.len(), 6) {
                 let l = Line.new()
@@ -154,8 +154,7 @@ pub fn App.flywheel_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     let cursor = std.num.min(a.screens[a.top()].cursor, if rows.is_empty() { 0 } else { rows.len() - 1 })
     let vote: Vec<Line> = [row("${fit("POOL", 20)} ${fit("PER 10K", 9)} ${fit("FEES", 9)} INCENTIVES", C_MUTED)]
     for i in 0..rows.len() {
-        let text = "${fit(short_pool(rows[i].symbol), 20)} ${fit(format_usd(rows[i].rpv()), 9)} ${fit(format_usd(rows[i].fees), 9)} ${format_usd(rows[i].incentives)}"
-        vote.push(if i == cursor { row("${fit(text, inner)}", C_PRIMARY) } else { row(text, C_TEXT) })
+        vote.push(panel_row("${fit(short_pool(rows[i].symbol), 20)} ${fit(format_usd(rows[i].rpv()), 9)} ${fit(format_usd(rows[i].fees), 9)} ${format_usd(rows[i].incentives)}", i == cursor && !a.bar, inner, i))
     }
     if rows.is_empty() { vote.push(row("No pool has 10,000 votes and income this epoch", C_MUTED)) }
     let epoch: Vec<Line> = []
@@ -200,6 +199,17 @@ pub fn App.flywheel_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     out
 }
 
+const LENS_TITLES: [str; 5] = ["TVL", "volume", "fees", "turnover", "voter income"]
+
+/// Highlights a row inside a panel and lets a click open it.
+priv fn panel_row(text: str, on: bool, width: u64, i: u64) -> Line {
+    let l = row(fit(text, width), C_TEXT)
+    let out = if on { l.selected() } else { l }
+    out.bg = NO_BG
+    for k in 0..out.spans.len() { out.spans[k].tap = "row:$i" }
+    out
+}
+
 pub fn App.trade_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     let out: Vec<Line> = []
     let .Some(o) = a.onchain else { return panel("Pools", "on-chain", S_SUGAR, waiting(a.onchain_busy, a.onchain_error), width) }
@@ -207,18 +217,22 @@ pub fn App.trade_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     let s: view Screen = a.screens[a.top()]
     let cursor = std.num.min(s.cursor, if rows.is_empty() { 0 } else { rows.len() - 1 })
     let extra = s.lens == 1 || s.lens == 3 || s.lens == 4
-    let table: Vec<Line> = [row("${fit("POOL", 22)} ${fit("TYPE", 5)} ${fit("TVL", 9)} ${fit("FEES", 9)} ${fit("LANE", 11)}${if extra { std.text.upper(LENSES[s.lens]) } else { "" }}", C_MUTED)]
+    let fees = (for r in rows { if r.fees > 0.0 { break true } } else { false })
+    let name: u64 = if width < 60 { 12 } else { 22 }
+    let table: Vec<Line> = [row("${fit("POOL", name)} ${fit("TYPE", 13)} ${fit("TVL", 9)} ${if fees { fit("FEES", 10) } else { "" }}${fit("GROUP", 11)}${if extra { std.text.upper(LENS_TITLES[s.lens]) } else { "" }}", C_MUTED)]
     for i in 0..rows.len() {
         let r: view Score = rows[i]
         let last = if s.lens == 1 { format_usd(r.volume) } else if s.lens == 3 { turns(r.turnover()) } else if s.lens == 4 { format_usd(r.rpv()) } else { "" }
-        let text = "${fit(short_pool(r.symbol), 22)} ${fit(r.kind, 5)} ${fit(format_usd(r.tvl), 9)} ${fit(if r.fees > 0.0 { format_usd(r.fees) } else { "—" }, 9)} ${fit(LANES[r.lane], 11)}$last"
-        table.push(row(text, if i == cursor { C_PRIMARY } else { C_TEXT }))
+        let kind = if r.is_cl { "Concentrated" } else if r.kind == "sAMM" { "Stable" } else { "Volatile" }
+        table.push(panel_row("${fit(short_pool(r.symbol), name)} ${fit(kind, 13)} ${fit(format_usd(r.tvl), 9)} ${if fees { fit(if r.fees > 0.0 { format_usd(r.fees) } else { "-" }, 10) } else { "" }}${fit(LANES[r.lane], 11)}$last", i == cursor && !a.bar, width - 4, i))
     }
-    if rows.is_empty() { table.push(row("No pools above $$100k TVL", C_MUTED)) }
-    put(mut out, panel("Pools by ${LENSES[s.lens]}", "on-chain", S_SUGAR, table, width))
+    if rows.is_empty() { table.push(row(if s.lens > 0 && s.lens != 3 { "No figures this epoch." } else { "No pools above $$100k TVL" }, C_MUTED)) }
+    // Fees are read from voting epochs, so they ended with the votes.
+    if !fees { for l in wrap("No fees to show: they're counted per voting epoch, and voting here ended in October 2026.", width - 4) { table.push(row(l, C_MUTED)) } }
+    put(mut out, panel("Pools by ${LENS_TITLES[s.lens]}", "on-chain", S_SUGAR, table, width))
     let dots: Vec<Dot> = []
     let list: Vec<Score> = []
-    for x in o.pools { if sane_turnover(x.tvl, x.volume) { list.push(x.clone()) } }
+    for x in o.pools { if x.sound && sane_turnover(x.tvl, x.volume) { list.push(x.clone()) } }
     list.sort_by { x, y => descending(x.tvl, y.tvl) }
     for i in 0..std.num.min(list.len(), 40) { dots.push(Dot { x: list[i].turnover(), y: list[i].tvl, color: if list[i].is_cl { C_SUCCESS } else { C_PRIMARY } }) }
     let map: Vec<Line> = []
@@ -289,8 +303,8 @@ pub fn App.analytics_page(a: App, width: u64) -> Page {
     for i in 0..CHARTS.len { tabs.add_chip(CHARTS[i], i == s.chart, !a.bar, "chart:$i") }
     p.head.push(tabs)
     p.head.push(Line.new())
-    if s.chart == 2 { p.keys.push(("s", "sort: ${LENSES[s.lens]}")) }
-    if s.chart == 1 || s.chart == 2 { p.keys.push(("enter", "past epochs")) }
+    if s.chart == 2 { p.keys.push(("s", "sort, now by ${LENS_TITLES[s.lens]}")) }
+    if (s.chart == 1 || s.chart == 2) && !a.ranked().is_empty() { p.keys.push(("enter", "past epochs")) }
     let wide = width >= 106
     let w = if wide { (width - 1) / 2 } else { width }
     p.body = match s.chart {

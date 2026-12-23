@@ -65,7 +65,8 @@ pub fn PoolInfo.between(p: PoolInfo, low: f64, high: f64) -> str {
 /// A number with at most `digits` decimals and no trailing zeros.
 pub fn trimmed(x: f64, digits: u64) -> str {
     let t = fixed(x, digits)
-    if !t.contains(".") { return t }
+    // A number too large for plain digits comes with an exponent, whose zeros count.
+    if !t.contains(".") || t.contains("e") { return t }
     while t.ends_with("0") { t = cut(t, 0, t.len() - 1) }
     if t.ends_with(".") { cut(t, 0, t.len() - 1) } else { t }
 }
@@ -123,15 +124,22 @@ pub fn pool_info(p: Pool, s: ChainSettings) -> PoolInfo {
         price = root * root * js_pow(10.0, p.token0.decimals.to_f64() - p.token1.decimals.to_f64())
     } else if p.kind == 0 { if usd0 > 0.0 && usd1 > 0.0 { price = usd0 / usd1 } }
     else if r0 > 0.0 { price = r1 / r0 }
-    let least = std.num.min(r0 * usd0, r1 * usd1)
     PoolInfo {
         lp: p.lp.text(), t0: p.token0.symbol.clone(), t1: p.token1.symbol.clone(), a0: p.token0.id_text(), a1: p.token1.id_text(),
         d0: p.token0.decimals, d1: p.token1.decimals, kind: p.kind, fee: u256_to_f64(p.pool_fee) / (if p.kind > 0 { 10_000.0 } else { 100.0 }),
         tvl: p.tvl, price, r0, r1, usd0, usd1, gauge: p.gauge_alive, apr: p.apr,
         wrapped: if p.token0.address == s.wrapped_native { 0 } else if p.token1.address == s.wrapped_native { 1 } else { 2 },
-        // A volatile pool holds equal value on both sides, so a lopsided one has a wrong price.
-        sound: p.token0.listed && p.token1.listed && least > 0.0 && (if p.kind == -1 { least * 2.5 >= p.tvl * 0.5 } else { least >= p.tvl * 0.001 }),
+        sound: believable(p),
     }
+}
+
+/// Whether a pool's TVL can be believed: both tokens are listed and both sides hold real value.
+pub fn believable(p: Pool) -> bool {
+    let a = if p.reserve0 is .Some(x) { x.in_stable } else { 0.0 }
+    let b = if p.reserve1 is .Some(x) { x.in_stable } else { 0.0 }
+    let least = std.num.min(a, b)
+    // A volatile pool holds equal value on both sides, so a lopsided one has a wrong price.
+    p.token0.listed && p.token1.listed && least > 0.0 && (if p.kind == -1 { least >= p.tvl * 0.2 } else { least >= p.tvl * 0.001 })
 }
 
 /// Whether nearly all of a pool's value is a token its other side couldn't buy.
@@ -158,6 +166,9 @@ pub struct PositionInfo {
     /// Tokens in the pool, staked or not.
     pub amount0: f64 = 0.0
     pub amount1: f64 = 0.0
+    /// The part that isn't staked, which is what can be withdrawn.
+    pub loose0: f64 = 0.0
+    pub loose1: f64 = 0.0
     pub loose: bool = false
     pub staked: bool = false
     pub in_range: bool = true
@@ -185,7 +196,7 @@ pub fn position_info(p: Position, s: ChainSettings) -> PositionInfo {
     PositionInfo {
         id: dec(p.id), pool: pool_info(p.pool, s),
         amount0: units_to_f64(p.amount0, d0) + units_to_f64(p.staked0, d0), amount1: units_to_f64(p.amount1, d1) + units_to_f64(p.staked1, d1),
-        loose: !p.liquidity.is_zero(), staked: !p.staked.is_zero(), in_range: !p.pool.is_cl() || p.is_in_range(),
+        loose0: units_to_f64(p.amount0, d0), loose1: units_to_f64(p.amount1, d1), loose: !p.liquidity.is_zero(), staked: !p.staked.is_zero(), in_range: !p.pool.is_cl() || p.is_in_range(),
         lower: if whole_range { 0.0 } else { tick_to_price(p.tick_lower, d0, d1) }, upper: if whole_range { 0.0 } else { tick_to_price(p.tick_upper, d0, d1) },
         rewards: units_to_f64(p.emissions_earned, 18), reward_symbol: if p.pool.emissions_token is .Some(t) { t.symbol.clone() } else { "" }, reward_usd: units_to_f64(p.emissions_earned, 18) * stored_price(p.pool.emissions),
         fees0: units_to_f64(p.unstaked_earned0, d0), fees1: units_to_f64(p.unstaked_earned1, d1), managed: p.is_alm(),
@@ -317,6 +328,24 @@ pub fn raw_amount(text: str, decimals: u64) -> Option<uint.U256> {
 
 pub fn raw_of(text: str) -> uint.U256 { let v: Option<uint.U256> = try { big_to_u256(js_bigint(text)?)? }; v ?? U256_ZERO }
 
+/// Celo's own currency is an ordinary token contract too, and that's how it's held and traded.
+pub const CELO_TOKEN: str = "0x471EcE3750Da237f93B8E339c536989b8978a438"
+
+/// Whether network fees come out of this token.
+pub fn pays_gas(chain: u64, id: str) -> bool { !id.starts_with("0x") || (chain == 42220 && std.text.lower(id) == std.text.lower(CELO_TOKEN)) }
+
+/// A percentage as the fraction it stands for, by moving the point so that no digit is lost.
+pub fn percent_fraction(text: str) -> str {
+    let whole = text.trim().clone()
+    let after = ""
+    if (try whole.find(".")).ok() is .Some(at) { after = cut(whole, at + 1, whole.len()); whole = cut(whole, 0, at) }
+    while whole.len() < 3 { whole = "0$whole" }
+    let out = "${cut(whole, 0, whole.len() - 2)}.${cut(whole, whole.len() - 2, whole.len())}$after"
+    while out.starts_with("0") && !out.starts_with("0.") { out = cut(out, 1, out.len()) }
+    while out.ends_with("0") { out = cut(out, 0, out.len() - 1) }
+    if out.ends_with(".") { cut(out, 0, out.len() - 1) } else { out }
+}
+
 /// What to leave behind for network fees when someone sends all of the chain's own currency.
 pub fn gas_reserve(chain: u64) -> uint.U256 { if chain == 42220 { u(50_000_000_000_000_000) } else { u(300_000_000_000_000) } }
 
@@ -324,7 +353,7 @@ pub fn gas_reserve(chain: u64) -> uint.U256 { if chain == 42220 { u(50_000_000_0
 pub fn part_of(h: HeldInfo, percent: u64, chain: u64) -> str {
     let raw = raw_of(h.raw)
     let part = if percent >= 100 { raw } else { mul_div(raw, u(percent), u(100)) }
-    if !h.id.starts_with("0x") && percent >= 100 {
+    if pays_gas(chain, h.id) && percent >= 100 {
         let keep = gas_reserve(chain)
         part = if raw.gt(keep) { raw.wrapping_sub(keep) } else { U256_ZERO }
     }
@@ -333,8 +362,40 @@ pub fn part_of(h: HeldInfo, percent: u64, chain: u64) -> str {
 
 // Ranges
 
-/// The prices `percent` around `price`.
-pub fn range_around(price: f64, percent: f64) -> (f64, f64) { (price * (1.0 - percent / 100.0), price * (1.0 + percent / 100.0)) }
+/// A range as someone asked for it. The ticks come from the pool's price and decimals at the moment
+/// they're worked out, on the screen for a preview and in the worker for the transaction. Prices are
+/// token 1 per token 0.
+pub enum RangeAsk {
+    Full
+    /// Evenly around the price as it's shown, which may be the other way round.
+    Around { percent: f64, turned: bool }
+    Prices { low: f64, high: f64 }
+}
+
+/// The prices a range covers at `price`. Zeros stand for every price.
+pub fn RangeAsk.bounds(r: RangeAsk, price: f64) -> (f64, f64) {
+    match r {
+        .Full => (0.0, 0.0)
+        .Around { percent, turned } => {
+            let down = 1.0 - percent / 100.0
+            let up = 1.0 + percent / 100.0
+            if turned { (price / up, price / down) } else { (price * down, price * up) }
+        }
+        .Prices { low, high } => (low, high)
+    }
+}
+
+/// The same range for the pool with its tokens in the other order.
+pub fn RangeAsk.reversed(r: RangeAsk) -> RangeAsk {
+    match r { .Full => .Full, .Around { percent, turned } => .Around { percent, turned: !turned }, .Prices { low, high } => .Prices { low: 1.0 / high, high: 1.0 / low } }
+}
+
+/// The ticks for a range on a pool, or `None` when it's narrower than one step or has no price yet.
+pub fn ask_ticks(p: PoolInfo, r: RangeAsk) -> Option<(i64, i64)> {
+    if r is .Around { .. } && p.price <= 0.0 { return .None }
+    let b = r.bounds(p.price)
+    range_ticks(p, b.0, b.1)
+}
 
 /// The usable ticks nearest to a price range, or the widest ones when `low` is zero.
 pub fn range_ticks(p: PoolInfo, low: f64, high: f64) -> Option<(i64, i64)> {

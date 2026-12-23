@@ -142,6 +142,8 @@ pub struct Score {
     pub incentives: f64
     pub votes: f64
     pub emissions: f64
+    /// Whether its TVL can be believed.
+    pub sound: bool = true
 }
 
 pub fn Score.revenue(s: Score) -> f64 { s.fees + s.incentives }
@@ -222,7 +224,7 @@ pub fn build_onchain(pools: [Pool], epochs: [Epoch], ve: Option<VeStats>) -> Onc
         if mispriced(p) && latest.lookup(p.lp).is_none() { continue }
         let s = Score {
             lp: p.lp.text(), symbol: p.symbol.clone(), kind: if p.is_cl() { "CL" } else if p.is_stable() { "sAMM" } else { "vAMM" }, is_cl: p.is_cl(),
-            lane: lane_of(p.token0.symbol, p.token1.symbol), tvl: p.tvl, volume: p.volume, fees: 0.0, incentives: 0.0, votes: 0.0, emissions: 0.0,
+            lane: lane_of(p.token0.symbol, p.token1.symbol), tvl: p.tvl, volume: p.volume, fees: 0.0, incentives: 0.0, votes: 0.0, emissions: 0.0, sound: believable(p),
         }
         if latest.lookup(p.lp) is .Some(i) {
             s.fees = epochs[i].total_fees

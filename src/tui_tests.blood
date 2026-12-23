@@ -45,6 +45,8 @@ priv fn sends(a: App) -> u64 {
     n
 }
 
+priv fn around_ten(r: Option<RangeAsk>) -> bool { if r is .Some(x) { if x is .Around { percent, turned } { return percent == 10.0 && !turned } }; false }
+
 priv fn cl_pool() -> PoolInfo {
     PoolInfo { lp: OWNER, t0: "WETH", t1: "USDC", a0: "0x4200000000000000000000000000000000000006", a1: COIN, d0: 18, d1: 6, kind: 100, fee: 0.05, tvl: 5.0e6, price: 2000.0, r0: 10.0, r1: 20_000.0, usd0: 2000.0, usd1: 1.0, wrapped: 0 }
 }
@@ -270,7 +272,7 @@ test "a deposit works out the other amount for the chosen range" {
         a.press(.Up)
         a.press(.Left)
         a.press(.Left)
-        assert(a.screens[at].text_of("range") == "full")
+        assert(a.screens[at].text_of("range") == "full" && a.screens[at].range_ask() is .Some(.Full))
         let even = js_number(a.screens[at].text_of("amount1"))
         assert(even > 1999.0 && even < 2001.0)
         assert(a.screens[at].ticks() is .Some((-887200, 887200)))
@@ -309,7 +311,7 @@ test "a position offers only what can be done with it" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let a = owned_app()
         let staked = PositionInfo { id: "5", pool: cl_pool(), amount0: 1.0, staked: true, rewards: 2.0, reward_symbol: "AERO" }
-        let loose = PositionInfo { id: "6", pool: PoolInfo { gauge: true, ..cl_pool() }, amount0: 1.0, loose: true, fees0: 0.1 }
+        let loose = PositionInfo { id: "6", pool: PoolInfo { gauge: true, ..cl_pool() }, amount0: 1.0, loose: true, loose0: 1.0, fees0: 0.1 }
         a.positions = Feed<PositionInfo> { items: [staked, loose], loaded: true, live_ms: a.now }
         a.go("positions")
         a.press(.Enter)
@@ -392,6 +394,233 @@ test "secrets never show, and a mistyped passphrase saves nothing" {
         a.press(.Paste("something else"))
         a.press(.Enter)
         assert(a.phrase.is_empty() && a.passphrase.is_empty() && !a.sealing)
+    }
+}
+
+test "a new wallet takes back what was built for the old one" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = plan_app(1)?
+        a.screens[0].set("amount", "2.5")
+        a.positions = Feed<PositionInfo> { items: [PositionInfo { id: "5", pool: cl_pool(), amount0: 1.0, staked: true }], loaded: true, live_ms: a.now }
+        a.go("positions")
+        a.press(.Enter)
+        assert(a.depth() == 2)
+        a.go("lock")
+        let lock = a.top()
+        a.screens[lock].stage = .Running
+        a.screens[lock].task = a.ask(0, true, .Run { action: .CreateVenft, params: Params.new() })
+        let running = a.screens[lock].task
+        // The stored wallet is gone, so the app has none now.
+        assert(a.refresh_wallet())
+        assert(a.screens[0].stage is .Edit && a.screens[0].result.is_none() && a.screens[0].text_of("amount") == "2.5")
+        a.show_tab(2)
+        assert(a.depth() == 1)
+        for s in a.screens { assert(!(s.stage is .Running) && s.position.is_none()) }
+        assert((for q in a.queue { if q.2.job is .Run { .. } { break false } } else { true }))
+        // Its answer may still arrive, and even a form that waits for it doesn't take it.
+        let who = Address.parse(OWNER)?
+        let plan = Execution.new(8453, who, [Tx { from: who, to: who, data: [], value: u(1) }])?
+        a.screens[0].stage = .Running
+        a.screens[0].task = running
+        a.receive(answer(running, a.generation, .Ran(ActionView { json: "{}", plan: .Some(plan) })))
+        assert(!(a.screens[0].stage is .Plan))
+    }
+}
+
+test "a broadcast stays when the wallet changes" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = plan_app(1)?
+        a.press(.Enter)
+        a.press(.Char("x"))
+        a.press(.Enter)
+        let task = a.screens[0].task
+        assert(a.refresh_wallet())
+        assert(a.screens[0].stage is .Sending && a.screens[0].task == task && sends(a) == 1)
+        a.receive(answer(task, a.generation, .Sent(["0xabc"])))
+        assert(a.screens[0].stage is .Sent && !a.busy)
+    }
+}
+
+test "a new pool waits for its decimals and sends prices, not ticks" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = owned_app()
+        a.go("new_pool")
+        let at = a.top()
+        let type_row = a.screens[at].input("type") ?? fail bad("no type")
+        a.screens[at].inputs[type_row].at = 2
+        a.screens[at].set("initial", "2000")
+        a.screens[at].set("amount0", "1")
+        a.screens[at].follow()
+        // USDC has 6 decimals, and nobody knows that yet, so nothing is guessed.
+        assert(a.screens[at].ticks().is_none() && a.screens[at].text_of("amount1").is_empty())
+        let eth = Token { chain_id: 8453, chain_name: "Base", symbol: "ETH", address: Address.parse("0x4200000000000000000000000000000000000006")?, native: true, decimals: 18, listed: true, emerging: false }
+        a.receive(answer(99, a.generation, .Tokens([eth.clone(), Token { symbol: "USDC", address: Address.parse(usual_stable(8453))?, native: false, decimals: 6, ..eth }])))
+        let t = a.screens[at].ticks() ?? fail bad("no ticks")
+        let low = tick_to_price(t.0, 18, 6)
+        assert(low > 1770.0 && low < 1830.0)
+        let other = js_number(a.screens[at].text_of("amount1"))
+        assert(other > 1600.0 && other < 2500.0)
+        a.screens[at].go_last()
+        a.press(.Enter)
+        assert(a.screens[at].stage is .Running)
+        assert((for q in a.queue { if q.2.job is .NewPool(n) { break n.price == 2000.0 && n.kind == 100 && n.amount0 == "1" && n.lead == 0 && around_ten(n.range) } } else { false }))
+    }
+}
+
+test "a token's name can't rewrite the screen" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = App { now: 1000 }
+        let evil = Token { chain_id: 8453, chain_name: "Base", symbol: "U\u{1b}[2J\u{202e}CDSU", address: Address.parse(COIN)?, decimals: 6, listed: true, emerging: false }
+        a.receive(answer(99, a.generation, .Tokens([evil])))
+        a.screens[0].set("from", Address.parse(COIN)?.text())
+        let text = screen_text(mut a, 120, 40)
+        assert(text.contains("\\u001b[2J\\u202eCDSU") && !text.contains("\u{1b}") && !text.contains("\u{202e}"))
+        a.press(.Up)
+        assert(!screen_text(mut a, 120, 40).contains("\u{202e}"))
+        a.press(.Enter)
+        assert(!screen_text(mut a, 120, 40).contains("\u{202e}"))
+    }
+}
+
+test "a deposit's range is worked out again from the pool as it is then" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = owned_app()
+        a.push(deposit_form(cl_pool(), "ETH"))
+        typed_in(mut a, "1")
+        a.screens[a.top()].go_last()
+        a.press(.Enter)
+        let sent: Option<RangeAsk> = .None
+        for q in a.queue { if q.2.job is .Deposit { range, .. } { sent = range.clone() } }
+        let r = sent ?? fail bad("no range")
+        // The screen knew a price of 2,000. By the time the worker reads the pool it's 3,000.
+        let then = ask_ticks(PoolInfo { price: 3000.0, ..cl_pool() }, r) ?? fail bad("no ticks")
+        let low = tick_to_price(then.0, 18, 6)
+        let high = tick_to_price(then.1, 18, 6)
+        assert(low > 2660.0 && low < 2740.0 && high > 3260.0 && high < 3340.0)
+    }
+}
+
+test "a range is even around the price people see" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        // USDC comes first here, so the pool counts bitcoin per dollar.
+        let p = PoolInfo { t0: "USDC", t1: "cbBTC", d0: 6, d1: 8, kind: 1, price: 0.00002, usd0: 1.0, usd1: 50_000.0, ..cl_pool() }
+        let s = deposit_form(p, "ETH")
+        if s.input("range") is .Some(i) { s.inputs[i].at = 3 }
+        let t = s.ticks() ?? fail bad("no range")
+        let high = 1.0 / tick_to_price(t.0, 6, 8)
+        let low = 1.0 / tick_to_price(t.1, 6, 8)
+        assert(low > 37_490.0 && low < 37_510.0 && high > 62_490.0 && high < 62_510.0)
+    }
+}
+
+test "a range that takes one token counts that amount" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = owned_app()
+        a.receive(answer(99, a.generation, .Tokens([Token { chain_id: 8453, chain_name: "Base", symbol: "USDC", address: Address.parse(usual_stable(8453))?, decimals: 6, listed: true, emerging: false },
+            Token { chain_id: 8453, chain_name: "Base", symbol: "ETH", address: Address.parse("0x4200000000000000000000000000000000000006")?, native: true, decimals: 18, listed: true, emerging: false }])))
+        a.go("new_pool")
+        let at = a.top()
+        for x in [("type", 2u64), ("range", 4u64)] { if a.screens[at].input(x.0) is .Some(i) { a.screens[at].inputs[i].at = x.1 } }
+        a.screens[at].set("initial", "2000")
+        a.screens[at].set("low", "1000")
+        a.screens[at].set("high", "1500")
+        // The range is below the price, so it takes only the second token, whatever was typed last.
+        a.screens[at].set("amount0", "0")
+        a.screens[at].set("amount1", "700")
+        a.screens[at].lead = 0
+        assert(a.screens[at].counting_side() == 1)
+        a.submit()
+        assert((for q in a.queue { if q.2.job is .NewPool(n) { break n.lead == 1 && n.amount1 == "700" } } else { false }))
+        // Two prices inside one step of the pool aren't a range.
+        a.screens[at].stage = .Edit
+        a.screens[at].set("low", "2000.1")
+        a.screens[at].set("high", "2000.2")
+        a.submit()
+        assert(a.screens[at].stage is .Edit && screen_text(mut a, 100, 40).contains("narrower than the pool's price steps"))
+    }
+}
+
+test "a share to withdraw keeps every digit" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        for x in [("50", "0.5"), ("100", "1"), ("100.0", "1"), ("99.99999", "0.9999999"), ("0.00001", "0.0000001"), (".5", "0.005"), ("7", "0.07"), ("0", "0"), ("12.50", "0.125")] { assert(percent_fraction(x.0) == x.1) }
+        let s = withdraw_form(PositionInfo { id: "6", pool: cl_pool(), loose: true, loose0: 1.0 }, "ETH")
+        if s.input("share") is .Some(i) { s.inputs[i].at = 4; s.inputs[i].value = Field.of("99.99999") }
+        if s.input("close") is .Some(i) { s.inputs[i].on = true }
+        let p = s.request(8453)
+        assert((p.text("fraction") ?? "") == "0.9999999" && !p.has("burn"))
+        s.set("share", "100.0")
+        assert((s.request(8453).text("fraction") ?? "") == "1" && s.request(8453).flag("burn", false))
+    }
+}
+
+test "a list is read again after a broadcast, even if it was already loading" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = owned_app()
+        a.want(.Holdings, true, false)
+        let sent = a.dispatch()
+        assert((for x in sent { if x.1.job is .Load { list: .Holdings, .. } { break false } } else { true }) || sent.len() > 0)
+        // The saved copy goes first, then the load itself.
+        a.idle[2] = true
+        let first: u64 = 0
+        for x in a.dispatch() { if x.1.job is .Load { list: .Holdings, .. } { first = x.1.id } }
+        assert(first > 0)
+        a.want(.Holdings, true, true)
+        assert(a.again.contains(.Holdings))
+        a.receive(answer(first, a.generation, .Holdings([])))
+        assert(a.again.is_empty())
+        assert((for q in a.queue { if q.2.job is .Load { list: .Holdings, fresh: true } { break true } } else { false }))
+        // One that still waits in line is simply made fresh.
+        let b = owned_app()
+        b.want(.Positions, false, false)
+        b.want(.Positions, false, true)
+        assert(b.again.is_empty())
+        assert((for q in b.queue { if q.2.job is .Load { list: .Positions, fresh } { break fresh } } else { false }))
+    }
+}
+
+test "clicks do what they are on" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = owned_app()
+        a.pools = Feed<PoolInfo> { items: [cl_pool(), PoolInfo { kind: -1, t0: "AERO", ..cl_pool() }], loaded: true, live_ms: a.now }
+        a.go("pools")
+        a.press(.Char("/"))
+        let _ = screen_text(mut a, 120, 40)
+        for t in a.targets { if t.tap == "kind:2" { a.press(.Click(t.x, t.y)); break } }
+        let at = a.top()
+        assert(a.screens[at].kind == 2 && a.screens[at].shown.len() == 1 && a.screens[at].filter.text.is_empty())
+        assert(a.screens[at].searching)
+        a.tap("key:r")
+        assert(a.screens[at].filter.text.is_empty() && !a.screens[at].searching)
+        // "esc cancel" cancels and "enter continue" continues.
+        a.open(Dialog { kind: .Prompt, title: "Name", purpose: .IndexName(.None), field: Field.of("x") })
+        let _ = screen_text(mut a, 120, 40)
+        let cancel = (0u64, 0u64)
+        for t in a.targets { if t.tap == "no" { cancel = (t.x, t.y) } }
+        a.press(.Click(cancel.0, cancel.1))
+        assert(a.dialogs.is_empty() && a.screens[at].name.is_empty())
+    }
+}
+
+test "nothing is offered where it does not exist" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = owned_app()
+        a.chain = 42220
+        a.screens = root_screens(42220)
+        assert((for x in a.commands() { if x.value == "lock" || x.value == "indices" { break false } } else { true }))
+        a.go("lock")
+        assert(a.tab == T_VOTES && a.depth() == 1)
+        a.press(.Char("l"))
+        assert(a.depth() == 1)
+        // CELO is a token contract, and the balance and the fee reserve are found all the same.
+        a.go("swap")
+        a.holdings = Feed<HeldInfo> { items: [HeldInfo { id: Address.parse(CELO_TOKEN)?.text(), symbol: "CELO", decimals: 18, raw: "2000000000000000000", amount: 2.0 }], loaded: true, live_ms: a.now }
+        a.press(.Char("m"))
+        assert(a.screens[0].text_of("amount") == "1.95")
+        assert(screen_text(mut a, 100, 30).contains("CELO ▾"))
+        // Nobody locks for four years by pressing Enter.
+        let s = lock_form()
+        assert(s.text_of("time").is_empty())
+        assert(same_coin(8453, "ETH", "0x4200000000000000000000000000000000000006") && !same_coin(8453, "ETH", COIN))
     }
 }
 
