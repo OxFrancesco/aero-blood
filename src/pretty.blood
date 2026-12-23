@@ -22,18 +22,6 @@ pub fn output_style(json: bool) -> Style needs { std.sys.Stdio, std.sys.Tty, std
 
 pub fn Style.ink(s: Style, code: str, text: str) -> str { if s.color && !code.is_empty() && !text.is_empty() { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() } }
 
-/// Whole thousands get commas: `1518.05` becomes `1,518.05`.
-priv fn grouped(text: str) -> str {
-    let point = (try text.find(".")).ok() ?? text.len()
-    let from: u64 = if text.starts_with("-") { 1 } else { 0 }
-    let out = cut(text, 0, from)
-    for i in from..point {
-        if i > from && (point - i) % 3 == 0 { out.push(",") }
-        out.push(cut(text, i, i + 1))
-    }
-    "$out${cut(text, point, text.len())}"
-}
-
 priv fn trim_zeros(text: str) -> str {
     if !text.contains(".") { return text.clone() }
     let out = text.clone()

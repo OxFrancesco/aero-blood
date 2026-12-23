@@ -213,7 +213,7 @@ priv fn quote_groups(calls: [Vec<u8>], which: [u64], most: u64, limit: u64) -> V
     let size: u64 = 0
     for i in 0..which.len() {
         let bytes = calls[which[i]].len()
-        if i > start && (i - start >= most || size + bytes > limit) { out.push((start, i)); start = i; size = 0 }
+        if i > start && (i % most == 0 || size + bytes > limit) { out.push((start, i)); start = i; size = 0 }
         size += bytes
     }
     if start < which.len() { out.push((start, which.len())) }
