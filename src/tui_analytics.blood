@@ -67,17 +67,18 @@ priv fn put_pair(mut out: Vec<Line>, a: [Line], b: [Line], wide: bool, width: u6
 
 pub fn App.health_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     let out: Vec<Line> = []
-    let tvl: (Option<f64>, str) = if a.onchain is .Some(o) { (.Some(o.tvl), if a.chain == 8453 || a.chain == 10 { "old contracts" } else { "on-chain" }) } else if a.llama is .Some(l) { (l.tvl, "all of Aero") } else { (.None, "") }
+    let tvl: (Option<f64>, str) = if a.onchain is .Some(o) { (.Some(o.tvl), "on-chain") } else if a.llama is .Some(l) { (l.tvl, "all of Aero") } else { (.None, "") }
     let aero = 0.0
     let base = 0.0
     if a.dune is .Some(d) { for r in d.rivals { base += r.volume; if std.text.lower(r.name).contains("aerodrome") { aero += r.volume } } }
-    let volume: (Option<f64>, str) = if aero > 0.0 { (.Some(aero), "Dune") } else if a.llama is .Some(l) { (l.volume_24h, "all of Aero") } else { (.None, "") }
-    let fees: Option<f64> = if a.llama is .Some(l) { l.fees_24h } else { .None }
-    let er: Option<f64> = if a.onchain is .Some(o) { if o.revenue() > 1_000.0 { .Some(o.emissions / o.revenue()) } else { .None } } else { .None }
+    let volume: (Option<f64>, str) = if a.onchain is .Some(o) { (.Some(o.volume), "on-chain") } else if a.llama is .Some(l) { (l.volume_24h, "all of Aero") } else { (.None, "") }
+    let fees: (Option<f64>, str) = if a.onchain is .Some(o) { (.Some(o.fees), "on-chain") } else if a.llama is .Some(l) { (l.fees_24h, "all of Aero") } else { (.None, "") }
+    // AERO paid out for each dollar of fees.
+    let er: Option<f64> = if a.onchain is .Some(o) { if o.fees > 1_000.0 { .Some(o.emissions / o.fees) } else { .None } } else { .None }
     put(mut out, figures([
-        ("TVL", money(tvl.0), tvl.1, C_TEXT), ("Volume 24h", money(volume.0), volume.1, C_TEXT), ("Fees 24h", money(fees), if fees.is_some() { "all of Aero" } else { "" }, C_TEXT),
+        ("TVL", money(tvl.0), tvl.1, C_TEXT), ("Volume 24h", money(volume.0), volume.1, C_TEXT), ("Fees 24h", money(fees.0), fees.1, C_TEXT),
         ("Share of Base", if aero > 0.0 { format_percent(aero / base) } else { "—" }, if aero > 0.0 { "Dune" } else { "" }, C_PRIMARY),
-        ("Emission ratio", if er is .Some(x) { fixed(x, 2) } else { "—" }, if er.is_some() { "on-chain" } else { "" }, if er is .Some(x) { ratio_color(x) } else { C_MUTED }),
+        ("AERO per $$1 fees", if er is .Some(x) { fixed(x, 2) } else { "—" }, if er.is_some() { "on-chain" } else { "" }, if er is .Some(x) { ratio_color(x) } else { C_MUTED }),
     ], width))
     let source = a.volume_weeks()
     let inner = w - 4
@@ -101,8 +102,8 @@ pub fn App.health_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     if a.onchain is .Some(o) {
         let ring = donut([Slice { value: o.by_type[0], color: C_SUCCESS }, Slice { value: o.by_type[1], color: C_PRIMARY }, Slice { value: o.by_type[2], color: C_MUTED }], 9)
         let legend: Vec<Line> = [Line.new()]
-        let names = [("Slipstream", C_SUCCESS), ("vAMM", C_PRIMARY), ("sAMM", C_MUTED)]
-        for i in 0..3 { let l = Line.new(); l.add("■ ", names[i].1); l.add("${fit(names[i].0, 11)} ${format_percent(o.by_type[i] / std.num.max(o.tvl, 1.0))}", C_TEXT); legend.push(l) }
+        let names = [("Concentrated", C_SUCCESS), ("Volatile", C_PRIMARY), ("Stable", C_MUTED)]
+        for i in 0..3 { let l = Line.new(); l.add("■ ", names[i].1); l.add("${fit(names[i].0, 13)} ${format_percent(o.by_type[i] / std.num.max(o.tvl, 1.0))}", C_TEXT); legend.push(l) }
         legend.push(Line.new())
         for i in 0..5 { if o.by_lane[i] > 0.0 { legend.push(row("${fit(LANES[i], 11)} ${format_percent(o.by_lane[i] / std.num.max(o.tvl, 1.0))}", C_MUTED)) } }
         mix = beside(ring, legend, 18, 2)
@@ -117,13 +118,13 @@ pub fn App.health_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
         second = line_chart([Series { color: C_WARNING, values: basic }, Series { color: C_SUCCESS, values: cl }], inner, 7)
         second.push(week_axis(weeks, inner))
         let l = Line.new()
-        l.add("■ Slipstream  ", C_SUCCESS)
-        l.add("■ vAMM and sAMM", C_WARNING)
+        l.add("■ Concentrated  ", C_SUCCESS)
+        l.add("■ volatile and stable", C_WARNING)
         second.push(l)
         second = panel("Weekly fees", "DefiLlama, all of Aero", S_LLAMA, second, w)
     } else {
         if a.onchain is .Some(o) {
-            second.push(row("all ${turns(o.turnover[0])}   Slipstream ${turns(o.turnover[1])}   basic ${turns(o.turnover[2])}", C_TEXT))
+            second.push(row("all ${turns(o.turnover[0])}   Concentrated ${turns(o.turnover[1])}   basic ${turns(o.turnover[2])}", C_TEXT))
             let list: Vec<Score> = []
             for x in o.pools { if x.sound && sane_turnover(x.tvl, x.volume) { list.push(x.clone()) } }
             list.sort_by { x, y => descending(x.turnover(), y.turnover()) }
@@ -135,7 +136,7 @@ pub fn App.health_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
                 second.push(l)
             }
         } else { second = waiting(a.onchain_busy, a.onchain_error) }
-        second = panel("Weekly volume / TVL", "on-chain", S_SUGAR, second, w)
+        second = panel("Volume / TVL, 24 hours", "on-chain", S_SUGAR, second, w)
     }
     put_pair(mut out, panel("TVL mix", "on-chain", S_SUGAR, mix, w), second, wide, width)
     if !source.0.is_empty() {
@@ -148,38 +149,33 @@ pub fn App.health_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
 
 pub fn App.flywheel_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     let out: Vec<Line> = []
-    let .Some(o) = a.onchain else { return panel("Votes", "on-chain", S_SUGAR, waiting(a.onchain_busy, a.onchain_error), width) }
+    let .Some(o) = a.onchain else { return panel("Rewards", "on-chain", S_SUGAR, waiting(a.onchain_busy, a.onchain_error), width) }
     let rows = a.ranked()
     let inner = w - 4
     let cursor = std.num.min(a.screens[a.top()].cursor, if rows.is_empty() { 0 } else { rows.len() - 1 })
-    let vote: Vec<Line> = [row("${fit("POOL", 20)} ${fit("PER 10K", 9)} ${fit("FEES", 9)} INCENTIVES", C_MUTED)]
+    let best: Vec<Line> = [row("${fit("POOL", 20)} ${fit("PER 10K AERO", 13)} FEES", C_MUTED)]
     for i in 0..rows.len() {
-        vote.push(panel_row("${fit(short_pool(rows[i].symbol), 20)} ${fit(format_usd(rows[i].rpv()), 9)} ${fit(format_usd(rows[i].fees), 9)} ${format_usd(rows[i].incentives)}", i == cursor && !a.bar, inner, i))
+        best.push(panel_row("${fit(short_pool(rows[i].symbol), 20)} ${fit(format_usd(rows[i].per_10k()), 13)} ${format_usd(rows[i].paid)}", i == cursor && !a.bar, inner, i))
     }
-    if rows.is_empty() { vote.push(row("No pool has 10,000 votes and income this epoch", C_MUTED)) }
-    let epoch: Vec<Line> = []
-    if o.revenue() > 1_000.0 || o.emissions > 1_000.0 {
-        epoch = waterfall([FlowStep { delta: o.fees, color: C_PRIMARY }, FlowStep { delta: o.incentives, color: C_ACCENT }, FlowStep { delta: 0.0 - o.emissions, color: C_ERROR }], inner)
+    if rows.is_empty() { best.push(row("No pool with 10,000 AERO pointed at it earned fees", C_MUTED)) }
+    let day: Vec<Line> = []
+    if o.fees > 0.0 || o.emissions > 0.0 {
+        day = waterfall([FlowStep { delta: o.fees, color: C_PRIMARY }, FlowStep { delta: 0.0 - o.emissions, color: C_ERROR }], inner)
         let l = Line.new()
         l.add("■ fees ${format_usd(o.fees)}  ", C_PRIMARY)
-        l.add("■ incentives ${format_usd(o.incentives)}  ", C_ACCENT)
-        l.add("■ emissions ${format_usd(o.emissions)}", C_ERROR)
-        epoch.push(l)
-        let net = o.revenue() - o.emissions
-        epoch.push(row("net ${if net < 0.0 { "-" } else { "+" }}${format_usd(if net < 0.0 { 0.0 - net } else { net })}", if net >= 0.0 { C_SUCCESS } else { C_WARNING }))
+        l.add("■ AERO paid out ${format_usd(o.emissions)}", C_ERROR)
+        day.push(l)
+        day.push(row("${format_usd(o.paid)} of the fees went to stakers", C_TEXT))
         let names: Vec<str> = []
-        for x in o.most_voted { names.push(short_pool(x)) }
-        epoch.push(row("most votes: ${join(names, ", ")}", C_MUTED))
-    } else {
-        epoch.push(row("The latest epoch has no income.", C_MUTED))
-        for l in wrap(VOTING_MOVED, inner) { epoch.push(row(l, C_WARNING)) }
-    }
+        for x in o.most_directed { names.push(short_pool(x)) }
+        if !names.is_empty() { day.push(row("most AERO points at ${join(names, ", ")}", C_MUTED)) }
+    } else { day.push(row("No fees or rewards in the last day", C_MUTED)) }
     let doors: Vec<Line> = []
     let lp = 10_000.0 * o.lp_apr / 100.0 / 52.0
-    let top = std.num.max(std.num.max(lp, o.vote_weekly), 1.0)
-    let earning = lp > 0.0 || o.vote_weekly > 0.0
-    let entries = [("LP ${short_pool(o.lp_pool)}", lp, C_MUTED), ("Vote ${short_pool(o.vote_pool)}", o.vote_weekly, C_SUCCESS)]
-    if !earning { doors.push(row("No income to compare this epoch", C_MUTED)) }
+    let top = std.num.max(std.num.max(lp, o.stake_weekly), 1.0)
+    let earning = lp > 0.0 || o.stake_weekly > 0.0
+    let entries = [("LP ${short_pool(o.lp_pool)}", lp, C_MUTED), ("AERO ${short_pool(o.stake_pool)}", o.stake_weekly, C_SUCCESS)]
+    if !earning { doors.push(row("Nothing to compare in the last day", C_MUTED)) }
     for i in 0..2 {
         if !earning { break }
         let l = Line.new()
@@ -188,18 +184,15 @@ pub fn App.flywheel_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
         l.add(" ${format_usd(entries[i].1)}/week", C_MUTED)
         doors.push(l)
     }
-    if earning { doors.push(row("Holding earns nothing. LP ${fixed(o.lp_apr, 1)}% a year, voting ${fixed(o.vote_weekly * 52.0 / 100.0, 1)}%.", C_MUTED)) }
+    if earning { for l in wrap("LP is a staked position in the best paid pool above $$1M. AERO is a stake pointed at the best pool for stakers.", inner) { doors.push(row(l, C_MUTED)) } }
     let right: Vec<Line> = []
-    put(mut right, panel("This epoch", "on-chain", S_SUGAR, epoch, w))
-    put(mut right, panel("What $$10,000 earned", "on-chain", S_SUGAR, doors, w))
-    let voters: Vec<Line> = []
-    if a.dune is .Some(d) { for i in 0..std.num.min(d.voters.len(), 6) { voters.push(row("${fit(d.voters[i].name, 18)} ${fit(format_usd(d.voters[i].rpv), 9)} ${format_number_with(d.voters[i].votes, 0)} votes", C_TEXT)) } }
-    if !voters.is_empty() { put(mut right, panel("Best voters, income per 10k", "Dune #7907454", S_DUNE, voters, w)) }
-    put_pair(mut out, panel("Best pools to vote for", "on-chain", S_SUGAR, vote, w), right, wide, width)
+    put(mut right, panel("Last 24 hours", "on-chain", S_SUGAR, day, w))
+    put(mut right, panel("What $$10,000 would earn", "on-chain", S_SUGAR, doors, w))
+    put_pair(mut out, panel("Best pools to point AERO at", "on-chain", S_SUGAR, best, w), right, wide, width)
     out
 }
 
-const LENS_TITLES: [str; 5] = ["TVL", "volume", "fees", "turnover", "voter income"]
+const LENS_TITLES: [str; 5] = ["TVL", "volume", "fees", "turnover", "staker income"]
 
 /// Highlights a row inside a panel and lets a click open it.
 priv fn panel_row(text: str, on: bool, width: u64, i: u64) -> Line {
@@ -222,13 +215,11 @@ pub fn App.trade_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     let table: Vec<Line> = [row("${fit("POOL", name)} ${fit("TYPE", 13)} ${fit("TVL", 9)} ${if fees { fit("FEES", 10) } else { "" }}${fit("GROUP", 11)}${if extra { std.text.upper(LENS_TITLES[s.lens]) } else { "" }}", C_MUTED)]
     for i in 0..rows.len() {
         let r: view Score = rows[i]
-        let last = if s.lens == 1 { format_usd(r.volume) } else if s.lens == 3 { turns(r.turnover()) } else if s.lens == 4 { format_usd(r.rpv()) } else { "" }
+        let last = if s.lens == 1 { format_usd(r.volume) } else if s.lens == 3 { turns(r.turnover()) } else if s.lens == 4 { format_usd(r.per_10k()) } else { "" }
         let kind = if r.is_cl { "Concentrated" } else if r.kind == "sAMM" { "Stable" } else { "Volatile" }
         table.push(panel_row("${fit(short_pool(r.symbol), name)} ${fit(kind, 13)} ${fit(format_usd(r.tvl), 9)} ${if fees { fit(if r.fees > 0.0 { format_usd(r.fees) } else { "-" }, 10) } else { "" }}${fit(LANES[r.lane], 11)}$last", i == cursor && !a.bar, width - 4, i))
     }
-    if rows.is_empty() { table.push(row(if s.lens > 0 && s.lens != 3 { "No figures this epoch." } else { "No pools above $$100k TVL" }, C_MUTED)) }
-    // Fees are read from voting epochs, so they ended with the votes.
-    if !fees { for l in wrap("No fees to show: they're counted per voting epoch, and voting here ended in October 2026.", width - 4) { table.push(row(l, C_MUTED)) } }
+    if rows.is_empty() { table.push(row(if s.lens > 0 && s.lens != 3 { "No figures for the last day" } else { "No pools above $$100k TVL" }, C_MUTED)) }
     put(mut out, panel("Pools by ${LENS_TITLES[s.lens]}", "on-chain", S_SUGAR, table, width))
     let dots: Vec<Dot> = []
     let list: Vec<Score> = []
@@ -240,7 +231,7 @@ pub fn App.trade_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
         map = scatter(dots, w - 4, 9)
         let l = Line.new()
         l.add("       higher turnover →   ", C_MUTED)
-        l.add("● Slipstream  ", C_SUCCESS)
+        l.add("● Concentrated  ", C_SUCCESS)
         l.add("● basic", C_PRIMARY)
         map.push(l)
     }
@@ -255,16 +246,16 @@ pub fn App.token_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     let out: Vec<Line> = []
     let locks: Vec<Line> = []
     let ve: Option<VeStats> = if a.onchain is .Some(o) { o.ve.clone() } else { .None }
-    let revenue = if a.onchain is .Some(o) { o.revenue() } else { 0.0 }
+    let paid = if a.onchain is .Some(o) { o.paid } else { 0.0 }
     if ve is .Some(v) {
         let rate = if v.supply > 0.0 { v.locked / v.supply } else { 0.0 }
         let ring = donut([Slice { value: v.locked, color: C_ACCENT }, Slice { value: std.num.max(v.supply - v.locked, 0.0), color: C_MUTED }], 9)
-        let side: Vec<Line> = [Line.new(), Line.new(), row("■ locked ${format_percent(rate)}", C_ACCENT), row("■ liquid ${format_percent(1.0 - rate)}", C_MUTED), Line.new(),
-            row("price ${if v.price > 0.0 { format_usd(v.price) } else { "—" }}", C_TEXT), row("${format_number(v.nfts)} veNFTs", C_MUTED)]
+        let side: Vec<Line> = [Line.new(), Line.new(), row("■ staked ${format_percent(rate)}", C_ACCENT), row("■ liquid ${format_percent(1.0 - rate)}", C_MUTED), Line.new(),
+            row("price ${if v.price > 0.0 { format_usd(v.price) } else { "—" }}", C_TEXT), row("${format_number(v.count)} stakes", C_MUTED)]
         locks = beside(ring, side, 18, 2)
-        locks.push(row("${format_number(v.locked)} locked, ${format_number(v.votes)} votes", C_TEXT))
-        locks.push(row(if v.votes > 0.0 && revenue > 1_000.0 { "10,000 votes earn ${format_usd(revenue / v.votes * 520_000.0)} a year at this epoch's rate" } else { "No voter income this epoch" }, C_MUTED))
-    } else { locks = if a.onchain.is_some() { [row("No veNFT contracts on this chain", C_MUTED)] } else { waiting(a.onchain_busy, a.onchain_error) } }
+        locks.push(row("${format_number(v.locked)} staked, ${format_number(v.power)} power", C_TEXT))
+        locks.push(row(if v.power > 0.0 && paid > 0.0 { "10,000 AERO of full power earn ${format_usd(paid / v.power * 3_650_000.0)} a year, going by the last day" } else { "No staker income in the last day" }, C_MUTED))
+    } else { locks = if a.onchain.is_some() { [row("AERO is staked on Base", C_MUTED)] } else { waiting(a.onchain_busy, a.onchain_error) } }
     let value: Vec<Line> = []
     let mcap: Option<f64> = if a.llama is .Some(l) { if l.mcap.is_some() { l.mcap } else if ve is .Some(v) { if v.price > 0.0 && v.supply > 0.0 { .Some(v.supply * v.price) } else { .None } } else { .None } } else { .None }
     if a.llama is .Some(l) {
@@ -274,7 +265,7 @@ pub fn App.token_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
         let pf = if mcap is .Some(m) { if l.fees_30d is .Some(f) { if f > 0.0 && m > 0.0 { "${fixed(m / (f * 12.0), 1)}x" } else { "—" } } else { "—" } } else { "—" }
         value.push(row("price / fees  $pf  (30 days, times 12)", C_MUTED))
     } else { value = waiting(a.llama_busy, a.llama_error) }
-    put_pair(mut out, panel("Supply and locks", "on-chain", S_SUGAR, locks, w), panel("Valuation", "DefiLlama, all of Aero", S_LLAMA, value, w), wide, width)
+    put_pair(mut out, panel("Supply and stakes", "on-chain", S_SUGAR, locks, w), panel("Valuation", "DefiLlama, all of Aero", S_LLAMA, value, w), wide, width)
     out
 }
 
@@ -304,7 +295,7 @@ pub fn App.analytics_page(a: App, width: u64) -> Page {
     p.head.push(tabs)
     p.head.push(Line.new())
     if s.chart == 2 { p.keys.push(("s", "sort, now by ${LENS_TITLES[s.lens]}")) }
-    if (s.chart == 1 || s.chart == 2) && !a.ranked().is_empty() { p.keys.push(("enter", "past epochs")) }
+    if (s.chart == 1 || s.chart == 2) && !a.ranked().is_empty() { p.keys.push(("enter", "by day")) }
     let wide = width >= 106
     let w = if wide { (width - 1) / 2 } else { width }
     p.body = match s.chart {

@@ -37,9 +37,6 @@ priv fn short_pool(symbol: str) -> str {
     symbol.clone()
 }
 
-/// Aerodrome and Velodrome became Aero in October 2026. The contracts this client reads stopped voting then.
-const VOTING_MOVED: str = "Voting moved to the new Aero contracts in October 2026. This client doesn't read those yet."
-
 const SHARE_COLORS: [u32; 6] = [0x7fd88f, 0x4f8ef7, 0x56b6c2, 0x9d7cd8, 0xf5a742, 0xe06c9a]
 
 /// How fresh the rows are, when that isn't "just now", or what went wrong.
@@ -91,11 +88,13 @@ pub fn App.pools_page(a: App, width: u64) -> Page {
         if f.loaded { p.body.push(row(if f.items.is_empty() { "No pools on ${chain_title(a.chain)}." } else { "No pool matches. Try one token's symbol, or paste the pool's address." }, C_MUTED)) }
         return p
     }
-    let beside_it = width >= 108
+    let beside_it = width >= 134
     let w = if beside_it { width - 46 } else { width }
-    let paying = (for x in f.items { if x.apr > 0.0 { break true } } else { false })
-    let name = std.num.min(less(w, if paying { 48 } else { 38 }, 12), 34)
-    p.head.push(row("${fit("PAIR", name)} ${fit("TYPE", 13)} ${fit("FEE", 8)} ${fit("TVL", 11)}${if paying { "REWARDS" } else { "" }}", C_MUTED))
+    // Narrow windows leave out the least useful columns first.
+    let full = w >= 84
+    let some = w >= 62
+    let name = std.num.min(less(w, if full { 64 } else if some { 42 } else { 28 }, 12), 34)
+    p.head.push(row("${fit("PAIR", name)} ${if some { fit("TYPE", 15) } else { "" }}${fit("TVL", 11)} ${if full { fit("VOLUME 24H", 12) } else { "" }}${if full { fit("FEES/YEAR", 10) } else { "" }}AERO/YEAR", C_MUTED))
     p.follow = .Some(s.cursor)
     for i in 0..s.shown.len() {
         let r: view PoolInfo = f.items[s.shown[i]]
@@ -103,10 +102,10 @@ pub fn App.pools_page(a: App, width: u64) -> Page {
         // Only rows near the cursor are drawn, so thousands of pools cost nothing.
         if near(i, s.cursor) {
             l.add("${fit(r.pair(), name)} ", if r.sound { C_TEXT } else { C_MUTED })
-            l.add("${fit(r.type_name(), 13)} ", C_MUTED)
-            l.add("${fit(r.fee_text(), 8)} ", C_TEXT)
-            l.add(fit(if r.sound { format_usd(r.tvl) } else { "${format_usd(r.tvl)} ?" }, 11), if r.sound { C_TEXT } else { C_MUTED })
-            if paying { l.add(if r.apr > 0.0 { "${fixed(r.apr, 1)}% a year" } else { "" }, C_SUCCESS) }
+            if some { l.add(fit(if r.is_cl() { "CL ${r.kind}, ${trimmed(r.fee, 3)}%" } else { r.type_name() }, 15), C_MUTED) }
+            l.add("${fit(if r.sound { format_usd(r.tvl) } else { "${format_usd(r.tvl)} ?" }, 11)} ", if r.sound { C_TEXT } else { C_MUTED })
+            if full { l.add("${fit(usd_or_dash(r.volume), 12)}", C_TEXT); l.add(fit(apr_text(r.fee_apr), 10), C_TEXT) }
+            l.add(apr_text(r.apr), if r.apr > 0.0 { C_SUCCESS } else { C_MUTED })
             l.to(w)
         }
         p.body.push(pick_row(l, i == s.cursor && !a.bar).tapping("row:$i"))
@@ -142,8 +141,10 @@ priv fn pool_facts(p: PoolInfo, width: u64) -> Vec<Line> {
     if p.is_cl() { out.push(fact_line("Tick spacing", "${p.kind}", C_TEXT)) }
     out.push(fact_line("Holds", "${plain(p.r0)} ${p.t0}", C_TEXT))
     if p.r1 > 0.0 { out.push(fact_line("", "${plain(p.r1)} ${p.t1}", C_TEXT)) }
-    if p.apr > 0.0 { out.push(fact_line("Rewards", "${fixed(p.apr, 1)}% a year if staked", C_SUCCESS)) }
-    else { out.push(fact_line("Rewards", if p.gauge { "None this epoch" } else { "None, only trading fees" }, C_TEXT)) }
+    if p.volume > 0.0 { out.push(fact_line("Volume, 24h", dollars(p.volume), C_TEXT)) }
+    if p.fee_apr > 0.0 { out.push(fact_line("Fees earn", "${apr_text(p.fee_apr)} a year", C_TEXT)) }
+    if p.apr > 0.0 { out.push(fact_line("Staked earns", "${apr_text(p.apr)} a year in AERO", C_SUCCESS)) }
+    else { out.push(fact_line("Staked earns", if p.gauge { "No AERO now" } else { "Nothing, this pool pays no AERO" }, C_TEXT)) }
     if !p.sound {
         out.push(Line.new())
         for l in wrap("Don't trust this TVL. One of the tokens is unlisted or has a price that nobody can sell at.", width) { out.push(row(l, C_WARNING)) }
@@ -241,75 +242,135 @@ pub fn App.position_page(a: App, width: u64) -> Page {
         p.body.push(l)
         p.body.push(fact_line("", if x.in_range { "In range, now ${plain(x.pool.shown_price(x.pool.price))}" } else { "Out of range, now ${plain(x.pool.shown_price(x.pool.price))}. It earns nothing until the price returns." }, state.1))
     } else { p.body.push(fact_line("Range", "Every price", C_TEXT)) }
-    p.body.push(fact_line("State", if x.staked { "Staked, earning rewards" } else { "Not staked" }, C_TEXT))
+    p.body.push(fact_line("State", if x.staked { "Staked, earning ${apr_text(x.pool.apr)} a year in AERO" } else if x.pool.fee_apr > 0.0 { "Not staked, earning about ${apr_text(x.pool.fee_apr)} a year in fees" } else { "Not staked" }, C_TEXT))
     if x.fees0 > 0.0 || x.fees1 > 0.0 { p.body.push(fact_line("Fees earned", "${plain(x.fees0)} ${x.pool.t0} and ${plain(x.fees1)} ${x.pool.t1}", C_SUCCESS)) }
     if x.rewards > 0.0 { p.body.push(fact_line("Rewards", "${plain(x.rewards)} ${x.reward_symbol}${if x.reward_usd >= 0.01 { "  ${dollars(x.reward_usd)}" } else { "" }}", C_SUCCESS)) }
     if x.pool.is_cl() { p.body.push(fact_line("Position", "#${x.id}", C_MUTED)) }
-    if x.managed { p.body.push(row("Another contract manages this position, so it can't be changed here.", C_WARNING)) }
     p.body.push(Line.new())
     a.action_rows(mut p, width)
     p
 }
 
-// Votes
+// Staked AERO
 
 /// A pool's type, from a symbol like `CL100-WETH/USDC`. Pools of one pair differ only in this.
-priv fn epoch_type(symbol: str, short: bool) -> str {
+priv fn pool_kind(symbol: str) -> str {
     let at: Option<u64> = (try symbol.find("-")).ok()
     let head = if at is .Some(i) { cut(symbol, 0, i) } else { "" }
-    if head == "vAMM" { return if short { "volatile" } else { "Volatile" } }
-    if head == "sAMM" { return if short { "stable" } else { "Stable" } }
-    if head.starts_with("CL") { return if short { head } else { "Concentrated ${cut(head, 2, head.len())}" } }
-    ""
+    if head == "vAMM" { return "Volatile" }
+    if head == "sAMM" { return "Stable" }
+    if head.starts_with("CL") { "CL ${cut(head, 2, head.len())}" } else { "" }
 }
 
-/// Emissions come as a rate per second. An epoch is a week.
-priv fn weekly(rate: f64) -> str { if rate > 0.0 { format_number(rate * 604_800.0) } else { "-" } }
 priv fn usd_or_dash(x: f64) -> str { if x > 0.0 { format_usd(x) } else { "-" } }
+priv fn whole_percent(x: f64) -> str { "${trimmed(x * 100.0, 2)}%" }
 
-pub fn App.votes_page(a: App, width: u64) -> Page {
+priv fn aims_text(x: StakeRow) -> str {
+    if x.aims.is_empty() { return "no pool, earns nothing" }
+    let first = short_pool(x.aims[0].symbol)
+    if x.aims.len() == 1 { first } else { "$first and ${x.aims.len() - 1} more" }
+}
+
+pub fn App.stakes_page(a: App, width: u64) -> Page {
+    if a.chain != 8453 { return a.empty_page("", "AERO is staked on Base.", "Switch to Base", width) }
     let s: view Screen = a.screens[a.top()]
-    let f: view Feed<EpochRow> = a.epochs
-    let p = Page { title: "", keys: [("↑↓", "choose"), ("enter", "history"), ("/", "search"), ("l", "lock ${a.symbol_of(a.vote_token())}")] }
-    if a.vote_token().is_empty() { let _ = try p.keys.pop() }
-    let note = a.feed_note(f.saved_ms, f.live_ms, f.busy, f.error)
-    if f.loaded && f.items.is_empty() {
-        p.keys = if a.vote_token().is_empty() { [("r", "refresh")] } else { [("l", "lock ${a.symbol_of(a.vote_token())}"), ("r", "refresh")] }
-        for l in wrap("No votes this epoch. $VOTING_MOVED", width) { p.body.push(row(l, C_TEXT)) }
-        if note is .Some(l) { p.body.push(l.clone()) }
-        return p
-    }
-    p.head.push(search_line(s, "Search by token or address"))
-    if note is .Some(l) { p.head.push(l.clone()) } else { p.head.push(Line.new()) }
-    if s.shown.is_empty() { if f.loaded { p.body.push(row("Nothing matches.", C_MUTED)) }; return p }
-    let name = std.num.min(less(width, 64, 12), 34)
-    let total = 0.0
-    for e in f.items { total += e.votes }
-    if total > 0.0 {
-        let parts: Vec<Slice> = []
-        let legend = Line.new()
-        let rest = total
-        for i in 0..std.num.min(f.items.len(), 6) {
-            let e: view EpochRow = f.items[i]
-            if e.votes <= 0.0 { break }
-            parts.push(Slice { value: e.votes, color: SHARE_COLORS[i] })
-            rest -= e.votes
-            let label = "■ ${short_pool(e.symbol)} ${epoch_type(e.symbol, true)} ${format_percent(e.votes / total)}  "
-            if legend.width() + text_cols(label) <= width { legend.add(label, SHARE_COLORS[i]) }
+    let p = Page { title: "", keys: [("↑↓", "choose"), ("enter", "open"), ("l", "stake AERO"), ("/", "search"), ("r", "refresh")] }
+    p.head.push(search_line(s, "Search the pools"))
+    let mine: view Feed<StakeRow> = a.stakes
+    let f: view Feed<PaidPool> = a.paid
+    let error = if mine.error.is_empty() { f.error.clone() } else { mine.error.clone() }
+    if a.feed_note(f.saved_ms, f.live_ms, f.busy || mine.busy, error) is .Some(l) { p.head.push(l.clone()) } else { p.head.push(Line.new()) }
+    let own: u64 = 0
+    for x in s.shown { if x < POOL_ROWS { own += 1 } }
+    if !s.searching && s.filter.text.is_empty() {
+        if a.wallet.is_none() {
+            let l = row("Staked AERO earns the trading fees of the pools you choose. ", C_TEXT)
+            l.add_tap("Press w to connect a wallet.", C_PRIMARY, "key:w")
+            p.body.push(l)
+        } else if mine.loaded && mine.items.is_empty() {
+            let l = row("Staked AERO earns the trading fees of the pools you choose. ", C_TEXT)
+            l.add_tap("Press l to stake some.", C_PRIMARY, "key:l")
+            p.body.push(l)
+        } else if own > 0 {
+            let to = std.num.min(less(width, 52, 14), 40)
+            p.body.push(row("${fit("STAKE", 9)}${fit("AERO", 13)}${fit("ENDS", 13)}${fit("POINTS AT", to)} EARNED", C_MUTED))
         }
-        parts.push(Slice { value: std.num.max(rest, 0.0), color: C_BORDER_ACTIVE })
-        p.head.push(stack_bar(parts, std.num.min(width, 90)))
-        p.head.push(legend)
-        p.head.push(Line.new())
     }
-    let unit = a.symbol_of(a.vote_token())
-    p.head.push(row("${fit("POOL", name)} ${fit("TYPE", 18)} ${fit("VOTES", 9)} ${fit("$unit A WEEK", 12)} ${fit("FEES", 9)} INCENTIVES", C_MUTED))
-    p.follow = .Some(s.cursor)
+    let to = std.num.min(less(width, 52, 14), 40)
+    let name = std.num.min(less(width, 62, 14), 34)
+    let wide = width >= 76
+    for i in 0..s.shown.len() {
+        let on = i == s.cursor && !a.bar
+        if i == own {
+            if !p.body.is_empty() { p.body.push(Line.new()) }
+            p.body.push(row("${fit("POOL", name)} ${fit("TYPE", 9)}${fit("STAKED AERO", 13)}${if wide { fit("FEES A DAY", 12) } else { "" }}${if wide { fit("AERO A WEEK", 13) } else { "" }}STAKERS EARN", C_MUTED))
+        }
+        if i == s.cursor { p.follow = .Some(p.body.len()) }
+        let l = Line.new()
+        if s.shown[i] < POOL_ROWS {
+            let x: view StakeRow = mine.items[s.shown[i]]
+            l.add("${fit("#${x.id}", 9)}${fit(plain(x.amount), 13)}", C_TEXT)
+            l.add(fit(if x.ended { "ended" } else if x.ends.is_empty() { "never" } else { x.ends }, 13), if x.ended { C_WARNING } else { C_TEXT })
+            l.add("${fit(aims_text(x), to)} ", if x.aims.is_empty() { C_WARNING } else { C_TEXT })
+            l.add(if x.earned() >= 0.01 { dollars(x.earned()) } else { "-" }, C_SUCCESS)
+        } else if near(i, s.cursor) {
+            let e: view PaidPool = f.items[s.shown[i] - POOL_ROWS]
+            l.add("${fit(short_pool(e.symbol), name)} ", C_TEXT)
+            l.add(fit(pool_kind(e.symbol), 9), C_MUTED)
+            l.add("${fit(format_number(e.directed), 13)}${if wide { fit(usd_or_dash(e.fees), 12) } else { "" }}${if wide { fit(format_number(e.weekly), 13) } else { "" }}", C_TEXT)
+            l.add(if e.stake_apr > 0.0 { "${apr_text(e.stake_apr)} a year" } else { "-" }, if e.stake_apr > 0.0 { C_SUCCESS } else { C_MUTED })
+        }
+        p.body.push(pick_row(l, on).tapping("row:$i"))
+    }
+    if s.shown.is_empty() && f.loaded && !s.filter.text.is_empty() { p.body.push(row("Nothing matches.", C_MUTED)) }
+    p
+}
+
+pub fn App.stake_page(a: App, width: u64) -> Page {
+    let s: view Screen = a.screens[a.top()]
+    let p = Page { title: s.title.clone(), keys: [("↑↓", "choose"), ("enter", "select")], most: 90 }
+    let .Some(x) = s.stake else { return p }
+    p.body.push(fact_line("Holds", "${plain(x.amount)} AERO", C_TEXT))
+    p.body.push(fact_line("Ends", if x.ended { "It has ended, so you can withdraw it" } else if x.ends.is_empty() { "Never, it's permanent" } else { x.ends }, if x.ended { C_WARNING } else { C_TEXT }))
+    if !x.ended { p.body.push(fact_line("Power", "${plain(x.power)}${if x.ends.is_empty() { "" } else { ", falling to zero at the end" }}", C_TEXT)) }
+    for i in 0..x.aims.len() {
+        let m: view Aim = x.aims[i]
+        p.body.push(fact_line(if i == 0 { "Points at" } else { "" }, "${fit(whole_percent(m.share), 7)}${short_pool(m.symbol)}, ${pool_kind(m.symbol)}${if m.earned >= 0.01 { "  ${dollars(m.earned)} earned" } else { "" }}", C_TEXT))
+    }
+    if x.aims.is_empty() && !x.ended { p.body.push(fact_line("Points at", "No pool, so it earns nothing yet", C_WARNING)) }
+    p.body.push(Line.new())
+    a.action_rows(mut p, width)
+    p
+}
+
+/// Splits a stake between pools.
+pub fn App.direct_page(a: App, width: u64) -> Page {
+    let s: view Screen = a.screens[a.top()]
+    let p = Page { title: s.title.clone(), follow: .Some(s.cursor), keys: [("space", "add or remove"), ("0-9", "type a share"), ("←→", "±1%"), ("/", "search"), ("enter", "review")] }
+    if s.searching { p.keys = [("space", "add or remove"), ("enter", "end search"), ("esc", "clear")] }
+    let n = s.allocated()
+    let top = search_line(s, "Search the pools")
+    p.head.push(top)
+    let chosen: Vec<str> = []
+    for i in 0..s.weights.len() { let w = s.weights[i] ?? 0; if w > 0 { chosen.push("${whole_percent(w.to_f64() / 10_000.0)} ${short_pool(s.paid[i].symbol)}") } }
+    let text = if chosen.is_empty() { "The stake earns the trading fees of the pools you add. You can change them again after 47 hours." } else { "${join(chosen, ", ")}${if n < 10_000 { ". ${whole_percent((10_000 - n).to_f64() / 10_000.0)} left" } else if n > 10_000 { ". ${whole_percent((n - 10_000).to_f64() / 10_000.0)} too much" } else { "" }}" }
+    for l in wrap(text, width) { p.head.push(row(l, if chosen.is_empty() { C_TEXT } else if n == 10_000 { C_SUCCESS } else { C_WARNING })) }
+    if !s.error.is_empty() { p.head.push(row(s.error, C_ERROR)) }
+    p.head.push(Line.new())
+    let name = std.num.min(less(width, 60, 14), 34)
+    let wide = width >= 74
+    p.head.push(row("${fit("SHARE", 9)}${fit("POOL", name)} ${fit("TYPE", 9)}${fit("STAKED AERO", 13)}${if wide { fit("FEES A DAY", 12) } else { "" }}STAKERS EARN", C_MUTED))
+    if s.shown.is_empty() { p.body.push(row("Nothing matches.", C_MUTED)) }
     for i in 0..s.shown.len() {
         let l = Line.new()
         if near(i, s.cursor) {
-            let e: view EpochRow = f.items[s.shown[i]]
-            l.add("${fit(short_pool(e.symbol), name)} ${fit(epoch_type(e.symbol, false), 18)} ${fit(format_number(e.votes), 9)} ${fit(weekly(e.emissions), 12)} ${fit(usd_or_dash(e.fees), 9)} ${usd_or_dash(e.incentives)}", C_TEXT)
+            let w = s.shown[i]
+            let e: view PaidPool = s.paid[w]
+            l.add(fit(if s.weights[w] is .Some(x) { whole_percent(x.to_f64() / 10_000.0) } else { "" }, 9), C_PRIMARY)
+            l.add("${fit(short_pool(e.symbol), name)} ", if s.weights[w].is_some() { C_PRIMARY } else { C_TEXT })
+            l.add(fit(pool_kind(e.symbol), 9), C_MUTED)
+            l.add("${fit(format_number(e.directed), 13)}${if wide { fit(usd_or_dash(e.fees), 12) } else { "" }}", C_TEXT)
+            l.add(if e.stake_apr > 0.0 { "${apr_text(e.stake_apr)} a year" } else { "-" }, if e.stake_apr > 0.0 { C_SUCCESS } else { C_MUTED })
         }
         p.body.push(pick_row(l, i == s.cursor && !a.bar).tapping("row:$i"))
     }
@@ -322,9 +383,15 @@ pub fn App.history_page(a: App, width: u64) -> Page {
     if s.stage is .Running { p.head.push(a.spinner("Loading")) }
     if !s.error.is_empty() { let l = row("${s.error} ", C_WARNING); l.add_tap("Press r to retry.", C_PRIMARY, "key:r"); p.head.push(l) }
     let .Some(list) = s.history else { return p }
-    if list.is_empty() { for l in wrap("This pool has no voting epochs. $VOTING_MOVED", width) { p.body.push(row(l, C_TEXT)) }; return p }
-    p.head.push(row("${fit("WEEK OF", 12)} ${fit("VOTES", 11)} ${fit("${a.symbol_of(a.vote_token())} A WEEK", 12)} ${fit("FEES", 11)} INCENTIVES", C_MUTED))
-    for e in list { p.body.push(row("${fit(e.date, 12)} ${fit(format_number(e.row.votes), 11)} ${fit(weekly(e.row.emissions), 12)} ${fit(usd_or_dash(e.row.fees), 11)} ${usd_or_dash(e.row.incentives)}", C_TEXT)) }
+    if list.is_empty() { p.body.push(row("This pool has no recorded swaps yet.", C_TEXT)); return p }
+    p.head.push(row("${fit("DAY FROM", 12)} ${fit("VOLUME", 13)} ${fit("FEES", 12)} ${fit("SWAPS", 9)}", C_MUTED))
+    let most = 0.0
+    for d in list { most = std.num.max(most, d.volume) }
+    for d in list {
+        let l = row("${fit(d.date, 12)} ${fit(format_usd(d.volume), 13)} ${fit(format_usd(d.fees), 12)} ${fit(grouped(js_num(d.swaps)), 9)} ", C_TEXT)
+        if width >= 70 && most > 0.0 { l.spans.push(bar(d.volume, most, std.num.min(width - 52, 40), C_PRIMARY, 0)) }
+        p.body.push(l)
+    }
     p
 }
 
@@ -645,7 +712,6 @@ pub fn App.fields_page(a: App, s: Screen, mut p: Page, width: u64) {
     let cursor = std.num.min(s.cursor, rows.len() - 1)
     let stale = s.quote_task > 0 || s.due_ms > 0 || s.answered != s.asked
     let help = ""
-    if s.action is .Lock { for l in wrap("$VOTING_MOVED A lock made here gives no votes there.", width) { p.head.push(row(l, C_WARNING)) }; p.head.push(Line.new()) }
     if s.action is .Deposit { if s.pool is .Some(x) { if !x.lp.is_empty() {
         let l = Line.new()
         l.add("${x.type_name()}, ${x.fee_text()} fee", C_MUTED)
@@ -946,7 +1012,7 @@ pub fn App.draw(mut a: App, mut g: terminal.Grid) {
     let roomy = g.rows >= 20
     let y: u64 = if roomy { 3 } else { 2 }
     // Forms read badly when they stretch, so a wide window centres them.
-    let form = a.screens[at].route is .Form | .Pool | .Position
+    let form = a.screens[at].route is .Form | .Pool | .Position | .Stake
     let inner = if form { std.num.min(width, 96) } else { width }
     let p = match a.screens[at].route {
         .Form => a.form_page(inner)
@@ -957,7 +1023,9 @@ pub fn App.draw(mut a: App, mut g: terminal.Grid) {
         .Stocks => a.stocks_page(inner)
         .Indices => a.indices_page(inner)
         .Editor => a.editor_page(inner)
-        .Votes => a.votes_page(inner)
+        .Stakes => a.stakes_page(inner)
+        .Stake => a.stake_page(inner)
+        .Direct => a.direct_page(inner)
         .History => a.history_page(inner)
         .Analytics => a.analytics_page(inner)
         .Wallet => a.wallet_page(inner)
@@ -1031,19 +1099,17 @@ pub fn App.draw_help(a: App, mut g: terminal.Grid) {
                 if a.wallet.is_some() && (for x in s.inputs { if x.ask is .Amount { break true } } else { false }) { here.push(("m", "on an amount, use your whole balance")) }
             } else { put = [("esc", "leave")] }
         }
-        .Pools => { put = [("/", "search by token or address"), ("t", "concentrated, volatile or stable"), ("s", "sort by TVL, rewards, fee or name"), ("n", "create a pool"), ("enter", "open the pool"), ("r", "refresh")] }
+        .Pools => { put = [("/", "search by token or address"), ("t", "concentrated, volatile or stable"), ("s", "sort by TVL, volume, returns or name"), ("n", "create a pool"), ("enter", "open the pool"), ("r", "refresh")] }
         .Positions => { put = if a.wallet.is_none() { [("enter", "connect a wallet")] } else { [("enter", "withdraw, stake or claim"), ("/", "search"), ("r", "refresh")] } }
         .Stocks => { put = if a.chain != 8453 { [("enter", "switch to Base")] } else { [("enter", "buy, sell or copy the address"), ("b  s", "buy or sell"), ("h", "only what you hold"), ("i", "baskets of stocks"), ("/", "search"), ("r", "refresh prices")] } }
         .Indices => { put = if a.indices.is_empty() { [("n", "new index")] } else { [("n", "new index"), ("enter", "edit"), ("r", "trade towards the weights"), ("d", "delete")] } }
         .Editor => { put = [("space", "add or remove a stock"), ("←→  0-9", "change its weight"), ("f", "give it what is left"), ("e", "split evenly"), ("s", "save"), ("r", "save and trade")] }
-        .Votes => {
-            put = [("r", "refresh")]
-            if !a.epochs.items.is_empty() { here.push(("enter", "a pool's past epochs")); here.push(("/", "search")) }
-            if !a.vote_token().is_empty() { here.push(("l", "lock tokens for votes")) }
-        }
+        .Stakes => { put = if a.chain != 8453 { [("enter", "switch to Base")] } else { [("enter", "open a stake or a pool"), ("l", "stake AERO"), ("u", "upgrade old AERO"), ("/", "search the pools"), ("r", "refresh")] } }
+        .Direct => { put = [("space", "add or remove a pool, split evenly"), ("0-9", "type a pool's share"), ("←→", "change it by 1%"), ("f", "give it what is left"), ("e", "split evenly"), ("/", "search"), ("enter", "review")] }
+        .Stake => { put = [("enter", "select")] }
         .Analytics => {
             put = [("←→", "switch charts"), ("r", "refresh")]
-            if s.chart == 1 || s.chart == 2 { here.push(("↑↓", "choose a pool")); here.push(("enter", "its past epochs")) } else { here.push(("↑↓", "scroll")) }
+            if s.chart == 1 || s.chart == 2 { here.push(("↑↓", "choose a pool")); here.push(("enter", "its volume and fees by day")) } else { here.push(("↑↓", "scroll")) }
             if s.chart == 2 { here.push(("s", "sort pools")) }
         }
         .Wallet => { put = if a.wallet.is_some() { [("enter", "select"), ("y", "copy your address"), ("r", "refresh balances")] } else { [("enter", "select")] } }

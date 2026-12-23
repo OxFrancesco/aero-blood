@@ -79,6 +79,8 @@ pub fn deposit_form(p: PoolInfo, own: str) -> Screen {
     if p.wrapped < 2 { inputs.push(native_choice(own, if p.wrapped == 0 { p.t0 } else { p.t1 })) }
     inputs.push(amount_input("amount0", p.t0))
     inputs.push(amount_input("amount1", p.t1))
+    if p.gauge { inputs.push(Input { name: "earn", ask: .Choice, label: "Earn", choices: ["AERO, ${apr_text(p.apr)} a year", "Fees, ${apr_text(p.fee_apr)} a year"], worths: ["stake", ""], at: if p.apr > p.fee_apr { 0 } else { 1 },
+        help: "To earn AERO, the position is staked in the same step. The rates move with the market." }) }
     inputs.push(slippage_input())
     inputs.push(go_input("Review deposit"))
     let s = Screen { route: .Form, action: .Deposit, title: "Add liquidity to ${p.pair()}", pool: .Some(p.clone()), inputs }
@@ -111,10 +113,27 @@ pub fn plain_form(action: Action, p: PositionInfo) -> Screen {
     Screen { route: .Form, action, title: "$name, ${p.pool.pair()}", pool: .Some(p.pool.clone()), position: .Some(p.clone()), inputs: [go_input("Try again")] }
 }
 
+const STAKE_TIMES: [str; 5] = ["6 months", "1 year", "2 years", "4 years", "Permanent"]
+const STAKE_WEEKS: [str; 5] = ["26", "52", "104", "208", "permanent"]
+
+priv fn time_input() -> Input {
+    Input { name: "time", ask: .Choice, label: "For", choices: [x.clone() for x in STAKE_TIMES], worths: [x.clone() for x in STAKE_WEEKS], at: 5,
+        help: "A longer stake has more power, so it earns more. You can't take the AERO back earlier, and a permanent stake never ends." }
+}
+
 pub fn lock_form() -> Screen {
-    Screen { route: .Form, action: .Lock, title: "Lock for votes", inputs: [amount_input("amount", "Amount"),
-        Input { name: "time", ask: .Choice, label: "For", choices: ["1 month", "6 months", "1 year", "2 years", "4 years"], worths: ["2419200", "15724800", "31449600", "62899200", "125798400"], at: 5, help: "A longer lock gives more votes. You can't take the tokens back earlier." },
-        go_input("Review lock")] }
+    Screen { route: .Form, action: .Lock, title: "Stake AERO", inputs: [amount_input("amount", "Amount"), time_input(), go_input("Review stake")] }
+}
+
+pub fn upgrade_form() -> Screen {
+    Screen { route: .Form, action: .Upgrade, title: "Upgrade old AERO", inputs: [Input { help: "AERO from before 22 October 2026 is the old token. You get the same amount of the current one.", ..amount_input("amount", "Amount") }, go_input("Review upgrade")] }
+}
+
+/// A question about one stake.
+pub fn stake_form(action: Action, x: StakeRow) -> Screen {
+    let title = match action { .AddToStake => "Add AERO to stake ${x.id}", .ExtendStake => "Extend stake ${x.id}", .Unlock => "Withdraw stake ${x.id}", .Allocate => "Point stake ${x.id} at pools", _ => "Claim fees of stake ${x.id}" }
+    let inputs: Vec<Input> = match action { .AddToStake => [amount_input("amount", "Amount"), go_input("Review")], .ExtendStake => [time_input(), go_input("Review")], _ => [go_input("Try again")] }
+    Screen { route: .Form, action, title, stake: .Some(x.clone()), inputs }
 }
 
 pub fn stock_form(action: Action, s: Stock) -> Screen {
@@ -245,7 +264,7 @@ pub fn Screen.counting_side(s: Screen) -> u64 { s.only_side() ?? s.lead }
 /// The token an amount row is in.
 pub fn App.token_of(a: App, s: Screen, name: str) -> str {
     match name {
-        "amount" => match s.action { .Swap => s.text_of("from"), .Lock => a.vote_token(), .StockSell => { let t: Option<Stock> = try { resolve_stock(s.name)? }; if t is .Some(x) { own_id(x.address) } else { "" } }, _ => usual_stable(a.chain) }
+        "amount" => match s.action { .Swap => s.text_of("from"), .Lock | .AddToStake => a.aero_token(), .Upgrade => OLD_AERO.clone(), .StockSell => { let t: Option<Stock> = try { resolve_stock(s.name)? }; if t is .Some(x) { own_id(x.address) } else { "" } }, _ => usual_stable(a.chain) }
         "cash" => usual_stable(a.chain)
         "amount0" | "amount1" => {
             let first = name == "amount0"
@@ -268,8 +287,8 @@ pub fn same_coin(chain: u64, a: str, b: str) -> bool {
     x == y
 }
 
-/// AERO, VELO, or nothing where there are no votes.
-pub fn App.vote_token(a: App) -> str { if raw_chain(a.chain) is .Some(r) { own_id(r.token) } else { "" } }
+/// The AERO of this network.
+pub fn App.aero_token(a: App) -> str { if raw_chain(a.chain) is .Some(r) { own_id(r.token) } else { "" } }
 
 // Checking
 
@@ -304,7 +323,7 @@ pub fn App.check(mut a: App) -> bool {
                 if x.name == "share" { let n = js_number(text); if text.is_empty() || !(n > 0.0) || n > 100.0 || percent_fraction(text) == "0" { problem = "Enter a percentage up to 100" } }
                 // Without a pool to measure on, the worker decides.
                 if x.name == "range" && s.range_pool().is_some() && s.range_ask().is_some() && s.ticks().is_none() { problem = "This range is narrower than the pool's price steps" }
-                if x.name == "time" && text.is_empty() { problem = "Choose how long to lock" }
+                if x.name == "time" && text.is_empty() { problem = "Choose how long" }
             }
             _ => {}
         }
@@ -334,11 +353,17 @@ pub fn Screen.request(s: Screen, chain: u64) -> Params {
                 let _ = p.entries.remove(if s.lead == 0 { "amount1" } else { "amount0" })
             }
         }
-        .Lock => { p.set("use_decimals", .Flag(true)); p.set("lock_duration_seconds", .Num(js_number(s.text_of("time")))) }
+        .Lock | .AddToStake | .ExtendStake | .Upgrade => {
+            if s.input("amount").is_some() { p.set("use_decimals", .Flag(true)) }
+            let time = s.text_of("time")
+            if time == "permanent" { p.set("permanent", .Flag(true)) } else if !time.is_empty() { p.set("weeks", .Num(js_number(time))) }
+        }
+        .Allocate => p.set("pools", .Text(s.name.clone()))
         .StockBuy | .StockSell => p.set("stock", .Text(s.name.clone()))
         .IndexRebalance => { p.set("allocations", .Text(s.name.clone())); if !p.has("cash") { p.set("cash", .Text("0")) } }
         _ => {}
     }
+    if s.stake is .Some(x) { p.set("stake", .Text(x.id.clone())) }
     if s.position is .Some(x) {
         p.set("pool", .Text(x.pool.lp.clone()))
         p.set("position", .Text(x.id.clone()))
@@ -363,7 +388,7 @@ pub fn App.submit(mut a: App) {
     let job: Job = if s.action is .Deposit && s.input("type").is_none() {
         let .Some(pool) = s.pool else { return }
         let lead = s.counting_side()
-        Job.Deposit { lp: pool.lp.clone(), lead, amount: s.text_of(if lead == 0 { "amount0" } else { "amount1" }), range: s.range_ask(), slippage: s.slippage() ?? 0.01, native: s.text_of("native") == "yes" }
+        Job.Deposit { lp: pool.lp.clone(), lead, amount: s.text_of(if lead == 0 { "amount0" } else { "amount1" }), range: s.range_ask(), slippage: s.slippage() ?? 0.01, native: s.text_of("native") == "yes", stake: s.text_of("earn") == "stake" }
     } else if s.action is .Deposit {
         Job.NewPool(NewPool { first: s.text_of("token0"), second: s.text_of("token1"), amount0: s.text_of("amount0"), amount1: s.text_of("amount1"), lead: s.counting_side(),
             kind: s.new_kind(), price: js_number(s.text_of("initial")), range: s.range_ask(), slippage: s.slippage() ?? 0.01 })
@@ -433,8 +458,8 @@ pub fn App.finish(mut a: App) {
     }
     a.screens[at].stage = .Edit
     a.pop()
-    // The position it was about has changed.
-    if a.screens[a.top()].route is .Position { a.pop() }
+    // The position or stake it was about has changed.
+    while a.screens[a.top()].route is .Position | .Stake | .Direct { a.pop() }
     a.enter()
 }
 

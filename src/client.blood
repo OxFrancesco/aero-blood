@@ -545,6 +545,8 @@ pub fn Client.read_pools(mut c: Client, list: [SwapPool]) -> Vec<Pool> needs { R
         let whole_band = if cl { band_value(supply, sqrt_ratio, tick, yield_band(p.kind), token0.decimals, token1.decimals, p0, p1) } else { tvl }
         let yearly = if weekly is .Some(w) { w.in_stable / 604_800.0 * YEAR_SECONDS } else { 0.0 }
         let total_fees = fee0.in_stable + fee1.in_stable
+        let staker_fees = if active && !supply.is_zero() { total_fees * std.num.min(1.0, u256_to_f64(staked) / u256_to_f64(supply)) } else { 0.0 }
+        let directed = units_to_f64(power, 18) * (if weekly is .Some(w) { w.price } else { 0.0 })
         let symbol = pool_symbol(token0, token1, p.kind)
         out.push(Pool {
             chain_id: s.chain_id, chain_name: s.chain_name.clone(), lp: p.lp, factory: p.factory, symbol, kind: p.kind, tick, sqrt_ratio,
@@ -552,6 +554,7 @@ pub fn Client.read_pools(mut c: Client, list: [SwapPool]) -> Vec<Pool> needs { R
             token0_fees: .Some(fee0), token1_fees: .Some(fee1), pool_fee: fee, gauge, gauge_alive: active, gauge_total_supply: staked,
             allocated: units_to_f64(power, 18), emissions_rate: rate, emissions_token: paid, weekly_emissions: weekly, nfpm: if cl { s.nfpm } else { ADDRESS_ZERO }, tvl, total_fees,
             volume: volume0.in_stable + volume1.in_stable,
+            staker_fees, staker_apr: if directed > 1.0 { staker_fees * 365.0 / directed * 100.0 } else { 0.0 },
             apr: if active && earning > 1.0 { yearly / earning * 100.0 } else { 0.0 },
             fee_apr: if whole_band > 1.0 { total_fees * 365.0 / whole_band * 100.0 } else { 0.0 },
         })

@@ -24,7 +24,11 @@ pub struct PoolInfo {
     pub usd1: f64 = 0.0
     /// The gauge still pays rewards.
     pub gauge: bool = false
+    /// Yearly returns in percent: AERO for staked liquidity, trading fees for the rest.
     pub apr: f64 = 0.0
+    pub fee_apr: f64 = 0.0
+    /// Dollars of the last day.
+    pub volume: f64 = 0.0
     /// Which token is the chain's wrapped currency: 0, 1, or 2 for neither.
     pub wrapped: u64 = 2
     /// Both tokens are listed and both sides hold real value, so the TVL can be believed.
@@ -127,7 +131,7 @@ pub fn pool_info(p: Pool, s: ChainSettings) -> PoolInfo {
     PoolInfo {
         lp: p.lp.text(), t0: p.token0.symbol.clone(), t1: p.token1.symbol.clone(), a0: p.token0.id_text(), a1: p.token1.id_text(),
         d0: p.token0.decimals, d1: p.token1.decimals, kind: p.kind, fee: u256_to_f64(p.pool_fee) / 10_000.0,
-        tvl: p.tvl, price, r0, r1, usd0, usd1, gauge: p.gauge_alive, apr: p.apr,
+        tvl: p.tvl, price, r0, r1, usd0, usd1, gauge: p.gauge_alive, apr: p.apr, fee_apr: p.fee_apr, volume: p.volume,
         wrapped: if p.token0.address == s.wrapped_native { 0 } else if p.token1.address == s.wrapped_native { 1 } else { 2 },
         sound: believable(p),
     }
@@ -166,7 +170,7 @@ pub struct PositionInfo {
     /// Tokens in the pool, staked or not.
     pub amount0: f64 = 0.0
     pub amount1: f64 = 0.0
-    /// The part that isn't staked, which is what can be withdrawn.
+    /// What a withdrawal takes: the part that isn't staked, or all of it when everything is.
     pub loose0: f64 = 0.0
     pub loose1: f64 = 0.0
     pub loose: bool = false
@@ -180,8 +184,6 @@ pub struct PositionInfo {
     pub reward_usd: f64 = 0.0
     pub fees0: f64 = 0.0
     pub fees1: f64 = 0.0
-    /// Another contract manages it.
-    pub managed: bool = false
 }
 
 pub fn PositionInfo.value(p: PositionInfo) -> f64 { p.amount0 * p.pool.usd0 + p.amount1 * p.pool.usd1 }
@@ -196,10 +198,10 @@ pub fn position_info(p: Position, s: ChainSettings) -> PositionInfo {
     PositionInfo {
         id: dec(p.id), pool: pool_info(p.pool, s),
         amount0: units_to_f64(p.amount0, d0) + units_to_f64(p.staked0, d0), amount1: units_to_f64(p.amount1, d1) + units_to_f64(p.staked1, d1),
-        loose0: units_to_f64(p.amount0, d0), loose1: units_to_f64(p.amount1, d1), loose: !p.liquidity.is_zero(), staked: !p.staked.is_zero(), in_range: !p.pool.is_cl() || p.is_in_range(),
+        loose0: units_to_f64(if p.liquidity.is_zero() { p.staked0 } else { p.amount0 }, d0), loose1: units_to_f64(if p.liquidity.is_zero() { p.staked1 } else { p.amount1 }, d1), loose: !p.liquidity.is_zero(), staked: !p.staked.is_zero(), in_range: !p.pool.is_cl() || p.is_in_range(),
         lower: if whole_range { 0.0 } else { tick_to_price(p.tick_lower, d0, d1) }, upper: if whole_range { 0.0 } else { tick_to_price(p.tick_upper, d0, d1) },
         rewards: units_to_f64(p.emissions_earned, 18), reward_symbol: if p.pool.emissions_token is .Some(t) { t.symbol.clone() } else { "" }, reward_usd: units_to_f64(p.emissions_earned, 18) * stored_price(p.pool.weekly_emissions),
-        fees0: units_to_f64(p.unstaked_earned0, d0), fees1: units_to_f64(p.unstaked_earned1, d1), managed: false,
+        fees0: units_to_f64(p.unstaked_earned0, d0), fees1: units_to_f64(p.unstaked_earned1, d1),
     }
 }
 

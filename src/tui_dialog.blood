@@ -80,9 +80,8 @@ pub fn Dialog.refilter(mut d: Dialog) {
 pub fn App.open_chains(mut a: App) {
     if a.busy { return }
     let items: Vec<Item> = []
-    // Aerodrome and Velodrome's main homes come first.
-    let order: Vec<u64> = [8453, 10]
-    for id in SUPPORTED_CHAIN_IDS { if id != 8453 && id != 10 { order.push(id) } }
+    // Base comes first, then the networks by how much they hold.
+    let order: Vec<u64> = [8453, 1, 42161, 4663, 10, 57073, 5042]
     for id in order { items.push(Item { label: chain_title(id), hint: if id == a.chain { "current" } else { "" }, value: "$id", search: "$id" }) }
     a.open(Dialog { kind: .Select, title: "Network", purpose: .Chain, items })
 }
@@ -91,7 +90,7 @@ pub fn App.open_chains(mut a: App) {
 pub fn App.commands(a: App) -> Vec<Item> {
     let out: Vec<Item> = []
     for x in all_commands() {
-        if x.value == "lock" && a.vote_token().is_empty() || x.value == "indices" && a.chain != 8453 { continue }
+        if (x.value == "lock" || x.value == "upgrade" || x.value == "indices") && a.chain != 8453 { continue }
         out.push(x.clone())
     }
     out
@@ -100,7 +99,7 @@ pub fn App.commands(a: App) -> Vec<Item> {
 priv fn all_commands() -> Vec<Item> {
     [Item { label: "Swap tokens", value: "swap" }, Item { label: "Browse pools", detail: "and add liquidity", value: "pools" }, Item { label: "Create a pool", value: "new_pool" },
         Item { label: "Your positions", detail: "withdraw, stake, claim", value: "positions" }, Item { label: "Stocks", value: "stocks" }, Item { label: "Stock indices", detail: "baskets with target weights", value: "indices" },
-        Item { label: "Votes", detail: "fees and incentives of each pool", value: "votes" }, Item { label: "Lock tokens for votes", value: "lock" }, Item { label: "Analytics", value: "analytics" },
+        Item { label: "Your staked AERO", detail: "point it at pools, claim fees", value: "stake" }, Item { label: "Stake AERO", value: "lock" }, Item { label: "Upgrade old AERO", detail: "from before October 2026", value: "upgrade" }, Item { label: "Analytics", value: "analytics" },
         Item { label: "Wallet", detail: "connect, balances", value: "wallet" }, Item { label: "Switch network", value: "chain" }, Item { label: "Help", detail: "every key", value: "help" }, Item { label: "Quit", value: "quit" }]
 }
 
@@ -108,7 +107,7 @@ pub fn App.open_commands(mut a: App) { a.open(Dialog { kind: .Select, title: "Go
 
 // The token picker
 
-const USUAL_TOKENS: [str; 10] = ["USDC", "WETH", "AERO", "VELO", "cbBTC", "USDT", "USD₮0", "EURC", "DAI", "WBTC"]
+const USUAL_TOKENS: [str; 10] = ["USDC", "WETH", "AERO", "SPCX", "cbBTC", "USDT", "USD₮0", "EURC", "DAI", "WBTC"]
 
 /// Tokens to choose from: what the wallet holds, then the usual ones, then the rest.
 pub fn App.token_items(a: App) -> Vec<Item> {

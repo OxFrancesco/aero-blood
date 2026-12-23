@@ -63,21 +63,21 @@ pub struct Feed<T> {
 }
 
 @derive(Copy, Eq)
-pub enum Route { Form, Pools, Pool, Positions, Position, Stocks, Indices, Editor, Votes, History, Analytics, Wallet }
+pub enum Route { Form, Pools, Pool, Positions, Position, Stocks, Indices, Editor, Stakes, Stake, Direct, History, Analytics, Wallet }
 
 @derive(Copy, Eq)
 pub enum Stage { Edit, Running, Result, Plan, Sending, Sent }
 
-pub const TABS: [str; 7] = ["Swap", "Pools", "Positions", "Stocks", "Votes", "Analytics", "Wallet"]
+pub const TABS: [str; 7] = ["Swap", "Pools", "Positions", "Stocks", "Stake", "Analytics", "Wallet"]
 pub const T_SWAP: u64 = 0
 pub const T_POOLS: u64 = 1
 pub const T_STOCKS: u64 = 3
-pub const T_VOTES: u64 = 4
+pub const T_STAKE: u64 = 4
 pub const T_WALLET: u64 = 6
 
-pub const CHARTS: [str; 5] = ["Health", "Votes", "Pools", "Token", "Rivals"]
+pub const CHARTS: [str; 5] = ["Health", "Rewards", "Pools", "AERO", "Rivals"]
 pub const POOL_TYPES: [str; 4] = ["All", "Concentrated", "Volatile", "Stable"]
-pub const POOL_SORTS: [str; 4] = ["TVL", "Rewards", "Fee", "Name"]
+pub const POOL_SORTS: [str; 5] = ["TVL", "volume", "AERO return", "fee return", "name"]
 
 /// One page. Every tab has a stack of them; the last one with a tab's number is on top.
 pub struct Screen {
@@ -103,7 +103,10 @@ pub struct Screen {
     pub held: bool = false
     pub pool: Option<PoolInfo> = .None
     pub position: Option<PositionInfo> = .None
-    pub history: Option<Vec<EpochPoint>> = .None
+    pub stake: Option<StakeRow> = .None
+    /// The pools a stake can point at, in the order `weights` has.
+    pub paid: Vec<PaidPool> = []
+    pub history: Option<Vec<DayRow>> = .None
     // Forms
     pub action: Action = .Swap
     pub title: str = ""
@@ -191,7 +194,8 @@ pub struct App {
     // Data of the current chain and wallet
     pub pools: Feed<PoolInfo> = Feed<PoolInfo> {}
     pub positions: Feed<PositionInfo> = Feed<PositionInfo> {}
-    pub epochs: Feed<EpochRow> = Feed<EpochRow> {}
+    pub paid: Feed<PaidPool> = Feed<PaidPool> {}
+    pub stakes: Feed<StakeRow> = Feed<StakeRow> {}
     pub stocks: Feed<StockRow> = Feed<StockRow> {}
     pub holdings: Feed<HeldInfo> = Feed<HeldInfo> {}
     pub tokens: Vec<Token> = []
@@ -218,7 +222,7 @@ pub struct App {
 
 pub fn root_screens(chain: u64) -> Vec<Screen> {
     [swap_form(chain), Screen { route: .Pools, tab: 1 }, Screen { route: .Positions, tab: 2 }, Screen { route: .Stocks, tab: 3 },
-        Screen { route: .Votes, tab: 4 }, Screen { route: .Analytics, tab: 5 }, Screen { route: .Wallet, tab: 6 }]
+        Screen { route: .Stakes, tab: 4 }, Screen { route: .Analytics, tab: 5 }, Screen { route: .Wallet, tab: 6 }]
 }
 
 /// The position of the page that shows.
@@ -262,7 +266,7 @@ pub fn App.to_clipboard(mut a: App, text: str, what: str) {
 pub fn App.ask(mut a: App, worker: u64, urgent: bool, move job: Job) -> u64 {
     a.last_task += 1
     let name = match job {
-        .Load { list: .Pools, .. } => "pools", .Load { list: .Positions, .. } => "positions", .Load { list: .Epochs, .. } => "epochs", .Load { list: .Stocks, .. } => "stocks", .Load { list: .Holdings, .. } => "holdings"
+        .Load { list: .Pools, .. } => "pools", .Load { list: .Positions, .. } => "positions", .Load { list: .Paid, .. } => "paid", .Load { list: .Stakes, .. } => "stakes", .Load { list: .Stocks, .. } => "stocks", .Load { list: .Holdings, .. } => "holdings"
         .Onchain { .. } => "onchain", .Llama { .. } => "llama", .Dune { .. } => "dune", .Tokens { saved: false } => "tokens", .Seal { .. } => "seal", _ => ""
     }
     if !name.is_empty() { a.sent.push((a.last_task, name)) }
@@ -297,15 +301,15 @@ pub fn App.dispatch(mut a: App) -> Vec<(u64, Task)> {
 }
 
 pub fn App.busy_list(a: App, l: List) -> bool {
-    match l { .Pools => a.pools.busy, .Positions => a.positions.busy, .Epochs => a.epochs.busy, .Stocks => a.stocks.busy, .Holdings => a.holdings.busy }
+    match l { .Pools => a.pools.busy, .Positions => a.positions.busy, .Paid => a.paid.busy, .Stakes => a.stakes.busy, .Stocks => a.stocks.busy, .Holdings => a.holdings.busy }
 }
 
 pub fn App.set_busy(mut a: App, l: List, on: bool) {
-    match l { .Pools => { a.pools.busy = on }, .Positions => { a.positions.busy = on }, .Epochs => { a.epochs.busy = on }, .Stocks => { a.stocks.busy = on }, .Holdings => { a.holdings.busy = on } }
+    match l { .Pools => { a.pools.busy = on }, .Positions => { a.positions.busy = on }, .Paid => { a.paid.busy = on }, .Stakes => { a.stakes.busy = on }, .Stocks => { a.stocks.busy = on }, .Holdings => { a.holdings.busy = on } }
 }
 
 pub fn App.list_age(a: App, l: List) -> Option<u64> {
-    let live = match l { .Pools => a.pools.live_ms, .Positions => a.positions.live_ms, .Epochs => a.epochs.live_ms, .Stocks => a.stocks.live_ms, .Holdings => a.holdings.live_ms }
+    let live = match l { .Pools => a.pools.live_ms, .Positions => a.positions.live_ms, .Paid => a.paid.live_ms, .Stakes => a.stakes.live_ms, .Stocks => a.stocks.live_ms, .Holdings => a.holdings.live_ms }
     if live == 0 { .None } else { .Some(a.now - std.num.min(live, a.now)) }
 }
 
@@ -313,8 +317,9 @@ pub fn App.list_age(a: App, l: List) -> Option<u64> {
 pub fn App.want(mut a: App, l: List, urgent: bool, forced: bool) {
     let outdated = a.outdated.contains(l)
     let fresh = forced || outdated
-    if l is .Positions | .Holdings && a.wallet.is_none() { return }
-    if l is .Stocks && a.chain != 8453 { return }
+    if l is .Positions | .Holdings | .Stakes && a.wallet.is_none() { return }
+    // Stocks trade on Base, and AERO is staked there.
+    if l is .Stocks | .Paid | .Stakes && a.chain != 8453 { return }
     if a.busy_list(l) {
         // It may be waiting behind work done in advance.
         for i in 0..a.queue.len() {
@@ -374,7 +379,8 @@ pub fn App.reset_data(mut a: App) {
     a.sent = sent
     a.pools = Feed<PoolInfo> {}
     a.positions = Feed<PositionInfo> {}
-    a.epochs = Feed<EpochRow> {}
+    a.paid = Feed<PaidPool> {}
+    a.stakes = Feed<StakeRow> {}
     a.stocks = Feed<StockRow> {}
     a.holdings = Feed<HeldInfo> {}
     a.tokens.clear()
@@ -444,7 +450,7 @@ pub fn App.refresh_wallet(mut a: App) -> bool needs { std.sys.Env, std.sys.Fs } 
     a.release_forms()
     a.want(.Holdings, true, false)
     a.want(.Positions, false, false)
-    if a.screens[a.top()].route is .Positions | .Stocks { a.enter() }
+    if a.screens[a.top()].route is .Positions | .Stocks | .Stakes { a.enter() }
     true
 }
 
@@ -454,7 +460,7 @@ priv fn App.release_forms(mut a: App) {
     for s in a.screens {
         if s.stage is .Sending | .Sent || s.route is .History { kept.push(s.clone()); continue }
         // The other wallet's positions, and the forms opened from them.
-        if s.position.is_some() { if s.task > 0 { a.stopped.push(s.task) }; continue }
+        if s.position.is_some() || s.stake.is_some() { if s.task > 0 { a.stopped.push(s.task) }; continue }
         let x = s.clone()
         if x.route is .Form && x.stage is .Running | .Plan | .Result {
             if x.task > 0 { a.stopped.push(x.task) }
@@ -540,7 +546,7 @@ pub fn App.enter(mut a: App) {
     match a.screens[at].route {
         .Pools => a.want(.Pools, true, false)
         .Positions => a.want(.Positions, true, false)
-        .Votes => a.want(.Epochs, true, false)
+        .Stakes => { a.want(.Stakes, true, false); a.want(.Paid, true, false) }
         .Stocks => a.want(.Stocks, true, false)
         .Analytics => a.want_analytics(false)
         .Wallet | .Form => a.want(.Holdings, true, false)
@@ -558,9 +564,10 @@ pub fn App.load_indices(mut a: App) needs { std.sys.Env, std.sys.Fs } {
 pub fn App.go(mut a: App, name: str) needs { std.sys.Env, std.sys.Fs } {
     for i in 0..TABS.len { if std.text.lower(TABS[i]) == name { a.bar = false; a.show_tab(i); return } }
     match name {
-        // Stocks, their indices and votes don't exist on every network. Their tabs say so.
+        // Stocks, their indices and staked AERO are only on Base. Their tabs say so.
         "indices" => { a.bar = false; a.show_tab(T_STOCKS); if a.chain != 8453 { return }; a.load_indices(); a.push(Screen { route: .Indices, title: "Indices" }) }
-        "lock" => { a.bar = false; a.show_tab(T_VOTES); if !a.vote_token().is_empty() { a.push(lock_form()) } }
+        "lock" => { a.bar = false; a.show_tab(T_STAKE); if a.chain == 8453 { a.push(lock_form()) } }
+        "upgrade" => { a.bar = false; a.show_tab(T_STAKE); if a.chain == 8453 { a.push(upgrade_form()) } }
         "new_pool" => { a.show_tab(T_POOLS); a.create_pool() }
         "chain" => a.open_chains()
         "help" => { a.help = true }
@@ -584,6 +591,9 @@ pub fn App.ask_quit(mut a: App) {
 /// Works out which rows of the open page pass its filter.
 pub fn App.refilter(mut a: App) { a.refilter_at(a.top()) }
 
+/// Where the pools start in the rows of the Stake tab.
+pub const POOL_ROWS: u64 = 1_000_000
+
 /// How well text fits a query. Any plain match counts the same, so the list keeps its own order.
 priv fn row_score(query: str, text: str) -> Option<u64> {
     if query.trim().is_empty() { return .Some(0) }
@@ -603,12 +613,18 @@ pub fn App.refilter_at(mut a: App, at: u64) {
                 if row_score(query, "${p.t0} ${p.t1} ${p.t0}/${p.t1} ${p.lp}") is .Some(s) { hits.push((s, i)) }
             }
             let sort = a.screens[at].sort
-            if sort == 1 { hits.sort_by { x, y => descending(a.pools.items[x.1].apr, a.pools.items[y.1].apr) } }
-            if sort == 2 { hits.sort_by { x, y => descending(a.pools.items[x.1].fee, a.pools.items[y.1].fee) } }
-            if sort == 3 { hits.sort_by { x, y => std.text.lower(a.pools.items[x.1].pair()).cmp(std.text.lower(a.pools.items[y.1].pair())) } }
+            if sort == 1 { hits.sort_by { x, y => descending(a.pools.items[x.1].volume, a.pools.items[y.1].volume) } }
+            if sort == 2 { hits.sort_by { x, y => descending(a.pools.items[x.1].apr, a.pools.items[y.1].apr) } }
+            if sort == 3 { hits.sort_by { x, y => descending(a.pools.items[x.1].fee_apr, a.pools.items[y.1].fee_apr) } }
+            if sort == 4 { hits.sort_by { x, y => std.text.lower(a.pools.items[x.1].pair()).cmp(std.text.lower(a.pools.items[y.1].pair())) } }
         }
         .Positions => { for i in 0..a.positions.items.len() { if row_score(query, "${a.positions.items[i].pool.t0} ${a.positions.items[i].pool.t1} ${a.positions.items[i].id}") is .Some(s) { hits.push((s, i)) } } }
-        .Votes => { for i in 0..a.epochs.items.len() { if row_score(query, "${a.epochs.items[i].symbol} ${a.epochs.items[i].lp}") is .Some(s) { hits.push((s, i)) } } }
+        // Your stakes come first, then the pools, whose numbers start at `POOL_ROWS`.
+        .Stakes => {
+            if query.is_empty() { for i in 0..a.stakes.items.len() { hits.push((0, i)) } }
+            for i in 0..a.paid.items.len() { if row_score(query, "${a.paid.items[i].symbol} ${a.paid.items[i].lp}") is .Some(s) { hits.push((s, POOL_ROWS + i)) } }
+        }
+        .Direct => { for i in 0..a.screens[at].paid.len() { if row_score(query, "${a.screens[at].paid[i].symbol} ${a.screens[at].paid[i].lp}") is .Some(s) { hits.push((s, i)) } } }
         .Stocks => {
             let all = stock_catalog()
             for i in 0..all.len() {
@@ -714,7 +730,11 @@ pub fn App.open_row(mut a: App) needs { std.sys.Env, std.sys.Fs } {
     match a.screens[at].route {
         .Pools => a.open_pool(a.pools.items[i].clone())
         .Positions => { let p = a.positions.items[i].clone(); a.push(Screen { route: .Position, title: p.pool.pair(), pool: .Some(p.pool.clone()), position: .Some(p) }) }
-        .Votes => a.open_history(a.epochs.items[i].lp.clone(), short_pool(a.epochs.items[i].symbol))
+        .Stakes => {
+            if i >= POOL_ROWS { a.open_paid(a.paid.items[i - POOL_ROWS].clone()); return }
+            let x = a.stakes.items[i].clone()
+            a.push(Screen { route: .Stake, title: "Stake ${x.id}", stake: .Some(x) })
+        }
         .Stocks => {
             let s = stock_catalog()[i].clone()
             let items: Vec<Item> = [Item { label: "Buy with USDC", value: "buy" }, Item { label: "Sell for USDC", value: "sell" }, Item { label: "Copy address", value: "copy" }]
@@ -730,8 +750,112 @@ pub fn App.open_pool(mut a: App, p: PoolInfo) needs { std.sys.Env, std.sys.Fs } 
     a.screens[at].task = a.ask(0, true, .PoolNow(p.lp.clone()))
 }
 
+/// A pool from the Stake tab. Its details follow from the chain when the pool list isn't there yet.
+priv fn App.open_paid(mut a: App, x: PaidPool) needs { std.sys.Env, std.sys.Fs } {
+    for p in a.pools.items { if p.lp == x.lp { a.open_pool(p.clone()); return } }
+    let names = short_pool(x.symbol).split("/")
+    a.open_pool(PoolInfo { lp: x.lp.clone(), t0: names[0].clone(), t1: if names.len() > 1 { names[1].clone() } else { "" }, gauge: true, apr: x.apr })
+}
+
+/// Opens the page that points a stake at pools, with today's choice filled in.
+pub fn App.direct(mut a: App, x: StakeRow) needs { std.sys.Env, std.sys.Fs } {
+    let list = [p.clone() for p in a.paid.items]
+    if list.is_empty() { a.toast(.Info, "The pools are still loading", "Try again in a moment"); a.want(.Paid, true, false); return }
+    // Pools it points at already come first.
+    let weights: Vec<Option<u64>> = []
+    let first: Vec<PaidPool> = []
+    for p in list { for m in x.aims { if m.lp == p.lp { first.push(p.clone()); weights.push(.Some(js_round(m.share * 10_000.0).to_u64())) } } }
+    for p in list { if (for m in x.aims { if m.lp == p.lp { break false } } else { true }) { first.push(p.clone()); weights.push(.None) } }
+    a.push(Screen { route: .Direct, title: "Point stake ${x.id} at pools", stake: .Some(x.clone()), paid: first, weights })
+}
+
+/// Keys of the page that points a stake at pools.
+pub fn App.press_direct(mut a: App, k: Press) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let at = a.top()
+    let n = a.screens[at].shown.len()
+    let i = a.screens[at].cursor
+    let searching = a.screens[at].searching
+    match k {
+        .Up => { if i == 0 { a.bar = true } else { a.screens[at].cursor = i - 1 }; return true }
+        .Down => { a.screens[at].cursor = moved(i, n, 1); return true }
+        .PageUp => { a.screens[at].cursor = moved(i, n, -10); return true }
+        .PageDown => { a.screens[at].cursor = moved(i, n, 10); return true }
+        .Escape => {
+            if !searching && a.screens[at].filter.text.is_empty() { return false }
+            a.screens[at].searching = false
+            a.screens[at].filter = Field {}
+            a.refilter()
+            return true
+        }
+        .Enter => {
+            // The first Enter ends the search, so nothing is sent off by surprise.
+            if searching { a.screens[at].searching = false; return true }
+            a.review_direct()
+            return true
+        }
+        _ => {}
+    }
+    if searching && !(k is .Char(" ")) {
+        if a.screens[at].filter.press(k) { a.screens[at].cursor = 0; a.refilter(); return true }
+        return false
+    }
+    if k is .Char("/") { a.screens[at].searching = true; return true }
+    if n == 0 { return false }
+    a.screens[at].error = ""
+    let w = a.screens[at].shown[i]
+    let current = a.screens[at].weights[w] ?? 0
+    match k {
+        // Choosing pools splits the stake evenly. A share typed by hand changes that.
+        .Char(" ") => {
+            a.screens[at].weights[w] = if a.screens[at].weights[w].is_some() { .None } else { .Some(0) }
+            a.split_evenly(at)
+        }
+        .Char("e") => a.split_evenly(at)
+        .Left => { if current > 0 { a.screens[at].weights[w] = .Some(current - std.num.min(current, 100)) } }
+        .Right => { a.screens[at].weights[w] = .Some(std.num.min(current + 100, 10_000)) }
+        .Char("f") => { let others = a.screens[at].allocated() - current; a.screens[at].weights[w] = .Some(if others < 10_000 { 10_000 - others } else { 0 }) }
+        .Char(c) => {
+            if c.len() != 1 || c.byte(0) < '0' || c.byte(0) > '9' { return false }
+            a.open(Dialog { kind: .Prompt, title: "Share", message: "Percent of the stake for ${short_pool(a.screens[at].paid[w].symbol)}", purpose: .Weight(w), field: Field.of(c) })
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn App.split_evenly(mut a: App, at: u64) {
+    let chosen: Vec<u64> = []
+    for x in 0..a.screens[at].weights.len() { if a.screens[at].weights[x].is_some() { chosen.push(x) } }
+    for x in 0..chosen.len() { a.screens[at].weights[chosen[x]] = .Some(10_000 / chosen.len() + (if x < 10_000 % chosen.len() { 1 } else { 0 })) }
+}
+
+priv fn App.review_direct(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    let at = a.top()
+    let .Some(x) = a.screens[at].stake else { return }
+    let parts: Vec<str> = []
+    for i in 0..a.screens[at].weights.len() { let w = a.screens[at].weights[i] ?? 0; if w > 0 { parts.push("${a.screens[at].paid[i].lp}=${js_num(w.to_f64() / 100.0)}") } }
+    if parts.is_empty() { a.screens[at].error = "Choose a pool with space first"; return }
+    if a.screens[at].allocated() != 10_000 { a.screens[at].error = "The shares have to add up to 100%"; return }
+    a.push(Screen { name: join(parts, ","), ..stake_form(.Allocate, x) })
+    a.submit()
+}
+
+/// Keys of the Stake tab.
+pub fn App.press_stakes(mut a: App, k: Press) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if a.chain != 8453 { if k is .Enter { a.set_chain(8453); return true }; return false }
+    if k is .Char("r") | .Ctrl('r') && !a.screens[a.top()].searching { a.want(.Stakes, true, true) }
+    if a.press_list(k, .Paid) { return true }
+    match k {
+        .Char("l") => a.push(lock_form())
+        .Char("u") => a.push(upgrade_form())
+        .Char("w") => { if a.wallet.is_some() { return false }; a.ask_wallet() }
+        _ => return false
+    }
+    true
+}
+
 pub fn App.open_history(mut a: App, lp: str, title: str) needs { std.sys.Env, std.sys.Fs } {
-    a.push(Screen { route: .History, title: "$title epochs", pool: .Some(PoolInfo { lp: lp.clone(), t0: "", t1: "" }) })
+    a.push(Screen { route: .History, title: "$title, day by day", pool: .Some(PoolInfo { lp: lp.clone(), t0: "", t1: "" }) })
     let at = a.top()
     a.screens[at].stage = .Running
     a.screens[at].task = a.ask(0, true, .History(lp.clone()))
@@ -765,17 +889,27 @@ pub fn App.swap_pool(mut a: App, p: PoolInfo) {
 pub fn App.actions(a: App) -> Vec<Item> {
     let s: view Screen = a.screens[a.top()]
     match s.route {
-        .Pool => [Item { label: "Add liquidity", value: "deposit" }, Item { label: "Swap these tokens", value: "swap" }, Item { label: "Epoch history", value: "history" }, Item { label: "Copy pool address", value: "copy" }]
+        .Pool => [Item { label: "Add liquidity", value: "deposit" }, Item { label: "Swap these tokens", value: "swap" }, Item { label: "Volume and fees", detail: "day by day", value: "history" }, Item { label: "Copy pool address", value: "copy" }]
         .Position => {
             let out: Vec<Item> = []
             let .Some(p) = s.position else { return out }
-            if p.loose && !p.managed { out.push(Item { label: "Withdraw", value: "withdraw" }) }
-            if p.staked { out.push(Item { label: "Unstake", detail: if p.loose { "" } else { "needed before you withdraw" }, value: "unstake" }) }
+            out.push(Item { label: "Withdraw", detail: if p.loose { "" } else { "unstakes it first" }, value: "withdraw" })
+            if p.staked { out.push(Item { label: "Unstake", detail: "keep it, but earn fees instead of ${p.reward_symbol}", value: "unstake" }) }
             if p.rewards > 0.0 { out.push(Item { label: "Claim rewards", detail: "${plain(p.rewards)} ${p.reward_symbol}", value: "claim_emissions" }) }
-            if (p.fees0 > 0.0 || p.fees1 > 0.0) && !(p.staked && p.pool.is_cl()) && !p.managed { out.push(Item { label: "Claim fees", detail: if p.fees_usd() > 0.0 { dollars(p.fees_usd()) } else { "" }, value: "claim_fees" }) }
-            if p.loose && p.pool.gauge && !p.managed { out.push(Item { label: "Stake", detail: "earn rewards instead of fees", value: "stake" }) }
+            if (p.fees0 > 0.0 || p.fees1 > 0.0) && !(p.staked && p.pool.is_cl()) { out.push(Item { label: "Claim fees", detail: if p.fees_usd() > 0.0 { dollars(p.fees_usd()) } else { "" }, value: "claim_fees" }) }
+            if p.loose && p.pool.gauge { out.push(Item { label: "Stake", detail: "earn AERO, ${apr_text(p.pool.apr)} a year, instead of fees", value: "stake" }) }
             out.push(Item { label: "Add liquidity to this pool", value: "deposit" })
             out.push(Item { label: "Pool details", value: "pool" })
+            out
+        }
+        .Stake => {
+            let out: Vec<Item> = []
+            let .Some(x) = s.stake else { return out }
+            if x.ended { out.push(Item { label: "Withdraw", detail: "${plain(x.amount)} AERO", value: "unlock" }) }
+            else { out.push(Item { label: if x.aims.is_empty() { "Choose pools" } else { "Change pools" }, detail: if x.wait_s > 0 { "possible in ${wait_text(x.wait_s)}" } else { "it earns their fees" }, value: "direct" }) }
+            if x.earned() > 0.0 { out.push(Item { label: "Claim fees", detail: dollars(x.earned()), value: "claim_rewards" }) }
+            if !x.ended { out.push(Item { label: "Add AERO", value: "add_to_stake" }) }
+            if !x.ended && !x.ends.is_empty() { out.push(Item { label: "Extend", detail: "a longer stake has more power", value: "extend_stake" }) }
             out
         }
         .Wallet => a.wallet_menu()
@@ -806,6 +940,12 @@ pub fn App.press_actions(mut a: App, k: Press) -> bool needs { Curve, std.sys.En
 pub fn App.act(mut a: App, name: str) needs { Curve, std.sys.Env, std.sys.Fs, std.sys.Random } {
     let at = a.top()
     if a.screens[at].route is .Wallet { a.wallet_action(name); return }
+    if a.screens[at].stake is .Some(held) {
+        let x = held.clone()
+        if name == "direct" { a.direct(x); return }
+        if Action.parse(name) is .Some(action) { a.push(stake_form(action, x)); if action is .Unlock | .ClaimRewards { a.submit() } }
+        return
+    }
     let .Some(shown) = a.screens[at].pool else { return }
     let pool = shown.clone()
     match name {
@@ -959,21 +1099,21 @@ pub fn App.ranked(a: App) -> Vec<Score> {
     let at = a.top()
     let .Some(o) = a.onchain else { return [] }
     let out: Vec<Score> = []
-    let voting = a.screens[at].chart == 1
-    let lens = if voting { 4 } else { a.screens[at].lens }
-    if !voting && a.screens[at].chart != 2 { return [] }
+    let paying = a.screens[at].chart == 1
+    let lens = if paying { 4 } else { a.screens[at].lens }
+    if !paying && a.screens[at].chart != 2 { return [] }
     for p in o.pools {
-        if voting { if p.rpv() > 0.0 { out.push(p.clone()) } }
+        if paying { if p.per_10k() > 0.0 { out.push(p.clone()) } }
         // Turnover of a tiny or badly priced pool is noise.
-        else if p.sound && p.tvl >= 100_000.0 && (lens != 3 || sane_turnover(p.tvl, p.volume)) && (lens != 4 || p.rpv() > 0.0) { out.push(p.clone()) }
+        else if p.sound && p.tvl >= 100_000.0 && (lens != 3 || sane_turnover(p.tvl, p.volume)) && (lens != 4 || p.per_10k() > 0.0) { out.push(p.clone()) }
     }
     out.sort_by { x, y => descending(lens_value(x, lens), lens_value(y, lens)) }
-    while out.len() > (if voting { 10 } else { 20 }) { let _ = try out.pop() }
+    while out.len() > (if paying { 10 } else { 20 }) { let _ = try out.pop() }
     out
 }
 
 pub fn lens_value(p: Score, lens: u64) -> f64 {
-    match lens { 0 => p.tvl, 1 => p.volume, 2 => p.fees, 3 => p.turnover(), _ => p.rpv() }
+    match lens { 0 => p.tvl, 1 => p.volume, 2 => p.fees, 3 => p.turnover(), _ => p.per_10k() }
 }
 
 pub fn App.press_analytics(mut a: App, k: Press) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -1031,7 +1171,7 @@ pub fn App.press(mut a: App, k: Press) needs { Curve, std.sys.Env, std.sys.Fs, s
     if !a.dialogs.is_empty() { a.press_dialog(k); return }
     let at = a.top()
     if a.busy && a.screens[at].stage is .Sending { return }
-    let onward = k is .PageUp | .PageDown || (k is .Down | .Char("j") && a.screens[at].route is .Pool | .Position | .Wallet)
+    let onward = k is .PageUp | .PageDown || (k is .Down | .Char("j") && a.screens[at].route is .Pool | .Position | .Stake | .Wallet)
     if !onward { a.screens[at].free = false }
     if k is .Ctrl('k') | .Ctrl('p') { a.open_commands(); return }
     if a.bar { a.press_bar(k); return }
@@ -1039,12 +1179,13 @@ pub fn App.press(mut a: App, k: Press) needs { Curve, std.sys.Env, std.sys.Fs, s
         .Form => a.press_form(k)
         .Pools => { if a.press_list(k, .Pools) { true } else { a.press_pools(k) } }
         .Positions => a.press_list(k, .Positions)
-        .Votes => { if a.press_list(k, .Epochs) { true } else if k is .Char("l") && !a.vote_token().is_empty() { a.push(lock_form()); true } else { false } }
+        .Stakes => a.press_stakes(k)
+        .Direct => a.press_direct(k)
         .Stocks => a.press_stocks(k)
         .Indices => a.press_indices(k)
         .Editor => a.press_editor(k)
         .Analytics => a.press_analytics(k)
-        .Pool | .Position => a.press_actions(k)
+        .Pool | .Position | .Stake => a.press_actions(k)
         .Wallet => {
             if a.connecting > 0 && k is .Escape { a.cancel(a.connecting); a.connecting = 0; true }
             else if a.connecting > 0 && k is .Down { a.screens[at].scroll += 1; true }
@@ -1148,7 +1289,7 @@ pub fn App.tap(mut a: App, tap: str) needs { Curve, std.sys.Env, std.sys.Fs, std
             if name != "esc" && name != "enter" { a.screens[at].searching = false }
             a.press(match name { "enter" => .Enter, "esc" => .Escape, "ctrl+k" => .Ctrl('k'), "tab" => .Tab, _ => .Char(name) })
         }
-        "row" => { a.bar = false; a.screens[at].cursor = n; if a.screens[at].route is .Editor { return }; a.press(.Enter) }
+        "row" => { a.bar = false; a.screens[at].cursor = n; if a.screens[at].route is .Editor { return }; if a.screens[at].route is .Direct { a.press(.Char(" ")); return }; a.press(.Enter) }
         "kind" => { a.bar = false; a.screens[at].kind = n; a.screens[at].cursor = 0; a.refilter() }
         "sort" => { a.bar = false; a.screens[at].sort = (a.screens[at].sort + 1) % POOL_SORTS.len; a.screens[at].cursor = 0; a.refilter() }
         "in" => { a.bar = false; a.click_input(n) }
@@ -1168,7 +1309,7 @@ pub fn App.wheel(mut a: App, down: bool) {
         return
     }
     let at = a.top()
-    if a.screens[at].route is .Pools | .Positions | .Votes | .Stocks { a.screens[at].cursor = moved(a.screens[at].cursor, a.screens[at].shown.len(), if down { 3 } else { -3 }); return }
+    if a.screens[at].route is .Pools | .Positions | .Stakes | .Direct | .Stocks { a.screens[at].cursor = moved(a.screens[at].cursor, a.screens[at].shown.len(), if down { 3 } else { -3 }); return }
     a.screens[at].tracking = false
     a.scroll_page(down, 3)
 }
@@ -1251,13 +1392,14 @@ pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
             if form is .Some(i) { a.screens[i].hashes = hashes.clone(); a.screens[i].stage = .Sent; a.screens[i].task = 0 }
             else { a.toast(.Success, "Transactions confirmed", "") }
             // Whatever was read before the broadcast is out of date, also if it's still on its way.
-            for l in [List.Pools, List.Epochs, List.Stocks] { if a.busy_list(l) { a.want(l, false, true) } }
+            for l in [List.Pools, List.Paid, List.Stocks] { if a.busy_list(l) { a.want(l, false, true) } }
             a.pools.live_ms = 0
-            a.epochs.live_ms = 0
+            a.paid.live_ms = 0
             a.stocks.live_ms = 0
-            a.outdated = [.Pools, .Epochs, .Stocks]
+            a.outdated = [.Pools, .Paid, .Stocks]
             a.want(.Holdings, true, true)
             a.want(.Positions, false, true)
+            a.want(.Stakes, false, true)
             return
         }
         .Sealed(_) => {
@@ -1304,13 +1446,14 @@ pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
         _ => {}
     }
     if m.generation != a.generation { return }
-    let of_wallet = m.answer is .Positions(_) | .Stocks(_) | .Holdings(_) || name == "positions" || name == "stocks" || name == "holdings"
+    let of_wallet = m.answer is .Positions(_) | .Stakes(_) | .Stocks(_) | .Holdings(_) || name == "positions" || name == "stakes" || name == "stocks" || name == "holdings"
     // A plan built for another wallet is never shown, whoever still waits for it.
     if (of_wallet || m.answer is .Ran(_)) && m.wallet != a.wallet_text() { return }
     match m.answer {
         .Pools(rows) => { fill_feed<PoolInfo>(mut a.pools, rows.clone(), m.saved_ms, a.now); a.refilter_all() }
         .Positions(rows) => { fill_feed<PositionInfo>(mut a.positions, rows.clone(), m.saved_ms, a.now); a.refilter_all() }
-        .Epochs(rows) => { fill_feed<EpochRow>(mut a.epochs, rows.clone(), m.saved_ms, a.now); a.refilter_all() }
+        .Paid(rows) => { fill_feed<PaidPool>(mut a.paid, rows.clone(), m.saved_ms, a.now); a.refilter_all() }
+        .Stakes(rows) => { fill_feed<StakeRow>(mut a.stakes, rows.clone(), m.saved_ms, a.now); a.refilter_all() }
         .Stocks(rows) => { fill_feed<StockRow>(mut a.stocks, rows.clone(), m.saved_ms, a.now); a.refilter_all() }
         .Holdings(rows) => { fill_feed<HeldInfo>(mut a.holdings, rows.clone(), m.saved_ms, a.now); a.fill_picker() }
         .Tokens(list) => { if m.saved_ms == 0 || a.tokens.is_empty() { a.keep_unlisted(list); a.fill_forms(); a.fill_picker() } }
@@ -1346,7 +1489,7 @@ priv fn App.keep_unlisted(mut a: App, list: [Token]) {
 
 /// Starts the load that waited for this one to finish.
 priv fn App.load_again(mut a: App, name: str) {
-    let l: List = match name { "pools" => .Pools, "positions" => .Positions, "epochs" => .Epochs, "stocks" => .Stocks, "holdings" => .Holdings, _ => { return } }
+    let l: List = match name { "pools" => .Pools, "positions" => .Positions, "paid" => .Paid, "stakes" => .Stakes, "stocks" => .Stocks, "holdings" => .Holdings, _ => { return } }
     for i in 0..a.again.len() { if a.again[i] == l { let _ = try a.again.remove(i); a.want(l, true, true); return } }
 }
 
@@ -1361,7 +1504,8 @@ pub fn App.lost(mut a: App, name: str, message: str) {
     match name {
         "pools" => { a.pools.busy = false; a.pools.error = message.clone() }
         "positions" => { a.positions.busy = false; a.positions.error = message.clone() }
-        "epochs" => { a.epochs.busy = false; a.epochs.error = message.clone() }
+        "paid" => { a.paid.busy = false; a.paid.error = message.clone() }
+        "stakes" => { a.stakes.busy = false; a.stakes.error = message.clone() }
         "stocks" => { a.stocks.busy = false; a.stocks.error = message.clone() }
         "holdings" => { a.holdings.busy = false; a.holdings.error = message.clone() }
         "onchain" => { a.onchain_busy = false; a.onchain_error = message.clone() }

@@ -306,7 +306,7 @@ pub fn guide_text(topic: str) -> str {
             "  robinhood  Robinhood (4663)     ink        Ink (57073)",
             "  arc        Arc (5042)",
             "",
-            "AERO is staked on Base only, and the stake can direct rewards on every network.",
+            "AERO is staked on Base only, and aero points a stake at pools on Base.",
             "",
             "The free public endpoints can be busy. To use your own, set",
             "SUGAR_RPC_URI_<chain id>:",

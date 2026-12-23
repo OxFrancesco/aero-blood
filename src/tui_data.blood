@@ -1,9 +1,21 @@
 namespace aero
 
-// Votes, stocks, saved answers and analytics.
+// Stakes, stocks, saved answers and analytics.
 
-/// A pool that pays AERO. `votes` is the staked AERO pointed at it, `emissions` its AERO a week.
-pub struct EpochRow { pub lp: str, pub symbol: str, pub is_cl: bool, pub votes: f64, pub emissions: f64, pub fees: f64, pub incentives: f64, pub apr: f64 = 0.0 }
+/// A pool that pays AERO. `directed` is the staked AERO pointed at it, `fees` what those stakers got in a day.
+pub struct PaidPool { pub lp: str, pub symbol: str, pub directed: f64, pub weekly: f64, pub apr: f64, pub fees: f64, pub stake_apr: f64 }
+
+/// Where a part of a stake points, with its share from 0 to 1 and the dollars it earned.
+pub struct Aim { pub lp: str, pub symbol: str, pub share: f64, pub earned: f64 }
+
+/// Staked AERO. `ends` is a date, or empty for a permanent stake.
+pub struct StakeRow { pub id: str, pub amount: f64, pub power: f64, pub ends: str, pub ended: bool, pub wait_s: u64, pub aims: Vec<Aim> }
+
+pub fn StakeRow.earned(s: StakeRow) -> f64 { let t = 0.0; for x in s.aims { t += x.earned }; t }
+
+/// One day of a pool.
+pub struct DayRow { pub date: str, pub volume: f64, pub fees: f64, pub swaps: f64 }
+
 pub struct StockRow { pub symbol: str, pub price: Option<f64>, pub balance: Option<f64>, pub error: str }
 
 pub fn descending(a: f64, b: f64) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
@@ -15,14 +27,39 @@ priv fn scaled(text: str, decimals: u64) -> f64 {
     if x.is_finite() { x } else { 0.0 }
 }
 
-pub fn epoch_rows(json: str) -> Vec<EpochRow> fails { std.json.Bad } {
-    let out: Vec<EpochRow> = []
+pub fn paid_pools(json: str) -> Vec<PaidPool> fails { std.json.Bad } {
+    let out: Vec<PaidPool> = []
     let list = std.json.Cursor.new(std.bytes.of_str(json))
     while list.next_elem()? is .Some(x) {
-        out.push(EpochRow {
-            lp: x.str_or("lp", "")?, symbol: x.str_or("symbol", "?")?, is_cl: x.bool_or("is_cl", false)?, votes: x.f64_or("allocated", 0.0)?,
-            emissions: x.opt_f64("weekly_emissions")? ?? 0.0, fees: x.f64_or("fees_24h", 0.0)?, incentives: 0.0, apr: x.f64_or("apr", 0.0)?,
+        out.push(PaidPool {
+            lp: x.str_or("lp", "")?, symbol: x.str_or("symbol", "?")?, directed: x.f64_or("allocated", 0.0)?, weekly: x.opt_f64("weekly_emissions")? ?? 0.0,
+            apr: x.f64_or("apr", 0.0)?, fees: x.f64_or("staker_fees_24h", 0.0)?, stake_apr: x.f64_or("staker_apr", 0.0)?,
         })
+    }
+    out
+}
+
+pub fn stake_rows(json: str) -> Vec<StakeRow> fails { std.json.Bad } {
+    let out: Vec<StakeRow> = []
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(x) {
+        let ends = x.opt_str("ends_at")? ?? ""
+        let row = StakeRow { id: x.str_or("id", "0")?, amount: parse_f64(x.str_or("amount", "0")?), power: parse_f64(x.str_or("power", "0")?), ends: cut(ends, 0, std.num.min(ends.len(), 10)),
+            ended: x.bool_or("ended", false)?, wait_s: x.u64_or("change_in_seconds", 0)?, aims: [] }
+        let aims = x.field("pools")?
+        while aims.next_elem()? is .Some(p) { let lp = p.str_or("lp", "")?; row.aims.push(Aim { symbol: p.str_or("symbol", lp)?, lp, share: p.f64_or("share", 0.0)?, earned: p.f64_or("earned_usd", 0.0)? }) }
+        // Moving or merging a stake leaves an empty NFT behind.
+        if row.amount > 0.0 { out.push(move row) }
+    }
+    out
+}
+
+pub fn day_rows(json: str) -> Vec<DayRow> fails { std.json.Bad } {
+    let out: Vec<DayRow> = []
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(x) {
+        let d = x.str_or("from", "")?
+        out.push(DayRow { date: cut(d, 0, std.num.min(d.len(), 10)), volume: x.f64_or("volume_usd", 0.0)?, fees: x.f64_or("fees_usd", 0.0)?, swaps: x.f64_or("swaps", 0.0)? })
     }
     out
 }
@@ -38,8 +75,7 @@ pub fn stock_rows(json: str) -> Vec<StockRow> fails { std.json.Bad } {
     out
 }
 
-// Snapshots: the last answer of the slow lists, kept on disk so a screen opens with data. The
-// files are shared with the TypeScript TUI.
+// Snapshots: the last answer of the slow lists, kept on disk so a screen opens with data.
 
 const SNAPSHOT_MAX_AGE_MS: u64 = 86_400_000
 
@@ -123,7 +159,7 @@ pub struct Voter { pub name: str, pub rpv: f64, pub votes: f64 }
 @derive(std.Json)
 pub struct Dune { pub weeks: Vec<Week> = [], pub rivals: Vec<Rival> = [], pub voters: Vec<Voter> = [] }
 
-/// A pool's week in dollars. `rpv` is what 10,000 staked AERO pointed at it earn.
+/// A pool's last day in dollars. `fees` are all its fees, `paid` the part that went to stakers.
 @derive(std.Json)
 pub struct Score {
     pub lp: str
@@ -134,49 +170,51 @@ pub struct Score {
     pub tvl: f64
     pub volume: f64
     pub fees: f64
-    pub incentives: f64
-    pub votes: f64
+    pub paid: f64
+    /// Staked AERO that points at it.
+    pub directed: f64
     pub emissions: f64
     /// Whether its TVL can be believed.
     pub sound: bool = true
 }
 
-pub fn Score.revenue(s: Score) -> f64 { s.fees + s.incentives }
 pub fn Score.turnover(s: Score) -> f64 { if s.tvl > 0.0 { s.volume / s.tvl } else { 0.0 } }
-pub fn Score.rpv(s: Score) -> f64 { if s.votes >= RPV_MIN_VOTES { s.revenue() / s.votes * 10_000.0 } else { 0.0 } }
+/// What 10,000 staked AERO pointed at it earned in a day.
+pub fn Score.per_10k(s: Score) -> f64 { if s.directed >= LEAST_DIRECTED { s.paid / s.directed * 10_000.0 } else { 0.0 } }
 
-/// Below this many votes, income per 10,000 votes says nothing about what a new vote would earn.
-pub const RPV_MIN_VOTES: f64 = 10_000.0
+/// With less than this pointed at a pool, its income per 10,000 says nothing about what a new stake would earn.
+pub const LEAST_DIRECTED: f64 = 10_000.0
 
 @derive(std.Json)
-pub struct VeStats { pub locked: f64, pub votes: f64, pub nfts: f64, pub supply: f64, pub price: f64 }
+pub struct VeStats { pub locked: f64, pub power: f64, pub count: f64, pub supply: f64, pub price: f64 }
 
 @derive(std.Json)
 pub struct Onchain {
     pub price: f64 = 0.0
     pub tvl: f64 = 0.0
+    pub volume: f64 = 0.0
     pub fees: f64 = 0.0
-    pub incentives: f64 = 0.0
+    /// The fees that went to stakers.
+    pub paid: f64 = 0.0
+    /// A day of AERO rewards, in dollars.
     pub emissions: f64 = 0.0
-    /// Slipstream, volatile, stable.
+    /// Concentrated, volatile, stable.
     pub by_type: Vec<f64> = []
     /// In the order of `LANES`.
     pub by_lane: Vec<f64> = []
-    /// All, Slipstream, basic.
+    /// All, concentrated, basic.
     pub turnover: Vec<f64> = []
     /// Pools with at least $100k, and every pool that leads a table.
     pub pools: Vec<Score> = []
-    pub most_voted: Vec<str> = []
+    pub most_directed: Vec<str> = []
     pub lp_pool: str = ""
     pub lp_apr: f64 = 0.0
-    pub vote_pool: str = ""
-    pub vote_weekly: f64 = 0.0
+    pub stake_pool: str = ""
+    pub stake_weekly: f64 = 0.0
     pub ve: Option<VeStats> = .None
 }
 
-pub fn Onchain.revenue(o: Onchain) -> f64 { o.fees + o.incentives }
-
-pub const LANES: [str; 5] = ["ETH-stable", "BTC", "Stables", "AERO/VELO", "Long-tail"]
+pub const LANES: [str; 5] = ["ETH-stable", "BTC", "Stables", "AERO", "Long-tail"]
 
 priv fn in_list(list: [str], symbol: str) -> bool {
     for x in list { if x == symbol { return true } }
@@ -189,7 +227,7 @@ pub fn lane_of(symbol0: str, symbol1: str) -> u64 {
     let btc = ["CBBTC", "WBTC", "TBTC", "BTC"]
     let stable = ["USDC", "USDT", "DAI", "USDBC", "USD+", "USDS", "USDE", "CRVUSD", "DOLA", "EURC", "EUSD", "USDC.E", "USDT0"]
     let eth = ["ETH", "WETH"]
-    let own = ["AERO", "VELO"]
+    let own = ["AERO"]
     if in_list(btc, a) || in_list(btc, b) { return 1 }
     let a_stable = in_list(stable, a)
     let b_stable = in_list(stable, b)
@@ -198,10 +236,10 @@ pub fn lane_of(symbol0: str, symbol1: str) -> u64 {
     if in_list(own, a) || in_list(own, b) { 3 } else { 4 }
 }
 
-/// Volume is worked out from fees, which gives nonsense for tiny or badly priced pools.
-pub fn sane_turnover(tvl: f64, volume: f64) -> bool { tvl >= 1_000_000.0 && volume >= tvl * 0.01 && volume <= tvl * 40.0 }
+/// A tiny pool, or a price nobody can trade at, gives a turnover that says nothing.
+pub fn sane_turnover(tvl: f64, volume: f64) -> bool { tvl >= 100_000.0 && volume >= tvl * 0.001 && volume <= tvl * 100.0 }
 
-/// The state of the exchange on one chain. Fees and volume are the last day's, times seven for a week.
+/// The state of the exchange on one chain. Fees and volume are the last day's.
 pub fn build_onchain(pools: [Pool], ve: Option<VeStats>) -> Onchain {
     let o = Onchain { by_type: [0.0, 0.0, 0.0], by_lane: [0.0, 0.0, 0.0, 0.0, 0.0] }
     for p in pools { if p.weekly_emissions is .Some(e) { if e.price > 0.0 { o.price = e.price; break } } }
@@ -217,12 +255,13 @@ pub fn build_onchain(pools: [Pool], ve: Option<VeStats>) -> Onchain {
         if mispriced(p) && !p.gauge_alive { continue }
         let s = Score {
             lp: p.lp.text(), symbol: p.symbol.clone(), kind: if p.is_cl() { "CL" } else if p.is_stable() { "sAMM" } else { "vAMM" }, is_cl: p.is_cl(),
-            lane: lane_of(p.token0.symbol, p.token1.symbol), tvl: p.tvl, volume: p.volume * 7.0, fees: p.total_fees * 7.0, incentives: 0.0, votes: p.allocated,
-            emissions: if p.weekly_emissions is .Some(e) { e.in_stable } else { 0.0 }, sound: believable(p),
+            lane: lane_of(p.token0.symbol, p.token1.symbol), tvl: p.tvl, volume: p.volume, fees: p.total_fees, paid: p.staker_fees, directed: p.allocated,
+            emissions: if p.weekly_emissions is .Some(e) { e.in_stable / 7.0 } else { 0.0 }, sound: believable(p),
         }
         o.tvl += s.tvl
+        o.volume += s.volume
         o.fees += s.fees
-        o.incentives += s.incentives
+        o.paid += s.paid
         o.emissions += s.emissions
         let family: u64 = if p.is_cl() { 0 } else if p.is_stable() { 2 } else { 1 }
         o.by_type[family] = o.by_type[family] + s.tvl
@@ -237,16 +276,16 @@ pub fn build_onchain(pools: [Pool], ve: Option<VeStats>) -> Onchain {
     for k in 0..3 { o.turnover.push(if tvl[k] > 0.0 { volume[k] / tvl[k] } else { 0.0 }) }
     if best_apr < 0.0 { best_apr = std.num.max(best_any, 0.0); o.lp_pool = any_pool }
     o.lp_apr = best_apr
-    scores.sort_by { a, b => descending(a.votes, b.votes) }
-    for i in 0..std.num.min(scores.len(), 3) { if scores[i].votes > 0.0 { o.most_voted.push(scores[i].symbol.clone()) } }
-    scores.sort_by { a, b => descending(a.rpv(), b.rpv()) }
-    if !scores.is_empty() && scores[0].rpv() > 0.0 && o.price > 0.0 {
-        // A $10,000 lock joins the pool's voters, so its own votes thin out the income per vote.
-        let votes = 10_000.0 / o.price
-        o.vote_pool = scores[0].symbol.clone()
-        o.vote_weekly = scores[0].revenue() * votes / (scores[0].votes + votes)
+    scores.sort_by { a, b => descending(a.directed, b.directed) }
+    for i in 0..std.num.min(scores.len(), 3) { if scores[i].directed > 0.0 { o.most_directed.push(scores[i].symbol.clone()) } }
+    scores.sort_by { a, b => descending(a.per_10k(), b.per_10k()) }
+    if !scores.is_empty() && scores[0].per_10k() > 0.0 && o.price > 0.0 {
+        // A $10,000 stake joins the others there, so it thins out what each of them earns.
+        let mine = 10_000.0 / o.price
+        o.stake_pool = scores[0].symbol.clone()
+        o.stake_weekly = scores[0].paid * 7.0 * mine / (scores[0].directed + mine)
     }
-    for i in 0..scores.len() { if i < 12 || scores[i].tvl >= 100_000.0 || scores[i].incentives > 0.0 { o.pools.push(scores[i].clone()) } }
+    for i in 0..scores.len() { if i < 12 || scores[i].tvl >= 100_000.0 { o.pools.push(scores[i].clone()) } }
     if ve is .Some(v) { o.ve = .Some(v.clone()) }
     o
 }

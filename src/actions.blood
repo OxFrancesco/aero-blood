@@ -75,6 +75,8 @@ pub fn pool_json(p: Pool, mut j: Json) {
     j.f_num("fees_24h", p.total_fees)
     j.f_num("apr", p.apr)
     j.f_num("fee_apr", p.fee_apr)
+    j.f_num("staker_fees_24h", p.staker_fees)
+    j.f_num("staker_apr", p.staker_apr)
     j.end_obj()
 }
 
@@ -91,7 +93,7 @@ pub fn pool_day_json(d: PoolDay, mut j: Json) {
     j.end_obj()
 }
 
-pub fn stake_json(s: Stake, pools: Map<Address, Pool>, mut j: Json) {
+pub fn stake_json(s: Stake, pools: Map<Address, Pool>, now: u64, mut j: Json) {
     j.obj()
     j.f_big("id", s.id)
     j.f_str("amount", format_units(s.amount, 18))
@@ -99,6 +101,8 @@ pub fn stake_json(s: Stake, pools: Map<Address, Pool>, mut j: Json) {
     j.f_bool("permanent", s.permanent)
     if s.permanent { j.f_null("ends_at") } else { j.f_str("ends_at", iso_date(s.ends_at)) }
     if s.free_at == 0 { j.f_null("can_change_at") } else { j.f_str("can_change_at", iso_date(s.free_at)) }
+    j.f_bool("ended", !s.permanent && s.ends_at <= now)
+    j.f_int("change_in_seconds", if s.free_at > now { (s.free_at - now).to_i64() } else { 0 })
     j.key("pools")
     j.arr()
     for a in s.allocations {
@@ -638,7 +642,8 @@ pub fn execute_action(mut c: Client, action: Action, p: Params) -> ActionResult 
                 for x in c.read_pools(chosen)? { pools.insert(x.lp, x.clone()) }
             }
             j.arr()
-            for s in stakes { stake_json(s, pools, mut j) }
+            let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+            for s in stakes { stake_json(s, pools, now, mut j) }
             j.end_arr()
         }
         .Quote => {

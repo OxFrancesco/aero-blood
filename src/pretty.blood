@@ -247,10 +247,10 @@ priv fn rewards_text(s: Style, json: str) -> str fails { std.json.Bad } {
     while list.next_elem()? is .Some(x) {
         total += 1
         if total > 25 { continue }
-        rows.push([c_of(x.str_or("symbol", "?")?), c_of(format_usd(x.f64_or("tvl", 0.0)?)), c_of(format_number(x.f64_or("allocated", 0.0)?)), c_of(format_number(x.opt_f64("weekly_emissions")? ?? 0.0)), c_in(GREEN, apr_text(x.f64_or("apr", 0.0)?)), c_in(CYAN, x.str_or("lp", "")?)])
+        rows.push([c_of(x.str_or("symbol", "?")?), c_of(format_usd(x.f64_or("tvl", 0.0)?)), c_of(format_number(x.opt_f64("weekly_emissions")? ?? 0.0)), c_in(GREEN, apr_text(x.f64_or("apr", 0.0)?)), c_of(format_number(x.f64_or("allocated", 0.0)?)), c_of(apr_text(x.f64_or("staker_apr", 0.0)?)), c_in(CYAN, x.str_or("lp", "")?)])
     }
     if rows.is_empty() { return "No pool pays AERO on this network now." }
-    let out = table_text(s, [left("POOL"), spare("LIQUIDITY", 1), spare("ALLOCATED", 2), right("AERO/WEEK"), right("AERO APR"), left("ADDRESS")], rows)
+    let out = table_text(s, [left("POOL"), spare("LIQUIDITY", 2), right("AERO/WEEK"), right("AERO APR"), spare("STAKED FOR IT", 3), spare("STAKERS EARN", 1), left("ADDRESS")], rows)
     if total > rows.len() { out.push(s.ink(DIM, "\n${total - rows.len()} more pools. --json lists all of them.")) }
     out
 }
@@ -271,7 +271,9 @@ priv fn whole_text(x: f64) -> str { grouped(js_num(x)) }
 priv fn stakes_text(s: Style, json: str) -> str fails { std.json.Bad } {
     let out: Vec<str> = []
     let list = std.json.Cursor.new(std.bytes.of_str(json))
+    let empty: u64 = 0
     while list.next_elem()? is .Some(x) {
+        if parse_f64(x.str_or("amount", "0")?) <= 0.0 { empty += 1; continue }
         if !out.is_empty() { out.push("") }
         let forever = x.bool_or("permanent", false)?
         out.push(s.ink(BOLD, "Stake ${x.str_or("id", "?")?}, ${amount_text(parse_f64(x.str_or("amount", "0")?))} AERO"))
@@ -291,6 +293,7 @@ priv fn stakes_text(s: Style, json: str) -> str fails { std.json.Bad } {
         out.push(facts_text(s, facts))
     }
     if out.is_empty() { return "No staked AERO. Stake some with: aero lock 100 1y" }
+    if empty > 0 { out.push(s.ink(DIM, "$empty empty stake${if empty == 1 { "" } else { "s" }} left out.")) }
     join(out, "\n")
 }
 

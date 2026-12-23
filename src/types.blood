@@ -89,6 +89,10 @@ pub struct Pool {
     pub volume: f64 = 0.0
     /// Yearly percent for liquidity that earns AERO, and for liquidity that earns fees.
     pub apr: f64 = 0.0
+    /// Dollars of the last day's fees that go to the people who point their stake here.
+    pub staker_fees: f64 = 0.0
+    /// What a stake with full power earned a year, going by the last day.
+    pub staker_apr: f64 = 0.0
     pub fee_apr: f64 = 0.0
 }
 

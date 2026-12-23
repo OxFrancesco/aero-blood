@@ -28,7 +28,7 @@ class Fork:
         self.home = tempfile.mkdtemp(prefix='aero-fork-')
         if WARM: shutil.copytree(WARM, self.home, dirs_exist_ok=True)
         self.log = open(os.path.join(self.home, 'anvil.log'), 'w')
-        self.anvil = subprocess.Popen(['anvil', '--fork-url', UPSTREAM, '--port', str(port), '--chain-id', '31337', '--auto-impersonate', '--retries', '10', '--timeout', '30000', '--silent', '--fork-block-number', BLOCK, '--no-storage-caching'], stdout=self.log, stderr=self.log)
+        self.anvil = subprocess.Popen(['anvil', '--fork-url', UPSTREAM, '--port', str(port), '--chain-id', '31337', '--auto-impersonate', '--retries', '10', '--timeout', '30000', '--silent', '--fork-block-number', BLOCK], stdout=self.log, stderr=self.log)
         for _ in range(100):
             try: self.rpc('eth_chainId'); break
             except OSError:
@@ -74,7 +74,9 @@ class Fork:
     def pass_time(self, seconds):
         self.rpc('evm_increaseTime', seconds); self.rpc('evm_mine'); self.ahead += seconds
 
-    def stop(self): self.anvil.send_signal(signal.SIGINT); self.anvil.wait()
+    def stop(self, save=False):
+        """An interrupt makes anvil write the state it read to ~/.foundry/cache, where the next fork finds it."""
+        self.anvil.send_signal(signal.SIGINT if save else signal.SIGKILL); self.anvil.wait()
 
 
 START = time.time()
@@ -186,11 +188,13 @@ def upgrade(f):
     before = f.balance(token_of(f)); f.run('upgrade', '100'); check('upgrade old AERO', f.balance(token_of(f)) - before == 100 * 10**18, f'{(f.balance(token_of(f)) - before) / 1e18} AERO')
 
 
+READS = (['quote', '1', 'ETH', 'USDC'], ['quote', '500', 'USDC', 'ETH'], ['quote', '1', 'ETH', 'AERO'], ['quote', '10', 'AERO', 'USDC'], ['positions', '--owner', HOLDER], ['pools', 'ETH', 'USDC'], ['stakes', HOLDER])
+
+
 def warm():
     """Sends the reads the tests make to the state server, so it fetches what they touch in batches."""
     home = tempfile.mkdtemp(prefix='aero-warm-'); env = {**os.environ, 'XDG_CACHE_HOME': home, 'HOME': home, 'SUGAR_WALLET_DIR': home, 'SUGAR_RPC_URI_8453': UPSTREAM}
-    reads = (['quote', '1', 'ETH', 'USDC'], ['quote', '500', 'USDC', 'ETH'], ['quote', '1', 'ETH', 'AERO'], ['quote', '10', 'AERO', 'USDC'], ['positions', '--owner', HOLDER], ['pools', 'ETH', 'USDC'], ['stakes', HOLDER])
-    for words in reads:
+    for words in READS:
         r = subprocess.run([AERO_BIN, *words, '--json'], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env, timeout=120)
         if r.returncode: print(f"warm-up {' '.join(words)}: {r.stderr.strip()[-300:]}", flush=True)
     print(f"state: {ask('/fill')} after {time.time() - START:.0f}s", flush=True)
@@ -210,10 +214,16 @@ if len(ONLY) != 1:
     time.sleep(1)
     bad = 0
     try:
-        os.environ['AERO_WARM'] = warm()
+        os.environ['AERO_WARM'] = globals()['WARM'] = warm()
+        done = f'{cache}/{BLOCK}.primed'
+        if not os.path.exists(done):
+            first = Fork(18544)
+            for words in READS: first.aero(*words)
+            first.stop(save=True); open(done, 'w').close()
+        print(f'ready after {time.time() - START:.0f}s', flush=True)
         jobs = [(g, subprocess.Popen([sys.executable, __file__, AERO_BIN, g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for g in (ONLY or GROUPS)]
         for g, p in jobs: out = p.communicate()[0]; bad += p.returncode != 0; print(f'== {g}\n{out}', end='', flush=True)
-        print('state:', ask('/save'))
+        print('state:', ask('/save'), f'{time.time() - START:.0f}s')
     finally: state.terminate()
     sys.exit(1 if bad else 0)
 fork = Fork(18545 + list(GROUPS).index(ONLY[0]))
