@@ -102,17 +102,23 @@ Plain words are read as below. An amount written this way is in whole tokens. An
 
 ## Terminal interface
 
-| Screen | State | Notes |
+The screens differ from TypeScript's on purpose. The reads and the plans behind them are the same.
+
+| Tab | State | Notes |
 |---|---|---|
-| Home, command list, chain switch, messages | Works | The animated logo is a still one. |
-| Pools, Positions, Epochs | Works | Reads and writes the same saved lists as TypeScript. No 200-row limit. |
-| Stocks | Works | |
-| Indices and the index editor | Works | |
-| Action forms, token, pool and position pickers | Works | |
-| Plan review, signing, sending | Works | Tested up to signing. Local, browser and WalletConnect wallets. |
-| Wallet | Works | |
-| Analytics: health, flywheel, trade, token, arena | Works | Dune loads when Analytics opens, not at every start, because each load spends credits. Its saved report uses another file than TypeScript's. |
-| Mouse | Left out | The mouse isn't captured, so text can be selected. Most terminals turn the wheel into arrow keys in full-screen programs. |
+| Swap | Works | Replaces the swap and quote forms. The price follows the amount as it is typed. |
+| Pools | Works | Search, type filter, sorting, a page per pool, adding liquidity and creating a pool. |
+| Positions | Works | Shows only the actions that apply to a position. The contract returns at most 200 unstaked positions. |
+| Stocks | Works | Includes indices and the index editor. |
+| Votes | Works | Epochs and locking. Empty since October 2026, because voting moved to the new contracts. |
+| Analytics | Works | Dune loads when the tab opens, because each load spends credits. Its saved report uses another file than TypeScript's. |
+| Wallet | Works | Balances, and local, browser and WalletConnect wallets. |
+| Review, signing, sending | Works | Tested up to signing. |
+| Mouse | Works | Clicks and the wheel. Shift and drag selects text in most terminals. |
+
+## Saved lists and requests
+
+The CLI and the TUI keep the pool and token lists on disk for 6 hours, and `SUGAR_NO_CACHE=1` turns that off. Quotes are sent in groups of up to 64 routes, where TypeScript sends about 5 at a time. `SUGAR_QUOTE_CALL_BYTES=1024` brings back the small groups, which the recorded comparisons need. Reads on a default public endpoint try that chain's other public endpoints when it is throttled. An endpoint set with `SUGAR_RPC_URI` has no backups.
 
 ## SDK client
 
