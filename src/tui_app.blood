@@ -618,8 +618,8 @@ pub fn App.refilter_at(mut a: App, at: u64) {
             }
             let sort = a.screens[at].sort
             if sort == 1 { hits.sort_by { x, y => descending(a.pools.items[x.1].volume, a.pools.items[y.1].volume) } }
-            if sort == 2 { hits.sort_by { x, y => descending(a.pools.items[x.1].apr, a.pools.items[y.1].apr) } }
-            if sort == 3 { hits.sort_by { x, y => descending(a.pools.items[x.1].fee_apr, a.pools.items[y.1].fee_apr) } }
+            if sort == 2 { hits.sort_by { x, y => descending(sized_return(a.pools.items[x.1].apr, a.pools.items[x.1].tvl), sized_return(a.pools.items[y.1].apr, a.pools.items[y.1].tvl)) } }
+            if sort == 3 { hits.sort_by { x, y => descending(sized_return(a.pools.items[x.1].fee_apr, a.pools.items[x.1].tvl), sized_return(a.pools.items[y.1].fee_apr, a.pools.items[y.1].tvl)) } }
             if sort == 4 { hits.sort_by { x, y => std.text.lower(a.pools.items[x.1].pair()).cmp(std.text.lower(a.pools.items[y.1].pair())) } }
         }
         .Positions => { for i in 0..a.positions.items.len() { if row_score(query, "${a.positions.items[i].pool.t0} ${a.positions.items[i].pool.t1} ${a.positions.items[i].id}") is .Some(s) { hits.push((s, i)) } } }

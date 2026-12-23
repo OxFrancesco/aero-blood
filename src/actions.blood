@@ -311,7 +311,7 @@ priv fn kind_matches(kind: i64, wanted: Option<str>) -> bool {
     if w == "stable" { kind == 0 } else { kind == -1 }
 }
 
-priv fn pool_rank(p: Pool, by: str) -> f64 { match by { "volume" => p.volume, "fees" => p.total_fees, "apr" => p.apr, _ => p.tvl } }
+priv fn pool_rank(p: Pool, by: str) -> f64 { match by { "volume" => p.volume, "fees" => p.total_fees, "apr" => sized_return(p.apr, p.tvl), _ => p.tvl } }
 
 priv fn run_pools(mut c: Client, p: Params, mut j: Json) needs { Rpc, std.sys.Clock } fails { Error } {
     let wanted: Vec<Address> = []

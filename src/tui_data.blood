@@ -20,6 +20,9 @@ pub struct StockRow { pub symbol: str, pub price: Option<f64>, pub balance: Opti
 
 pub fn descending(a: f64, b: f64) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
 
+/// A return for ordering pools. The huge rates of nearly empty pools come after all others.
+pub fn sized_return(apr: f64, tvl: f64) -> f64 { if tvl >= 10_000.0 { 1.0e12 + apr } else { apr } }
+
 /// A raw integer string as a decimal number.
 priv fn scaled(text: str, decimals: u64) -> f64 {
     let x = parse_f64(text)
