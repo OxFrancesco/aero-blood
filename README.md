@@ -75,9 +75,19 @@ Aero writes each broadcast plan to an execution journal before any transaction g
 
 ## Terminal interface
 
-Run `./aero tui` to open the full-screen terminal interface. This port rewrites the TUI instead of translating the TypeScript screens. Every screen draws its state as rows of text, so tests can drive it with key presses without a terminal or a network. Three worker threads run chain reads, list scans and web requests in the background.
+Run `./aero` or `./aero tui` to open the terminal interface. It starts on Swap and puts seven tabs across the top.
 
-The TUI covers Home, Pools, Positions, Epochs, Stocks, Indices with an editor, action forms and pickers, plan review and signing, Wallet and Analytics. Analytics fetches Dune data only when you open that screen and saves its cache to a separate file from the TypeScript CLI. Mouse capture stays off so you can select text in your terminal.
+- Swap gets live quotes as you type and shows a review screen before sending.
+- Pools searches pools, shows a details panel, and offers price range presets for concentrated pools.
+- Positions lists open positions with only the actions that apply to each one.
+- Stocks covers stock trades.
+- Votes covers voting.
+- Analytics loads Dune data only when you open the tab and needs `DUNE_API_KEY`.
+- Wallet shows your wallet and balances.
+
+Use `1` to `7` to switch tabs, arrow keys to move, `enter` to select, `esc` to go back, `/` to search, `r` to refresh, `?` for help, `ctrl+k` to jump anywhere, and `q` to quit. The mouse works too, and `shift+drag` selects text in most terminals.
+
+The interface draws every screen as rows of text, so the tests can press keys without a terminal or a network.
 
 ## Using the SDK from Blood
 
@@ -137,6 +147,8 @@ Each verification tool in `tools/` runs from the repository root:
 - `tools/official.py` compares Blood CLI reads against Velodrome's official Python SDK on the same recorded proxy answers: `AERO=./aero PROXY=http://127.0.0.1:8598 <venv>/bin/python tools/official.py positions epochs pools`.
 - `tools/sdk_calls.ts` calls 48 SDK methods the CLI cannot reach and prints one line per call to diff against `AERO_SDK_CALLS=1 blood test src/sdk_calls_tests.blood --show-output`: `TS_PACKAGE=<BeeGreat>/packages/sugar bun tools/sdk_calls.ts`.
 - `tools/bench.py` measures startup, recorded commands, peak memory, sizes, build times, line counts and live reads across both CLIs, with raw results in docs/benchmarks: `TS_PACKAGE=<BeeGreat>/packages/sugar AERO=./aero python3 tools/bench.py startup out.json`.
+- `tools/bench_official/` times token lists, quotes and swap calldata in the official JavaScript SDK, our TypeScript SDK and Blood, with raw results in `docs/benchmarks/official-*.json`.
+- `tools/cli_e2e.py` checks that questions stay off a piped stdout in a real terminal.
 - `tools/alm_e2e.py` runs both CLIs' ALM with `--execute` against local `tools/alm_stub.ts` chains and compares output, exit codes, sent transactions, state and journals. Because the ALM only runs on real chain IDs, it signs Base transactions with the public Hardhat and Foundry test phrase for the local stub and requires `--sign`: `python3 tools/alm_e2e.py --sign`. Nothing reaches a network.
 - `tools/cli_e2e.py` runs the CLI in a terminal with its output piped, answers no to every question, and checks that the pipe only gets JSON: `PROXY=http://127.0.0.1:8597 python3 tools/cli_e2e.py ./aero`.
 
@@ -146,14 +158,14 @@ Run `blood test` for the Blood test suite in `src/`, and run `bun <aero-blood>/t
 
 | Area | Files |
 | --- | --- |
-| Core types, ABI, math and RPC | `address.blood`, `abi.blood`, `types.blood`, `models.blood`, `num.blood`, `error.blood`, `rpc.blood`, `json_out.blood` |
+| Core types, ABI, math and RPC | `address.blood`, `abi.blood`, `types.blood`, `models.blood`, `num.blood`, `error.blood`, `rpc.blood`, `saved_lists.blood`, `json_out.blood` |
 | Chain config and tokens | `config.blood`, `known_tokens.blood` |
-| SDK client and protocol actions | `client.blood`, `quotes.blood`, `planner.blood`, `transactions.blood`, `venfts.blood`, `superswap.blood`, `stocks.blood` |
+| SDK client and protocol actions | `client.blood`, `quotes.blood`, `planner.blood`, `transactions.blood`, `venfts.blood`, `balances.blood`, `superswap.blood`, `stocks.blood` |
 | CLI, wizard, completions and guides | `main.blood`, `actions.blood`, `schema.blood`, `cli_tree.blood`, `cli_parser.blood`, `shorthand.blood`, `prompts.blood`, `pretty.blood`, `spinner.blood`, `aim.blood`, `tokens_cli.blood`, `wizard.blood`, `completions.blood`, `guides.blood`, `terminal.blood` |
 | Wallets, signing and journal | `wallet_store.blood`, `wallet_crypto.blood`, `bip39_words.blood`, `browser_wallet.blood`, `wallet_page.blood`, `walletconnect.blood`, `walletconnect_crypto.blood`, `qr.blood`, `signer.blood`, `send.blood` |
 | Self-hosted ALM | `alm_commands.blood`, `alm_config.blood`, `alm_chain.blood`, `alm_engine.blood`, `alm_state.blood`, `alm_recovery.blood`, `strategy.blood`, `rebalance.blood`, `simulate.blood`, `notify.blood` |
-| Terminal interface | `tui_app.blood`, `tui_screens.blood`, `tui_draw.blood`, `tui_chart.blood`, `tui_data.blood`, `tui_worker.blood`, `tui_run.blood` |
-| Tests | `core_tests.blood`, `sdk_calls_tests.blood`, `wallet_tests.blood`, `browser_wallet_tests.blood`, `walletconnect_crypto_tests.blood`, `walletconnect_tests.blood`, `send_tests.blood`, `alm_tests.blood`, `alm_vector_tests.blood`, `tui_tests.blood` |
+| Terminal interface | `tui_app.blood`, `tui_model.blood`, `tui_form.blood`, `tui_dialog.blood`, `tui_screens.blood`, `tui_analytics.blood`, `tui_draw.blood`, `tui_chart.blood`, `tui_data.blood`, `tui_worker.blood`, `tui_run.blood` |
+| Tests | `core_tests.blood`, `cli_tests.blood`, `sdk_calls_tests.blood`, `wallet_tests.blood`, `browser_wallet_tests.blood`, `walletconnect_crypto_tests.blood`, `walletconnect_tests.blood`, `send_tests.blood`, `alm_tests.blood`, `alm_vector_tests.blood`, `tui_tests.blood` |
 
 ## Licences
 
