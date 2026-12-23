@@ -471,7 +471,11 @@ test "a failed load can be tried again from the start screen" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let a = App { now: 100_000, home: true }
         a.lost("pools", "The network couldn't answer this request.")
-        for cols in [44u64, 120u64] { assert(screen_text(mut a, cols, 30).contains("Press r to retry.")) }
+        a.lost("pools", "Can't reach the network. Check your connection and try again, or use your own endpoint:\nexport SUGAR_RPC_URI_8453=https://...")
+        for size in [(40u64, 12u64), (40u64, 20u64), (62u64, 26u64), (120u64, 30u64)] {
+            let text = screen_text(mut a, size.0, size.1)
+            assert(text.contains("Press r to retry.") && text.contains("Wallet"))
+        }
         a.press(.Char("r"))
         assert(a.pools.busy && screen_text(mut a, 120, 40).contains("Loading pools on Base"))
         // Figures that are on screen already stay when a refresh fails, and say so.
@@ -479,6 +483,7 @@ test "a failed load can be tried again from the start screen" {
         a.lost("pools", "The network couldn't answer this request.")
         let text = screen_text(mut a, 120, 40)
         assert(text.contains("TVL $$5.00M") && text.contains("Couldn't refresh them."))
+        assert(screen_text(mut a, 40, 24).contains("Press r to retry."))
     }
 }
 

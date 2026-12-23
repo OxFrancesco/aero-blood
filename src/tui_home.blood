@@ -140,7 +140,10 @@ priv fn App.pulse(a: App, width: u64) -> Vec<Line> {
     }
     out.push(line)
     // Old figures say so, on a row of their own.
-    if !f.error.is_empty() { let l = row("Couldn't refresh them. ", C_WARNING); l.append(retry); out.push(l) }
+    if !f.error.is_empty() { 
+        let l = row("Couldn't refresh them. ", C_WARNING)
+        if l.width() + retry.width() <= width { l.append(retry); out.push(l) } else { out.push(l); out.push(retry) }
+    }
     else if f.busy { out.push(a.spinner(if f.saved_ms > 0 { "From ${format_age(f.saved_ms, a.now)}, refreshing" } else { "Refreshing" })) }
     else { out.push(Line.new()) }
     out
@@ -157,21 +160,27 @@ pub fn App.draw_home(mut a: App, mut g: terminal.Grid) {
     top.append(place)
     a.show(mut g, 2, edge, width, top, C_PAGE)
     a.show(mut g, 2, g.rows - 1 - edge, width, a.footer([("↑↓", "move"), ("enter", "open"), ("c", "network"), ("q", "quit")], width), C_PAGE)
+    let first = edge + 1
+    let last = g.rows - 1 - edge
+    let room = last - first
+    // The tabs always show. A long error gives way first, then the mark.
+    let figures = a.pulse(width)
+    let most = std.num.max(if room > TABS.len { room - TABS.len } else { 1 }, 1)
+    while figures.len() > most { let _ = try figures.remove(if figures.len() > 1 { figures.len() - 2 } else { 0 }) }
+    let spare = room - std.num.min(room, TABS.len + figures.len())
     let art: Vec<Line> = []
-    let whole = width >= MARK_COLS + LETTER_COLS + 3 && g.rows >= 26
+    let whole = width >= MARK_COLS + LETTER_COLS + 3 && spare >= MARK_ROWS + 2
     if whole {
         for y in 0..MARK_ROWS {
             let l = mark_row(y, now.0, now.1)
             l.add(if y >= 2 && y < 8 { LETTERS[y - 2] } else { spaces(LETTER_COLS) }, C_PRIMARY)
             art.push(l)
         }
-    } else if width >= LETTER_COLS && g.rows >= 20 { for x in LETTERS { art.push(row(x, C_PRIMARY)) } }
-    else if g.rows >= 14 { let l = Line.new(); l.add_bold("AERO", C_PRIMARY); art.push(l) }
+    } else if width >= LETTER_COLS && spare >= LETTERS.len + 2 { for x in LETTERS { art.push(row(x, C_PRIMARY)) } }
+    else if spare >= 3 { let l = Line.new(); l.add_bold("AERO", C_PRIMARY); art.push(l) }
     if !art.is_empty() { art.push(Line.new()) }
-    for l in a.pulse(width) { art.push(l.clone()) }
-    if g.rows >= 20 { art.push(Line.new()) }
-    let first = edge + 1
-    let last = g.rows - 1 - edge
+    for l in figures { art.push(l.clone()) }
+    if art.len() + TABS.len < room { art.push(Line.new()) }
     let menu = std.num.min(width, 58)
     let tall = art.len() + TABS.len
     let y = first + (if last - first > tall { (last - first - tall) / 2 } else { 0 })

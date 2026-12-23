@@ -826,7 +826,9 @@ pub fn App.fields_page(a: App, s: Screen, mut p: Page, width: u64) {
                 // The symbol comes from the chain.
                 let name = "${if id.is_empty() { "Choose a token" } else { terminal_text(a.symbol_of(id)) }} ▾"
                 let left = Line.new()
-                left.add_bold(fit(name, std.num.min(text_cols(name), wide - 2)), if on { C_PRIMARY } else { C_TEXT })
+                // A long symbol leaves room for what the swap pays.
+                let kept = if x.name == "to" && s.action is .Swap { if s.quote is .Some(q) { std.num.min(text_cols(plain(q.amount_out)), wide / 2) + 1 } else { 0 } } else { 0 }
+                left.add_bold(fit(name, std.num.min(text_cols(name), less(wide, 2 + kept, 1))), if on { C_PRIMARY } else { C_TEXT })
                 let right = Line.new()
                 if x.name == "to" && s.action is .Swap {
                     if s.quote is .Some(q) {
@@ -1061,10 +1063,10 @@ priv fn words_of(text: str) -> Vec<str> {
     [if i + 1 < parts.len() { "${parts[i]} " } else { parts[i].clone() } for i in 0..parts.len()]
 }
 
-/// Folds every long row and moves `follow` along.
-priv fn fold_page(mut p: Page, width: u64) {
+/// Folds every long row and moves `follow` along. The rows above and below the body are `around` wide.
+priv fn fold_page(mut p: Page, width: u64, around: u64) {
     let head: Vec<Line> = []
-    for l in p.head { for x in fold(l, width) { head.push(x.clone()) } }
+    for l in p.head { for x in fold(l, around) { head.push(x.clone()) } }
     let body: Vec<Line> = []
     let follow: Option<u64> = .None
     for i in 0..p.body.len() {
@@ -1073,7 +1075,7 @@ priv fn fold_page(mut p: Page, width: u64) {
     }
     if follow.is_none() && p.follow.is_some() { follow = .Some(body.len()) }
     let foot: Vec<Line> = []
-    for l in p.foot { for x in fold(l, width) { foot.push(x.clone()) } }
+    for l in p.foot { for x in fold(l, around) { foot.push(x.clone()) } }
     p.head = head
     p.body = body
     p.foot = foot
@@ -1131,7 +1133,7 @@ pub fn App.draw(mut a: App, mut g: terminal.Grid) {
         .Analytics => a.analytics_page(inner)
         .Wallet => a.wallet_page(inner)
     }
-    if form || a.screens[at].route is .Wallet && inner < 100 { fold_page(mut p, span) }
+    if form || a.screens[at].route is .Wallet && inner < 100 { fold_page(mut p, span, inner - gutter) }
     else if a.screens[at].route is .Analytics { let head: Vec<Line> = []; for l in p.head { for x in fold(l, inner) { head.push(x.clone()) } }; p.head = head }
     if a.depth() > 1 || (a.screens[at].route is .Form && !(a.screens[at].stage is .Edit) && !p.title.is_empty()) {
         let title = Line.new()
