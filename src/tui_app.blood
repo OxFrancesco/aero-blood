@@ -163,6 +163,8 @@ pub struct App {
     pub help: bool = false
     /// The start screen is open, since when, and what is chosen on it.
     pub home: bool = false
+    /// The app runs on a private copy of Base, with money that is worth nothing.
+    pub play: bool = false
     pub home_ms: u64 = 0
     pub home_cursor: u64 = 0
     pub screens: Vec<Screen> = root_screens(8453)
@@ -375,10 +377,11 @@ pub fn App.want_analytics(mut a: App, fresh: bool) {
     if !a.onchain_busy && (fresh || a.onchain.is_none()) { a.onchain_busy = true; a.onchain_error = ""; let _ = a.ask(1, true, .Onchain { fresh }) }
     a.want_llama(fresh)
     // Every Dune load spends the user's Dune credits, so it waits until this screen opens.
-    if a.chain == 8453 && !a.dune_busy && (fresh || a.dune.is_none()) { a.dune_busy = true; a.dune_error = ""; let _ = a.ask(2, true, .Dune { fresh }) }
+    if a.chain == 8453 && !a.play && !a.dune_busy && (fresh || a.dune.is_none()) { a.dune_busy = true; a.dune_error = ""; let _ = a.ask(2, true, .Dune { fresh }) }
 }
 
 pub fn App.want_llama(mut a: App, fresh: bool) {
+    if a.play { a.llama_error = "Not part of the private copy"; a.dune_error = a.llama_error.clone(); return }
     if a.llama_busy || (a.llama.is_some() && !fresh) { return }
     a.llama_busy = true
     a.llama_error = ""
@@ -427,10 +430,16 @@ pub fn App.reset_data(mut a: App) {
 
 pub fn chain_title(id: u64) -> str {
     match id {
-        1 => "Ethereum", 10 => "OP Mainnet", 4663 => "Robinhood Chain", 5042 => "Arc", 8453 => "Base", 42161 => "Arbitrum", 57073 => "Ink"
+        1 => "Ethereum", 10 => "OP Mainnet", 4663 => "Robinhood Chain", 5042 => "Arc", 8453 => "Base", 42161 => "Arbitrum", 57073 => "Ink", LOCAL_CHAIN => "a private copy of Base"
         _ => "Chain $id"
     }
 }
+
+/// The open network's name.
+pub fn App.network(a: App) -> str { if a.play { "the private copy of Base" } else { chain_title(a.chain) } }
+
+/// Where a sent transaction can be looked up. A private copy has no explorer.
+pub fn App.sent_link(a: App, hash: str) -> str { if a.play { hash.clone() } else { explorer_link(a.chain, hash) } }
 
 /// The block explorer page of a transaction, where one is known.
 pub fn explorer_link(chain: u64, hash: str) -> str {

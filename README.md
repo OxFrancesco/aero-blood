@@ -126,11 +126,26 @@ Run `./aero` in a terminal or `./aero tui` to open the full-screen interface. It
 - Stocks lists tokenized stocks on Base with prices, holdings, buy and sell forms, and saved stock indices.
 - Stake lists your staked AERO and pools paying stakers on Base, and opens forms to stake AERO, allocate shares across pools, claim rewards, or upgrade old AERO.
 - Analytics shows five chart pages, Health, Rewards, Pools, AERO, and Rivals. It combines 24-hour on-chain data, DefiLlama data across all networks without a key, and Dune data on Base when `DUNE_API_KEY` or `SUGAR_DUNE_API_KEY` is set. Dune loads only when you open the tab.
-- Wallet shows the active wallet, balances on the current network, and wallet setup actions.
+- Wallet shows the active wallet, your address as a QR code, balances on the current network, and wallet setup actions. For a phone wallet, it lists the networks the wallet approved.
 
 Press `1` to `7` to switch tabs when not typing, arrow keys to move, `enter` to select, `/` to search, `r` to refresh, `c` to switch networks, `?` for help, `ctrl+k` to jump anywhere, and `q` to quit. `esc` goes back one page, then to the tab bar, and then to the start screen. Mouse clicks and wheel scrolling work, and `shift+drag` selects text in most terminals.
 
 Every screen renders as rows of text, so the test suite drives key presses without a terminal or a network.
+
+## Play money
+
+`./aero play` opens the full-screen app on a private local copy of Base. Every run creates a random wallet with 10 ETH, 25,000 USDC, and 10,000 AERO. `aero` builds, signs, and executes swaps, deposits, and stakes only on that copy. Pools and prices match one Base block on 23 December 2026 and change only when you trade.
+
+It needs `anvil` from Foundry:
+
+```sh
+curl -L https://foundry.paradigm.xyz | bash && ~/.foundry/bin/foundryup
+./aero play
+```
+
+The first run downloads the copy once. Afterwards it works offline and never queries a node. Missing data reads as zero, so trades in obscure pools can be refused.
+
+`aero` signs for chain ID `31337`, which real networks reject, and never opens or changes your wallet. Quitting stops the copy and deletes the play wallet, so never send it real funds. The next run starts fresh.
 
 ## Using the SDK from Blood
 
@@ -175,7 +190,7 @@ Pass `.Some(owner)` to `aero.Client.new` to build unsigned transactions with met
 
 ## How it is checked
 
-`blood test` runs 146 unit tests in `src/*_tests.blood`. They cover ABI and math helpers, CLI parsing and shorthands, wallet crypto and storage, browser and WalletConnect protocols, execution journals, ALM strategies and recovery, and the terminal interface.
+`blood test` runs 148 unit tests in `src/*_tests.blood`. They cover ABI and math helpers, CLI parsing and shorthands, wallet crypto and storage, browser and WalletConnect protocols, execution journals, ALM strategies and recovery, and the terminal interface.
 
 End-to-end tools in `tools/` exercise a compiled `aero` binary:
 

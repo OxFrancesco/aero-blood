@@ -101,8 +101,6 @@ pub fn is_tx_hash(h: str) -> bool {
     true
 }
 
-/// The only chain outside the supported ones a journal may name. Tests sign with it.
-const LOCAL_CHAIN: u64 = 31337
 
 priv fn read_step(v: std.json.Value, sender: Address) -> PlanStep fails { Error } {
     let role = need_text(v, "role")?
@@ -217,7 +215,7 @@ pub fn hide_urls(text: str) -> str {
 }
 
 /// Calls a JSON-RPC method once. `params` is JSON.
-priv fn call_once(url: str, method: str, params: str) -> Reply needs { Rpc } {
+pub fn call_once(url: str, method: str, params: str) -> Reply needs { Rpc } {
     let replies = Rpc.send(url, ["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"], 1, 30_000)
     replies.pop() ?? .Failed { code: .Unavailable, retryable: true, revert: false, retry_after_ms: 0, detail: "no reply" }
 }
@@ -309,6 +307,8 @@ pub fn send_plan(mut e: Execution, url: str, name: str, key: Option<[u8; 32]>, w
 pub fn send_guarded_plan(mut e: Execution, url: str, name: str, key: Option<[u8; 32]>, wallet: Ask -> Answer from { wallet }, guard: () -> Option<Error>, log: (str) -> ()) -> Vec<str>
     needs { Rpc, Curve, Stop, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { Error }
 {
+    // A plan for a real network, such as one from an old journal, is never signed or sent with play money on.
+    if is_play() && e.chain_id != LOCAL_CHAIN { fail bad("This plan is for a real network. Play money only sends what was planned with play money") }
     if key is .Some(k) { if address_of_key(k)? != e.sender { fail bad("Signing wallet differs from plan sender") } }
     if now_ms() >= e.expires_ms && load_execution(e.id)?.is_none() { fail bad("Plan expired; build and review a new plan") }
     let can_sign = key.is_some() || e.needs_signer()

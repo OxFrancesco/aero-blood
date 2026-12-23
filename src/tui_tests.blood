@@ -518,6 +518,35 @@ test "stocks sort by name and by what you hold" {
     }
 }
 
+test "play money can't reach a real network" {
+    provide { Curve, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        std.sys.Env.TestControl.set("AERO_PLAY", "http://127.0.0.1:18546")
+        std.sys.Env.TestControl.set("SUGAR_RPC_URI_8453", "https://example.com")
+        assert(is_play() && signing_chain(8453) == LOCAL_CHAIN)
+        // Whatever the person set for the real network, play money uses the copy.
+        assert(get_chain_settings(8453)?.rpc_url == "http://127.0.0.1:18546" && get_chain_settings(LOCAL_CHAIN)?.rpc_url == "http://127.0.0.1:18546")
+        let other: Result<ChainSettings, Error> = try get_chain_settings(10)
+        assert(other is .Err(_))
+        // Without a wallet folder of its own it doesn't start, so it can't replace a real wallet.
+        let a = owned_app()
+        a.play = true
+        assert(!screen_text(mut a, 120, 40).contains("Base") && screen_text(mut a, 120, 40).contains("Play money"))
+        a.press(.Escape)
+        a.press(.Char("c"))
+        assert(a.dialogs.is_empty())
+        a.go("wallet")
+        let text = screen_text(mut a, 187, 45)
+        assert(text.contains("Never send real funds") && !text.contains("█") && !text.contains("Use a browser wallet"))
+    }
+    provide { std.sys.Env.Test } { 
+        for bad_url in ["https://example.com", "http://127.0.0.1:8545@example.com/", "http://127.0.0.1:", "http://127.0.0.1:99999"] {
+            std.sys.Env.TestControl.set("AERO_PLAY", bad_url)
+            assert(play_url() == "http://127.0.0.1:1")
+        }
+    }
+    provide { std.sys.Env.Empty } { assert(!is_play() && signing_chain(8453) == 8453) }
+}
+
 test "connecting a wallet needs no amount" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let a = App { now: 1000 }

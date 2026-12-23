@@ -79,6 +79,7 @@ pub fn Dialog.refilter(mut d: Dialog) {
 
 pub fn App.open_chains(mut a: App) {
     if a.busy { return }
+    if a.play { a.toast(.Info, "Play money is on Base only", ""); return }
     let items: Vec<Item> = []
     // Base comes first, then the networks by how much they hold.
     let order: Vec<u64> = [8453, 1, 42161, 4663, 10, 57073, 5042]
@@ -91,6 +92,7 @@ pub fn App.commands(a: App) -> Vec<Item> {
     let out: Vec<Item> = []
     for x in all_commands() {
         if (x.value == "lock" || x.value == "upgrade" || x.value == "indices") && a.chain != 8453 { continue }
+        if x.value == "chain" && a.play { continue }
         out.push(x.clone())
     }
     out
@@ -279,6 +281,8 @@ pub fn App.press_dialog(mut a: App, k: Press) needs { Curve, std.sys.Env, std.sy
 
 pub fn App.wallet_menu(a: App) -> Vec<Item> {
     let out: Vec<Item> = if a.wallet.is_some() { [Item { label: "Copy address", value: "copy" }] } else { [] }
+    // The play wallet is the only one that belongs here.
+    if a.play { return out }
     for x in [
         Item { label: "Use a browser wallet", detail: "Rabby, MetaMask and others", value: "browser" },
         Item { label: "Use a phone wallet", detail: "scan a WalletConnect code", value: "phone" },

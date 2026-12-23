@@ -154,7 +154,7 @@ pub fn run_tui() -> u8
         let w0 = fork { run_worker(0, one, answers, meter) }
         let w1 = fork { run_worker(1, two, answers, meter) }
         let w2 = fork { run_worker(2, three, answers, meter) }
-        let a = App { home: true }
+        let a = App { home: true, play: is_play() }
         // The window's own padding takes the page's colour, so there's no frame around the page.
         let tinted = takes_colour()
         if tinted { let _ = h.write(b"\x1b]11;#0a0c10\x1b\\") }

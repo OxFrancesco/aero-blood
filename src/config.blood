@@ -97,6 +97,27 @@ pub struct ChainSettings {
     pub request_concurrency: f64
 }
 
+/// The chain number of a private copy of Base. No real network has it.
+pub const LOCAL_CHAIN: u64 = 31337
+
+/// The address of the private copy of Base this program runs on, or nothing. `aero play` sets it.
+pub fn play_url() -> str needs { std.sys.Env } {
+    let url = std.sys.Env.var("AERO_PLAY") ?? ""
+    if url.is_empty() { return url }
+    // Play money never leaves this computer: only a port may follow the address.
+    let local = "http://127.0.0.1:"
+    if url.starts_with(local) {
+        let port: Option<u64> = try { std.num.parse_u64(cut(url, local.len(), url.len()))? }
+        if port is .Some(n) { if n > 0 && n < 65536 { return "$local$n" } }
+    }
+    "${local}1"
+}
+
+pub fn is_play() -> bool needs { std.sys.Env } { !play_url().is_empty() }
+
+/// The chain that transactions built for `chain` are signed for.
+pub fn signing_chain(chain: u64) -> u64 needs { std.sys.Env } { if is_play() { LOCAL_CHAIN } else { chain } }
+
 pub fn is_supported_chain(id: u64) -> bool {
     for known in SUPPORTED_CHAIN_IDS { if known == id { return true } }
     false
@@ -148,13 +169,15 @@ pub fn address_list(text: str) -> Vec<Address> fails { Error } {
 
 /// Settings for `chain_id` with environment overrides applied.
 pub fn get_chain_settings(chain_id: u64) -> ChainSettings needs { std.sys.Env } fails { Error } {
-    let .Some(raw) = raw_chain(chain_id) else { fail bad("Unsupported chain ID: $chain_id") }
-    let id = chain_id
-    let root = chain_id == ROOT_CHAIN
+    let play = play_url()
+    if !play.is_empty() && chain_id != ROOT_CHAIN && chain_id != LOCAL_CHAIN { fail bad("Play money is on Base only") }
+    let id = if !play.is_empty() { ROOT_CHAIN } else { chain_id }
+    let .Some(raw) = raw_chain(id) else { fail bad("Unsupported chain ID: $chain_id") }
+    let root = id == ROOT_CHAIN
     ChainSettings {
-        chain_id,
+        chain_id: id,
         chain_name: raw.name.clone(),
-        rpc_url: setting("RPC_URI", id, raw.rpc_url),
+        rpc_url: if play.is_empty() { setting("RPC_URI", id, raw.rpc_url) } else { play },
         wrapped_native: if raw.wrapped_native.is_empty() { ADDRESS_ZERO } else { Address.parse(raw.wrapped_native)? },
         registry: Address.parse(raw.registry)?,
         stable_factory: Address.parse("0x78589E876edcEbdce72ee3436ab3c9AD3a7cEF2D")?,

@@ -207,6 +207,7 @@ pub fn command_tree(alm_config: str) -> Command {
     let alm = alm_commands(alm_config)
     commands.append_move(move alm)
     commands.push(in_section(leaf("tui", "The full-screen app", []), "More"))
+    commands.push(in_section(leaf("play", "The full-screen app with play money, on a private copy of Base", []), "More"))
     let topics: Vec<str> = []
     for t in GUIDE_TOPICS { topics.push(t.clone()) }
     commands.push(Command { name: "guide", description: "Short guides to swaps, liquidity, staking and more", section: "More",

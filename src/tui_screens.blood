@@ -86,7 +86,7 @@ pub fn App.pools_page(a: App, width: u64) -> Page {
     if f.busy && !f.loaded && f.error.is_empty() { p.loading = "Loading pools"; return p }
     if a.feed_note(f.saved_ms, f.live_ms, f.busy, f.error) is .Some(l) { p.head.push(l.clone()) } else { p.head.push(Line.new()) }
     if s.shown.is_empty() {
-        if f.loaded { p.body.push(row(if f.items.is_empty() { "No pools on ${chain_title(a.chain)}." } else { "No pool matches. Try one token's symbol, or paste the pool's address." }, C_MUTED)) }
+        if f.loaded { p.body.push(row(if f.items.is_empty() { "No pools on ${a.network()}." } else { "No pool matches. Try one token's symbol, or paste the pool's address." }, C_MUTED)) }
         return p
     }
     let beside_it = width >= 134
@@ -208,7 +208,7 @@ pub fn App.positions_page(a: App, width: u64) -> Page {
     if a.wallet.is_none() { return a.empty_page("", "Connect a wallet to see your liquidity, rewards and fees.", "Connect a wallet", width) }
     let s: view Screen = a.screens[a.top()]
     let f: view Feed<PositionInfo> = a.positions
-    if a.no_positions() { return a.empty_page("", "No positions on ${chain_title(a.chain)} yet. Add liquidity to a pool to get one.", "Browse pools", width) }
+    if a.no_positions() { return a.empty_page("", "No positions on ${a.network()} yet. Add liquidity to a pool to get one.", "Browse pools", width) }
     let p = Page { title: "", keys: [("↑↓", "choose"), ("enter", "manage"), ("/", "search"), ("r", "refresh")] }
     if f.busy && !f.loaded && f.error.is_empty() { p.loading = "Loading your positions"; return p }
     let total = 0.0
@@ -504,7 +504,8 @@ pub fn App.editor_page(a: App, width: u64) -> Page {
 
 /// The wallet's address as a QR code, white around it so that a camera finds its edge.
 priv fn App.code_lines(a: App) -> Vec<Line> {
-    if a.code.is_empty() { return [] }
+    // Nobody should pay a wallet that is gone after this run.
+    if a.code.is_empty() || a.play { return [] }
     let lines = a.code.lines()
     let edge = repeat("█", text_cols(lines[0]))
     let out: Vec<Line> = []
@@ -560,7 +561,7 @@ pub fn App.wallet_page(a: App, width: u64) -> Page {
     top.add_tap(w.address().text(), C_TEXT, "key:y")
     p.head.push(top)
     p.head.push(row(match w {
-        .Local(_) => "Encrypted on this computer. Your passphrase signs."
+        .Local(_) => if a.play { "A throwaway wallet with play money. Never send real funds to it." } else { "Encrypted on this computer. Your passphrase signs." }
         .Browser { peer, .. } => "$peer. You approve in the browser."
         .WalletConnect { peer, .. } => "${if peer.is_empty() { "Phone wallet" } else { peer }}. You approve on the phone."
     }, C_MUTED))
@@ -571,7 +572,7 @@ pub fn App.wallet_page(a: App, width: u64) -> Page {
     if f.loaded {
         let l = Line.new()
         l.add_bold(dollars(total), C_TEXT)
-        l.add(" on ${chain_title(a.chain)}", C_MUTED)
+        l.add(" on ${a.network()}", C_MUTED)
         held.push(l)
     }
     if a.feed_note(f.saved_ms, f.live_ms, f.busy, f.error) is .Some(l) { held.push(l.clone()) }
@@ -625,17 +626,17 @@ pub fn App.form_page(a: App, width: u64) -> Page {
         .Sent => {
             let l = Line.new()
             l.add_bold("Done. ", C_SUCCESS)
-            l.add("${chain_title(a.chain)} confirmed ${s.hashes.len()} transaction${if s.hashes.len() == 1 { "" } else { "s" }}.", C_TEXT)
+            l.add("${if a.play { "The private copy of Base" } else { chain_title(a.chain) }} confirmed ${s.hashes.len()} transaction${if s.hashes.len() == 1 { "" } else { "s" }}.", C_TEXT)
             p.body.push(l)
             p.body.push(Line.new())
             if s.result is .Some(v) { for f in v.facts { if f.main { p.body.push(fact_line(f.label, f.value, C_TEXT)) } } }
             p.body.push(Line.new())
-            for i in 0..s.hashes.len() { let link = explorer_link(a.chain, s.hashes[i]); p.body.push(row(link, C_MUTED)) }
+            for i in 0..s.hashes.len() { let link = a.sent_link(s.hashes[i]); p.body.push(row(link, C_MUTED)) }
             p.body.push(Line.new())
             let b = Line.new()
             b.add_button("Done", !a.bar, "key:enter")
             p.body.push(b)
-            p.keys = [("enter", "done"), ("y", "copy link")]
+            p.keys = [("enter", "done"), ("y", if a.play { "copy hash" } else { "copy link" })]
         }
         .Result => { p.body.push(row("Nothing to do. Your holdings already match.", C_TEXT)); p.keys = [("enter", "back")] }
         .Plan => a.plan_page(s, mut p, width)
@@ -672,7 +673,7 @@ pub fn App.plan_page(a: App, s: Screen, mut p: Page, width: u64) {
     buttons.add_button("Back", s.button == 2 && !a.bar, "button:2")
     p.foot.push(Line.new())
     if !s.error.is_empty() { for l in wrap(s.error, width) { p.foot.push(row(l, C_ERROR)) } }
-    else { for l in wrap("This moves real funds with early, unaudited software. Review every step.", width) { p.foot.push(row(l, C_WARNING)) } }
+    else { for l in wrap(if a.play { "Play money, on a private copy of Base. Nothing here is real." } else { "This moves real funds with early, unaudited software. Review every step." }, width) { p.foot.push(row(l, C_WARNING)) } }
     if a.airy { p.foot.push(Line.new()) }
     p.foot.push(buttons)
     if s.raw { for l in v.json.lines() { for part in wrap_json(l, width) { p.body.push(row(part, C_TEXT)) } }; return }
@@ -986,7 +987,8 @@ priv fn fact_at(label: str, value: str, color: u32) -> Line {
 /// The network and the wallet, shorter as `size` goes from 0 to 3.
 pub fn App.place_line(a: App, width: u64, size: u64) -> Line {
     let l = Line.new()
-    l.add_tap(if size < 2 { " ${chain_title(a.chain)} " } else { " ${cut(chain_title(a.chain), 0, std.num.min(chain_title(a.chain).len(), 4)).trim_end()} " }, C_SECONDARY, "chain")
+    if a.play { l.add_bold(if size < 2 { " Play money " } else { " Play " }, C_WARNING) }
+    else { l.add_tap(if size < 2 { " ${chain_title(a.chain)} " } else { " ${cut(chain_title(a.chain), 0, std.num.min(chain_title(a.chain).len(), 4)).trim_end()} " }, C_SECONDARY, "chain") }
     l.add(" ", C_TEXT)
     if a.wallet is .Some(w) {
         l.add_tap("●", C_SUCCESS, "wallet")

@@ -120,7 +120,7 @@ priv fn App.pulse(a: App, width: u64) -> Vec<Line> {
     let retry = Line.new()
     retry.add_tap("Press r to retry.", C_PRIMARY, "key:r")
     if !f.loaded {
-        if f.error.is_empty() { return [a.loading_line("Loading pools on ${chain_title(a.chain)}", width)] }
+        if f.error.is_empty() { return [a.loading_line("Loading pools on ${a.network()}", width)] }
         let out: Vec<Line> = []
         for x in wrap(f.error, std.num.min(width, 70)) { out.push(row(x, C_WARNING)) }
         out.push(retry)

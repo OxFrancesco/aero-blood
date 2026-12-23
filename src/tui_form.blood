@@ -426,9 +426,10 @@ pub fn App.sign(mut a: App) {
     if a.busy || !(a.screens[at].stage is .Plan) { return }
     // The Enter that asked for this page may still repeat.
     if a.now < a.screens[at].plan_ms + 400 { return }
-    if plan.chain_id != a.chain || plan.sender.text() != a.wallet_text() { a.screens[at].error = "This was built for another wallet or network. Go back and build it again."; return }
+    if plan.chain_id != (if a.play { LOCAL_CHAIN } else { a.chain }) || plan.sender.text() != a.wallet_text() { a.screens[at].error = "This was built for another wallet or network. Go back and build it again."; return }
     if a.now >= plan.expires_ms { a.screens[at].error = "This plan expired. Go back and build it again with today's price."; return }
     a.screens[at].error = ""
+    if a.play { a.send(PLAY_PASSPHRASE); return }
     // An external wallet asks for approval itself.
     if a.wallet is .Some(w) { if !(w is .Local(_)) { a.send(""); return } }
     a.open(Dialog { kind: .Prompt, title: "Unlock wallet", message: "Your passphrase signs and sends ${plan.steps.len()} transaction${if plan.steps.len() == 1 { "" } else { "s" }}.", purpose: .Unlock, mask: true })
@@ -488,7 +489,7 @@ pub fn App.press_form(mut a: App, k: Press) -> bool needs { std.sys.Env, std.sys
         .Sending => return true
         .Sent => {
             if k is .Escape | .Enter { a.finish(); return true }
-            if k is .Char("y") { if !a.screens[at].hashes.is_empty() { a.to_clipboard(explorer_link(a.chain, a.screens[at].hashes[a.screens[at].hashes.len() - 1]), "the link") }; return true }
+            if k is .Char("y") { if !a.screens[at].hashes.is_empty() { a.to_clipboard(a.sent_link(a.screens[at].hashes[a.screens[at].hashes.len() - 1]), if a.play { "the transaction hash" } else { "the link" }) }; return true }
             return false
         }
         .Result => { if k is .Escape | .Enter { a.leave_review(); return true }; return false }

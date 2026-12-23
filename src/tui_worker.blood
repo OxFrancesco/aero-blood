@@ -197,7 +197,7 @@ priv fn read_list(mut c: Client, list: List, t: Task) -> str needs { Rpc, std.sy
 }
 
 /// Builds a deposit into an existing pool and what the review says about it.
-priv fn plan_deposit(mut c: Client, lp: str, lead: u64, amount: str, range: Option<RangeAsk>, slippage: f64, native: bool, stake: bool) -> ActionView needs { Rpc, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn plan_deposit(mut c: Client, lp: str, lead: u64, amount: str, range: Option<RangeAsk>, slippage: f64, native: bool, stake: bool) -> ActionView needs { std.sys.Env, Rpc, std.sys.Clock, std.sys.Random } fails { Error } {
     let .Some(found) = c.get_pool_by_address(Address.parse(lp)?)? else { fail bad("This pool can't be found any more") }
     let pool = found
     if native {
@@ -236,7 +236,7 @@ priv fn checked_ticks(info: PoolInfo, range: Option<RangeAsk>, lead: u64) -> (i6
 
 /// Creates a pool with a first deposit. The contracts want the tokens in the order of their
 /// addresses, so everything turns round together when they were chosen the other way.
-priv fn plan_new_pool(mut c: Client, n: NewPool) -> ActionView needs { Rpc, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn plan_new_pool(mut c: Client, n: NewPool) -> ActionView needs { std.sys.Env, Rpc, std.sys.Clock, std.sys.Random } fails { Error } {
     let .Some(first) = c.get_token(n.first)? else { fail bad("The first token can't be found") }
     let .Some(second) = c.get_token(n.second)? else { fail bad("The second token can't be found") }
     if first.address == second.address { fail bad("Choose two different tokens. ${terminal_text(first.symbol)} and ${terminal_text(second.symbol)} are the same one here.") }
@@ -267,7 +267,7 @@ priv fn plan_new_pool(mut c: Client, n: NewPool) -> ActionView needs { Rpc, std.
 }
 
 /// Checks the balances, builds the transactions and says what they do.
-priv fn finish_deposit(c: Client, quote: DepositQuote, info: PoolInfo, more: [Fact], slippage: f64, stake: bool, notes: [str]) -> ActionView needs { Rpc, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn finish_deposit(c: Client, quote: DepositQuote, info: PoolInfo, more: [Fact], slippage: f64, stake: bool, notes: [str]) -> ActionView needs { Rpc, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Error } {
     let pool: view Pool = quote.pool
     let owner = c.signer()?
     for side in [(pool.token0.clone(), quote.amount0), (pool.token1.clone(), quote.amount1)] {
@@ -283,7 +283,7 @@ priv fn finish_deposit(c: Client, quote: DepositQuote, info: PoolInfo, more: [Fa
     let summary = [x.clone() for x in notes]
     summary.push("token0 asset: ${pool.token0.id_text()}")
     summary.push("token1 asset: ${pool.token1.id_text()}")
-    ActionView { json: deposit_json(txs), facts, summary, plan: .Some(Execution.new(c.settings.chain_id, owner, txs)?) }
+    ActionView { json: deposit_json(txs), facts, summary, plan: .Some(Execution.new(signing_chain(c.settings.chain_id), owner, txs)?) }
 }
 
 priv fn deposit_json(txs: [Tx]) -> str {
@@ -539,7 +539,7 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
             resolve_tokens(mut c, action, mut p, false)?
             let result = execute_action(mut c, action, p)?
             let plan: Option<Execution> = if result.transactions.is_empty() { .None }
-                else { .Some(Execution.new(t.chain, Address.parse(p.text("wallet") ?? "")?, result.transactions)?) }
+                else { .Some(Execution.new(signing_chain(t.chain), Address.parse(p.text("wallet") ?? "")?, result.transactions)?) }
             let facts = review_facts(action, result.json, p.num("slippage") ?? 0.01)
             for l in result.summary {
                 let at: Option<u64> = (try l.find(": ")).ok()

@@ -92,7 +92,7 @@ priv fn run_action(action: Action, move p: Params, c: Command, move typed: Match
     let mine = if active is .Some(w) { if account is .Some(a) { a == w.address() } else { false } } else { false }
     let owner = account ?? ADDRESS_ZERO
     let balanced = result.transactions.is_empty()
-    if style.readable && !balanced { say_line(plan_text(style, action, result.json, result.summary, result.transactions, id, owner, client.settings.native_symbol)) }
+    if style.readable && !balanced { say_line(plan_text(style, action, result.json, result.summary, result.transactions, signing_chain(id), owner, client.settings.native_symbol)) }
     if style.readable && action is .Swap { if short_of(mut client, request, owner) is .Some(text) { say_line("\n${style.ink(YELLOW, text)}") } }
     if dry_run || !mine {
         if style.readable {
@@ -111,18 +111,18 @@ priv fn run_action(action: Action, move p: Params, c: Command, move typed: Match
         return
     }
     if balanced { say_line("Already balanced. No transactions needed."); return }
-    let plan = Execution.new(id, owner, result.transactions)?
+    let plan = Execution.new(signing_chain(id), owner, result.transactions)?
     let count = result.transactions.len()
     // With the result piped, the plan is still shown to the person who has to confirm it.
     let beside = !style.readable && std.sys.Stdio.is_tty(2)
-    if beside { say_err(plan_text(Style { readable: true, color: false, width: 80 }, action, result.json, result.summary, result.transactions, id, owner, client.settings.native_symbol)) }
+    if beside { say_err(plan_text(Style { readable: true, color: false, width: 80 }, action, result.json, result.summary, result.transactions, signing_chain(id), owner, client.settings.native_symbol)) }
     else if !style.readable { say_err("Chain ${plan.chain_id}, sender ${owner.text()}\nPlan: ${kebab(action.name())} ($count transaction${if count == 1 { "" } else { "s" }}${if (for t in result.transactions { if t.is_approval() { break true } } else { false }) { ", approvals first" } else { "" }})\n${join(result.summary, "\n")}") }
     if !m.flag("yes") {
         if !std.sys.Stdio.is_tty(0) || (!style.readable && !std.sys.Stdio.is_tty(2)) { fail bad("There is no terminal to confirm in. Add --yes to sign and send, or --dry-run to preview.") }
         if !confirm(if style.readable || beside { "\nSign and send?" } else { "Sign and broadcast?" })? { ask_text("Cancelled. Nothing was sent.\n"); return }
     }
     let hashes = sign_and_send(mut plan, client.settings.rpc_url)?
-    if style.readable { say_line(sent_text(style, id, hashes)); return }
+    if style.readable { say_line(sent_text(style, signing_chain(id), hashes)); return }
     let j = Json.new()
     j.obj()
     j.f_str("status", "sent")
@@ -312,7 +312,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let chain = (ready.num("chain") ?? DEFAULT_CHAIN.to_f64()).to_u64()
     let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
     provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(config), Rpc.Http([]), Rpc.Saved(lists_dir()), Curve } {
-        if ready.path[1] == "tui" {
+        if ready.path[1] == "play" && !is_play() {
+            return try { launch_play()? } catch { Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 } }
+        }
+        if ready.path[1] == "play" {
+            let prepared: Result<(), Error> = try prepare_play()
+            if prepared is .Err(e) { std.sys.Stdio.eprintln(e.message); return 1 }
+        }
+        if ready.path[1] == "tui" || ready.path[1] == "play" {
             return provide { std.sys.Env.Snapshot, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
                 try { run_tui()? } catch { Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 } }
             }

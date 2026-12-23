@@ -81,6 +81,7 @@ priv fn wallet_tx_json(tx: Tx) -> str {
 /// nothing left to sign needs none.
 pub fn send_with_wallet(mut plan: Execution, url: str, active: ActiveWallet, key: Option<[u8; 32]>) -> Vec<str> needs { Rpc, Curve, Stop, WalletIo } fails { Error } {
     let chain_id = plan.chain_id
+    if is_play() && !(active is .Local(_)) { fail bad("Play money only uses its own wallet") }
     if !plan.needs_signer() || active is .Local(_) {
         return send_plan(mut plan, url, "local wallet", key, { ask =>
             match ask {

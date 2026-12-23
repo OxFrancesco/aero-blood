@@ -86,7 +86,8 @@ pub struct SavedAnswer { pub data: str, pub saved_ms: u64 }
 
 pub fn cache_root() -> str needs { std.sys.Env } {
     if std.sys.Env.var("AERO_CACHE_DIR") is .Some(dir) { return dir.clone() }
-    std.path.join(std.sys.Env.var("XDG_CACHE_HOME") ?? std.path.join(home_dir(), ".cache"), "aero")
+    let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    std.path.join(if base.is_empty() { std.path.join(home_dir(), ".cache") } else { base }, "aero")
 }
 
 priv fn snapshot_path(key: str) -> str needs { std.sys.Env } {

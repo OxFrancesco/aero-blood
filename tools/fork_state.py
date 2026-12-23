@@ -3,7 +3,8 @@
 
 anvil asks for storage one slot at a time, which takes minutes for a list of pools. This asks the
 node which slots a call reads, fetches them a hundred at a time and answers anvil from memory.
-Start it, send the calls you will make to it, then POST /fill once.
+Start it, send the calls you will make to it, then POST /fill once. POST /want takes a list of
+[address, slot] to fetch as well.
 
     python3 tools/fork_state.py <port> <block> <cache file>
 """
@@ -108,6 +109,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers['content-length'] or 0))
         try:
             if self.path == '/fill': out = fill()
+            elif self.path == '/want': wanted.update(map(tuple, json.loads(body))); out = {'wanted': len(wanted)}
             elif self.path == '/quiet': tracing[0] = False; out = {}
             elif self.path == '/save': save(); out = {'misses': misses[0], 'kept': len(kept), 'last': missed[-3:]}
             else:

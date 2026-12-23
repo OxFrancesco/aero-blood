@@ -441,3 +441,13 @@ test "wallet names lose what a terminal would act on" {
     assert clean_peer("Käse 🦊") == "Käse 🦊"
     assert clean_peer(std.enc.hex_str([0u8; 100])).len() == 120
 }
+
+test "play money never sends a plan for a real network" {
+    provide { SendTest, Rpc.Fees("0x1", "0x1") } {
+        std.sys.Env.TestControl.set("AERO_PLAY", "http://127.0.0.1:18546")
+        let who = Address.parse("0x1111111111111111111111111111111111111111")?
+        let plan = Execution.new(8453, who, [Tx { from: who, to: who, data: [], value: u(1) }])?
+        let sent: Result<Vec<str>, Error> = try send_plan(mut plan, "http://127.0.0.1:18546", "test", .None, { _ => .Refused { why: "asked" } })
+        assert((if sent is .Err(e) { e.message.contains("real network") } else { false }))
+    }
+}

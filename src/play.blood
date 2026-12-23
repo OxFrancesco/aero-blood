@@ -1,0 +1,156 @@
+namespace aero
+
+// Play money: the app on a private copy of Base, with a throwaway wallet. The copy runs on this
+// computer and never asks the real network anything. What is signed here is for chain 31337, which
+// no real network accepts.
+
+/// The block the copy was made at, and its time. `tools/play_state.py` makes the copy.
+const PLAY_BLOCK: u64 = 74203512
+const PLAY_TIME: u64 = 1798031078
+const PLAY_STATE: str = "https://github.com/OxFrancesco/aero-blood/releases/download/play-74203512/state.json.gz"
+pub const PLAY_PASSPHRASE: str = "play money"
+
+/// Checks for anvil and downloads the copy of Base into this run's folder first, so that only a whole
+/// one gets the name that later runs look for.
+const FETCH_SCRIPT: str = """
+state=$$1; run=$$2; url=$$3
+if ! command -v anvil >/dev/null && [ ! -x "$$HOME/.foundry/bin/anvil" ]; then
+  echo "aero play needs anvil, which runs the private copy of Base. Install it with:" >&2
+  echo "  curl -L https://foundry.paradigm.xyz | bash && ~/.foundry/bin/foundryup" >&2
+  exit 1
+fi
+[ -s "$$state" ] && exit 0
+for tool in curl gzip; do command -v $$tool >/dev/null || { echo "aero play needs $$tool to download the copy of Base." >&2; exit 1; }; done
+echo "Downloading the copy of Base. This happens once." >&2
+curl -fL --progress-bar --retry 2 -o "$$run/state.gz" "$$url" && gzip -dc "$$run/state.gz" >"$$run/state" && [ -s "$$run/state" ] && mv "$$run/state" "$$state" && exit 0
+echo "The download failed. Check your connection and try again." >&2
+exit 1
+"""
+
+/// Starts the copy, then this program again inside it, and stops the copy at the end. Everything the app
+/// keeps goes into this run's folder.
+const PLAY_SCRIPT: str = """
+own=$$1; state=$$2; run=$$3; port=$$4; block=$$5; time=$$6; pass=$$7
+anvil=$$(command -v anvil) || anvil=$$HOME/.foundry/bin/anvil
+"$$anvil" --host 127.0.0.1 --port "$$port" --network base --chain-id 31337 --number "$$block" --timestamp "$$time" --block-base-fee-per-gas 5000000 --gas-limit 400000000 --block-time 1 --mixed-mining --accounts 1 --load-state "$$state" --silent >"$$run/anvil.log" 2>&1 &
+copy=$$!
+trap 'kill "$$copy" 2>/dev/null; wait "$$copy" 2>/dev/null' EXIT
+trap 'exit 130' INT TERM HUP
+unset DUNE_API_KEY SUGAR_DUNE_API_KEY
+AERO_PLAY="http://127.0.0.1:$$port" SUGAR_WALLET_DIR="$$run/wallet" SUGAR_WALLET_PASSPHRASE="$$pass" AERO_INDEX_DIR="$$run/indices" AERO_CACHE_DIR="$$run/cache" XDG_CACHE_HOME="$$run/cache" "$$own" play <&1
+code=$$?
+[ $$code = 0 ] || tail -n 5 "$$run/anvil.log" >&2
+exit $$code
+"""
+
+/// Runs `aero play` outside the copy: starts one, with a folder of its own for everything it keeps.
+pub fn launch_play() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    if !is_interactive() { fail bad("aero play needs a terminal") }
+    let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    let dir = std.path.join(std.path.join(if base.is_empty() { std.path.join(home_dir(), ".cache") } else { base }, "aero"), "play")
+    let run = std.path.join(dir, "run-${std.sys.Process.pid()}-${(std.Uuid.v4() ?? std.Uuid.nil()).text()}")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        // The name is new, so this never opens a folder that was already there.
+        std.sys.Fs.create_dir_mode(run, 0o700)?
+    } catch { std.sys.IoError { kind, path } => fail file_error(std.sys.IoError { kind, path }, "mkdir", run) }
+    clear_ended_runs(dir)
+    let state = std.path.join(dir, "base-$PLAY_BLOCK.json")
+    let code = shell(FETCH_SCRIPT, [state.clone(), run.clone(), PLAY_STATE])
+    if code == 0 {
+        if play_port() is .Some(port) {
+            let own: Option<str> = try { std.sys.Process.self_path()? }
+            code = shell(PLAY_SCRIPT, [own ?? "aero", state, run.clone(), "$port", "$PLAY_BLOCK", "$PLAY_TIME", PLAY_PASSPHRASE])
+        } else { std.sys.Stdio.eprintln("no free port on this computer"); code = 1 }
+    }
+    let _cleared: Option<()> = try { std.sys.Fs.remove_tree(run)? }
+    code
+}
+
+priv fn shell(script: str, args: [str]) -> u8 needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", script.clone(), "aero"]
+    for a in args { command.args.push(a.clone()) }
+    command.stdout = .Inherit
+    command.stderr = .Inherit
+    let done: Option<std.sys.Output> = try { std.sys.Process.run_status(command)? }
+    if done is .Some(o) { if o.status is .Code { code } { return code } }
+    1
+}
+
+const DAY_NS: i64 = 86_400_000_000_000
+
+/// Clears what runs left behind when their window was closed: folders with a name this program gives, a
+/// day old, whose process is gone.
+priv fn clear_ended_runs(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let found: Option<Vec<std.sys.DirEntry>> = try { std.sys.Fs.list(dir)? }
+    for x in found ?? [] {
+        let parts = x.name.split("-")
+        if !(x.kind is .Dir) || parts.len() != 7 || parts[0] != "run" { continue }
+        let maker: Option<u64> = try { std.num.parse_u64(parts[1])? }
+        let .Some(pid) = maker else { continue }
+        let path = std.path.join(dir, x.name)
+        let about: Option<std.sys.Stat> = try { std.sys.Fs.stat(path)? }
+        let .Some(s) = about else { continue }
+        if now_ms().to_i64() * 1_000_000 - s.modified.ns < DAY_NS { continue }
+        let gone = try { std.sys.Process.kill(pid, 0)?; false } catch { std.os.Errno { code } => code == std.os.ESRCH }
+        if gone { let _: Option<()> = try { std.sys.Fs.remove_tree(path)? } }
+    }
+}
+
+/// Any free port.
+priv fn play_port() -> Option<u16> needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: false, backlog: 1 })?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.local_port(fd)?
+    }
+}
+
+/// Waits for the copy and puts play money in a new wallet.
+pub fn prepare_play() needs { Rpc, Curve, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let folder = std.sys.Env.var("SUGAR_WALLET_DIR") ?? ""
+    // This wallet goes into a folder that doesn't exist yet, so it can never join or replace a real one.
+    if folder.is_empty() || (std.sys.Fs.exists(folder) ?? true) { fail bad("Start play money with aero play") }
+    let settings = get_chain_settings(ROOT_CHAIN)?
+    let url = settings.rpc_url.clone()
+    let until = now_ms() + 20_000
+    while told(url, "eth_chainId", "[]") != "0x7a69" {
+        if now_ms() >= until { fail bad("The private copy of Base did not start") }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let phrase = generate_mnemonic()?
+    let who = address_of_key(derive_key(phrase)?)?
+    save_wallet_file("wallet.enc", base64(std.bytes.of_str(seal_wallet(phrase, PLAY_PASSPHRASE, who)?)))?
+    let _ = told(url, "anvil_setBalance", "[\"${who.text()}\",\"${hex_quantity(play_amount("10", 18)?)}\"]")
+    give(url, settings.stable_token, who, play_amount("25000", 6)?)?
+    give(url, settings.token, who, play_amount("10000", 18)?)?
+}
+
+priv fn told(url: str, method: str, params: str) -> str needs { Rpc } { call_once(url, method, params).text() }
+
+priv fn play_amount(text: str, decimals: u64) -> uint.U256 fails { Error } { raw_amount(text, decimals) ?? fail bad("not an amount") }
+
+/// Sets a token balance on the copy: writes the storage slot that `balanceOf` reads.
+priv fn give(url: str, token: Address, who: Address, amount: uint.U256) needs { Rpc } fails { Error } {
+    let ask = "{\"to\":\"${token.text()}\",\"data\":\"0x70a08231000000000000000000000000${cut(std.text.ascii_lower_str(who.text()), 2, 42)}\"}"
+    let read = told(url, "eth_createAccessList", "[$ask,\"latest\"]")
+    let slots: Vec<(str, str)> = []
+    let parsed: Option<()> = try {
+        let list = std.json.Cursor.new(std.bytes.of_str(read)).field("accessList")?
+        while list.next_elem()? is .Some(x) {
+            let keys = x.field("storageKeys")?
+            while keys.next_elem()? is .Some(k) { slots.push((x.field("address")?.as_str()?, k.as_str()?)) }
+        }
+    }
+    let word = "0x${std.text.from_utf8_lossy(amount.to_hex_bytes_lower())}"
+    if parsed.is_some() {
+        for s in slots {
+            let old = told(url, "eth_getStorageAt", "[\"${s.0}\",\"${s.1}\",\"latest\"]")
+            let _ = told(url, "anvil_setStorageAt", "[\"${s.0}\",\"${s.1}\",\"$word\"]")
+            if told(url, "eth_call", "[$ask,\"latest\"]") == word { return }
+            let _ = told(url, "anvil_setStorageAt", "[\"${s.0}\",\"${s.1}\",\"$old\"]")
+        }
+    }
+    fail bad("The play money could not be handed out")
+}
