@@ -105,3 +105,34 @@ test "prices beyond any pool fail or clamp instead of trapping" {
     let far: Option<uint.U256> = try { sqrt_ratio_from_price(1e200, 18, 18)? }
     assert far.is_none()
 }
+
+test "a stake splits into parts that add up to all of it" {
+    let parts = split_stake(u(100), [3_333, 3_333, 3_334])
+    assert parts.len() == 3 && dec(parts[0]) == "33" && dec(parts[1]) == "33" && dec(parts[2]) == "34"
+    let whole = split_stake(u(7), [10_000])
+    assert whole.len() == 1 && dec(whole[0]) == "7"
+}
+
+test "shares are whole hundredths of a percent" {
+    let a = "0x2A430bEbD2082d8e05D56d64DEDE8944279bbC24"
+    let good = parse_shares("$a=60.5,$a=39.5%")?
+    assert good.1 == [6_050, 3_950]
+    for text in ["$a", "$a=0", "$a=101", "$a=1.234", "$a=x", "nowhere=50"] {
+        let r: Result<(Vec<Address>, Vec<u64>), Error> = try parse_shares(text)
+        assert r.is_err()
+    }
+}
+
+test "a price nobody could trade at is ignored" {
+    assert is_backed(500_000.0, 1_000.0) && !is_backed(2_000_000.0, 1_000.0) && !is_backed(1.0 / 0.0, 1_000.0)
+}
+
+test "waits and returns read as people say them" {
+    assert wait_text(169_200) == "1 day 23 hours" && wait_text(3_660) == "1 hour 1 minute" && wait_text(5) == "1 minute"
+    assert apr_text(0.0) == "-" && apr_text(0.004) == "<0.01%" && apr_text(12.345) == "12.35%" && apr_text(241.4) == "241%" && apr_text(99_999.0) == ">9,999%"
+}
+
+test "the bridged dollar has its own name" {
+    let old = Address.parse("0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8")?
+    assert (bridged_name(42161, old) ?? "") == "USDC.e" && bridged_name(8453, old).is_none()
+}

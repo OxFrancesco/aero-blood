@@ -54,11 +54,18 @@ class Fork:
         return answer['result']
 
     def aero(self, *words, ok=True):
-        env = {**os.environ, 'SUGAR_RPC_URI_8453': self.url, 'XDG_CACHE_HOME': self.home, 'SUGAR_WALLET_DIR': self.home, 'HOME': self.home}
         clock = ['faketime', '-f', f'+{self.ahead}s'] if self.ahead else []
-        r = subprocess.run([*clock, AERO_BIN, *map(str, words), '--json'], capture_output=True, text=True, env=env, timeout=600)
+        r = subprocess.run([*clock, AERO_BIN, *map(str, words), '--json'], capture_output=True, text=True, env=self.env(), timeout=600)
         if ok and r.returncode: raise RuntimeError(f"aero {' '.join(map(str, words))}: {r.stderr.strip()[-600:]}")
         return json.loads(r.stdout) if r.returncode == 0 else r.stderr
+
+    def say(self, *words):
+        """Runs a command and returns everything it prints."""
+        clock = ['faketime', '-f', f'+{self.ahead}s'] if self.ahead else []
+        r = subprocess.run([*clock, AERO_BIN, *words], capture_output=True, text=True, env=self.env(), timeout=300)
+        return r.stdout + r.stderr
+
+    def env(self): return {**os.environ, 'SUGAR_RPC_URI_8453': self.url, 'XDG_CACHE_HOME': self.home, 'SUGAR_WALLET_DIR': self.home, 'HOME': self.home}
 
     def run(self, *words):
         """Builds a plan and executes it. Returns the plan and the receipts."""
@@ -232,6 +239,15 @@ def staking(f):
     f.pass_time(15 * 86400); before = f.balance(token); f.run('unlock', short['id']); check('withdraw an ended stake', f.balance(token) - before == 10 * 10**18)
 
 
+def alm(f):
+    """The rebalancer reports what it would do with a staked position whose range the price has left."""
+    f.run('swap', '1', 'ETH', 'USDC'); f.run('deposit', CL_POOL, '200', 'USDC', '--price-lower', '1000', '--price-upper', '1400', '--stake')
+    f.pass_time(3600); config = os.path.join(f.home, 'alm.json')
+    text = f.say('alm', 'init', '--wallet', ME, '--config', config); check('ALM settings from the position', os.path.exists(config), text[-160:] if not os.path.exists(config) else '')
+    text = f.say('serve', '--once', '--wallet', ME, '--config', config)
+    check('ALM plans a move for a staked position out of range', 'DRY-RUN plan: unstake' in text and 'stake' in text.split('deposit')[-1], ' | '.join(l.strip() for l in text.splitlines())[-600:])
+
+
 def upgrade(f):
     f.rpc('anvil_setBalance', OLD_ESCROW, hex(10**18))
     f.rpc('eth_sendTransaction', {'from': OLD_ESCROW, 'to': OLD_AERO, 'data': '0xa9059cbb' + ME[2:].rjust(64, '0') + hex(100 * 10**18)[2:].rjust(64, '0'), 'gas': hex(500000)})
@@ -256,7 +272,7 @@ def ask(path): return json.load(urllib.request.urlopen(urllib.request.Request(UP
 
 WARM = os.environ.get('AERO_WARM', '')
 failures, AERO_TOKEN, ETH_PRICE = [], '', [0]
-GROUPS = {'swaps': swaps, 'cl': lambda f: liquidity(f, CL_POOL, 'CL'), 'basic': lambda f: liquidity(f, BASIC_POOL, 'basic'), 'fees': fees, 'staking': staking, 'upgrade': upgrade}
+GROUPS = {'swaps': swaps, 'cl': lambda f: liquidity(f, CL_POOL, 'CL'), 'basic': lambda f: liquidity(f, BASIC_POOL, 'basic'), 'fees': fees, 'staking': staking, 'alm': alm, 'upgrade': upgrade}
 if len(ONLY) != 1:
     # The groups run side by side, each on its own fork.
     cache = os.path.expanduser('~/.cache/aero-fork'); os.makedirs(cache, exist_ok=True)
