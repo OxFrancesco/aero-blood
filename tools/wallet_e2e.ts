@@ -270,7 +270,7 @@ async function walletconnect() {
   script.push('send')
   const again = h.run(`executions resume --id ${id}`, ['y'])
   await acknowledged()
-  check('the CLI applies an update it missed, then finishes the plan', await again.exited === 0 && h.journal(id).status === 'complete' && JSON.parse(readFileSync(join(h.dir, 'walletconnect-session.json'), 'utf8')).chains.includes(130), again.output)
+  check('the CLI applies an update it missed, then finishes the plan', await again.exited === 0 && h.journal(id).status === 'complete' && JSON.parse(readFileSync(join(h.dir, 'walletconnect-session.json'), 'utf8')).chains.includes(57073), again.output)
 
   const gone = h.run('wallet disconnect')
   check('disconnecting reaches the phone', await gone.exited === 0 && await until('session_delete', () => ended) && !readdirSync(h.dir).some((name) => name.startsWith('walletconnect')), gone.output)

@@ -239,6 +239,28 @@ def staking(f):
     f.pass_time(15 * 86400); before = f.balance(token); f.run('unlock', short['id']); check('withdraw an ended stake', f.balance(token) - before == 10 * 10**18)
 
 
+def stocks(f):
+    f.run('swap', '2', 'ETH', 'USDC'); held = lambda: {x['symbol']: float(x.get('balance') or 0) for x in f.aero('stocks', 'list', '--wallet', ME)}
+    f.run('stocks', 'buy', '300', 'NVDAc'); got = held()['NVDAc']; check('buy a stock', got > 0, f'{got} NVDAc for 300 USDC')
+    f.run('stocks', 'sell', f'{got / 2:.6f}', 'NVDAc'); check('sell half of it', abs(held()['NVDAc'] - got / 2) < got / 100)
+    f.aero('index', 'create', 'pair', 'AAPLc=50,GOOGLc=50'); plan, _ = f.run('index', 'rebalance', 'pair', '--cash', '200')
+    now = held(); check('a basket in one transaction', now['AAPLc'] > 0 and now['GOOGLc'] > 0, f"{now['AAPLc']} AAPLc, {now['GOOGLc']} GOOGLc in {len(plan['transactions'])} transactions")
+
+
+def pools(f):
+    f.run('swap', '2', 'ETH', 'USDC'); f.run('stocks', 'buy', '500', 'NVDAc'); f.run('swap', '0.5', 'ETH', 'AERO')
+    mine = lambda: {p['pool']['symbol']: p for p in f.aero('positions', '--owner', ME)}
+    f.run('deposit', '--token0', 'AERO', '--token1', 'NVDAc', '--pool-type', 'volatile', '--amount0', '100', '--amount1', '0.2', '--use-decimals')
+    made = [n for n in mine() if n.startswith('vAMM')]; check('create a volatile pool', len(made) == 1, made)
+    before = f.balance('ETH'); f.run('deposit', '--token0', 'ETH', '--token1', 'NVDAc', '--pool-type', 'cl', '--tick-spacing', '200', '--initial-price', '8', '--price-lower', '4', '--price-upper', '16', '--amount0', '0.05', '--use-decimals')
+    made = [p for n, p in mine().items() if n.startswith('CL200')]; check('create a concentrated pool, paid in ETH', len(made) == 1 and before - f.balance('ETH') >= 49 * 10**15, [(p['pool']['symbol'], p['amount_token0'], p['amount_token1']) for p in made])
+    stable = next(p for p in f.aero('pools', 'USDC', '--pool-type', 'stable') if p['tvl'] > 100_000 and p['gauge_alive'])
+    other = stable['token1'] if stable['token0']['symbol'] == 'USDC' else stable['token0']
+    f.run('swap', '300', 'USDC', other['address']); f.run('deposit', stable['lp'], '100', 'USDC', '--stake')
+    got = [p for p in f.aero('positions', '--owner', ME) if p['pool']['lp'] == stable['lp']]; check('deposit and stake in a stable pool', len(got) == 1 and got[0]['staked'] != '0', stable['symbol'])
+    f.run('withdraw', stable['lp']); check('leave it again', not [p for p in f.aero('positions', '--owner', ME) if p['pool']['lp'] == stable['lp'] and (p['staked'] != '0' or p['amount_token0'] != '0')])
+
+
 def alm(f):
     """The rebalancer reports what it would do with a staked position whose range the price has left."""
     f.run('swap', '1', 'ETH', 'USDC'); f.run('deposit', CL_POOL, '200', 'USDC', '--price-lower', '1000', '--price-upper', '1400', '--stake')
@@ -254,7 +276,7 @@ def upgrade(f):
     before = f.balance(token_of(f)); f.run('upgrade', '100'); check('upgrade old AERO', f.balance(token_of(f)) - before == 100 * 10**18, f'{(f.balance(token_of(f)) - before) / 1e18} AERO')
 
 
-READS = (['quote', '1', 'ETH', 'USDC'], ['quote', '3', 'ETH', 'USDC'], ['quote', '5', 'ETH', 'USDC'], ['quote', '20', 'ETH', 'USDC'], ['quote', '4000', 'USDC', 'ETH'], ['quote', '20000', 'USDC', 'ETH'], ['quote', '500', 'USDC', 'ETH'], ['quote', '1', 'ETH', 'AERO'], ['quote', '10', 'AERO', 'USDC'], ['positions', '--owner', HOLDER], ['pools', 'ETH', 'USDC'], ['stakes', HOLDER])
+READS = (['quote', '1', 'ETH', 'USDC'], ['quote', '3', 'ETH', 'USDC'], ['quote', '5', 'ETH', 'USDC'], ['quote', '20', 'ETH', 'USDC'], ['quote', '4000', 'USDC', 'ETH'], ['quote', '20000', 'USDC', 'ETH'], ['quote', '500', 'USDC', 'ETH'], ['quote', '1', 'ETH', 'AERO'], ['quote', '10', 'AERO', 'USDC'], ['positions', '--owner', HOLDER], ['pools', 'ETH', 'USDC'], ['stakes', HOLDER], ['quote', '300', 'USDC', 'NVDAc'], ['quote', '100', 'USDC', 'AAPLc'], ['quote', '100', 'USDC', 'GOOGLc'], ['quote', '0.5', 'ETH', 'AERO'], ['pools', 'USDC', '--pool-type', 'stable'])
 
 
 def warm():
@@ -272,7 +294,7 @@ def ask(path): return json.load(urllib.request.urlopen(urllib.request.Request(UP
 
 WARM = os.environ.get('AERO_WARM', '')
 failures, AERO_TOKEN, ETH_PRICE = [], '', [0]
-GROUPS = {'swaps': swaps, 'cl': lambda f: liquidity(f, CL_POOL, 'CL'), 'basic': lambda f: liquidity(f, BASIC_POOL, 'basic'), 'fees': fees, 'staking': staking, 'alm': alm, 'upgrade': upgrade}
+GROUPS = {'swaps': swaps, 'cl': lambda f: liquidity(f, CL_POOL, 'CL'), 'basic': lambda f: liquidity(f, BASIC_POOL, 'basic'), 'fees': fees, 'staking': staking, 'alm': alm, 'stocks': stocks, 'pools': pools, 'upgrade': upgrade}
 if len(ONLY) != 1:
     # The groups run side by side, each on its own fork.
     cache = os.path.expanduser('~/.cache/aero-fork'); os.makedirs(cache, exist_ok=True)

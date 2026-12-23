@@ -7,7 +7,7 @@ Checked on 23 December 2026 against [app.aero.xyz/docs/security](https://app.aer
 - One set of contracts on Base (the root), Ethereum, OP, Arbitrum, Ink, Robinhood Chain, Arc and Elysium. Aerodrome's and Velodrome's pools, gauges, voter and router are separate contracts that still work but earn nothing.
 - There is no Sugar contract. Pools are listed by three factories, and Base has 1,242 (867 concentrated, 345 volatile, 30 stable).
 - There are no weekly epochs. AERO rewards stream to a pool while stakers allocate to it. An allocation can change every 47 hours.
-- veAERO became sAERO: 26 to 208 weeks, or permanent.
+- veAERO became sAERO: up to 208 weeks, or permanent. A one-week stake works too.
 - A gauge exists for a pool only after it's created, and pays only when activated. Leaving a gauge too early forfeits part of the rewards.
 - Two tokens on Base are called AERO. The current one is `0x3f5b...a4Ee`; `0x9401...8631` is the old one and converts 1:1.
 
