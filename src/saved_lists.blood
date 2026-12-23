@@ -43,6 +43,25 @@ pub fn forget_lists() needs { std.sys.Env, std.sys.Fs } {
     for e in entries { if e.name.ends_with(".txt") { remove_quiet(std.path.join(dir, e.name)) } }
 }
 
+/// How old the oldest saved list is, or 0 when there is none.
+pub fn lists_age_ms() -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let dir = lists_dir()
+    if dir.is_empty() { return 0 }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0 }
+    let oldest: u64 = 0
+    for e in entries {
+        if !e.name.ends_with(".txt") { continue }
+        let text: Option<str> = try { read_file(std.path.join(dir, e.name))? }
+        for l in (text ?? "").lines() {
+            let at: Option<u64> = try { std.num.parse_u64(l)? }
+            let now = now_ms()
+            if at is .Some(t) { if now > t { oldest = std.num.max(oldest, now - t) } }
+            break
+        }
+    }
+    oldest
+}
+
 /// Lines of `key 0xresult` after the time they were saved.
 priv fn read_scan(path: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock } {
     let out: Map<str, str> = Map.new()

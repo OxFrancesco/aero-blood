@@ -1,0 +1,311 @@
+namespace aero
+
+// Questions for what a command line left out, and the short command that would have said it all.
+
+priv fn duration_words(seconds: u64) -> str {
+    for u in [(31_536_000u64, "y"), (2_592_000u64, "m"), (604_800u64, "w"), (86_400u64, "d")] { if seconds > 0 && seconds % u.0 == 0 { return "${seconds / u.0}${u.1}" } }
+    "${seconds}s"
+}
+
+priv fn fraction_words(text: str) -> str { "${trim_zeros(fixed(js_number(text) * 100.0, 4))}%" }
+
+/// The shortest command line with these values.
+pub fn short_command(c: Command, m: Matches) -> str {
+    let words: Vec<str> = []
+    let used: Vec<str> = ["json", "use-decimals", "pair-0", "pair-1", "side-amount", "side-token"]
+    let human = m.flag("use-decimals")
+    let take = if human || !(c.short is .Trade | .Lock) { ["amount"] } else { [""] }
+    let names: Vec<str> = match c.short {
+        .None => []
+        .Names(list) => [n.clone() for n in list]
+        .Trade => [take[0].clone(), "from-token", "to-token"]
+        .Pair => ["token0", "token1"]
+        .Stock => ["amount", "stock"]
+        .Deposit => ["pool", "side-amount", "side-token"]
+        .Withdraw => [if m.values.contains("position") { "position" } else { "pool" }, "fraction"]
+        .Position => [if m.values.contains("position") { "position" } else { "pool" }]
+        .Lock => [take[0].clone(), "lock-duration-seconds"]
+    }
+    // A position number says which pool it's in.
+    if c.short is .Withdraw | .Position { used.push("pool") }
+    for n in names {
+        used.push(n.clone())
+        if m.text(n) is .Some(v) { words.push(if n == "fraction" { fraction_words(v) } else if n == "lock-duration-seconds" { duration_words(js_number(v).to_u64()) } else { v.clone() }) }
+    }
+    for f in c.flags {
+        if used.contains(f.name) { continue }
+        let .Some(v) = m.text(f.name) else { continue }
+        if f.kind is .Boolean { if is_true(v) { words.push("--${f.name}") }; continue }
+        if f.name == "chain" { if js_number(v).to_u64() == DEFAULT_CHAIN { continue }; words.push("--chain"); words.push(network_name(js_number(v).to_u64())); continue }
+        words.push("--${f.name}")
+        words.push(if f.name == "slippage" { fraction_words(v) } else { v.clone() })
+    }
+    let out = join(m.path, " ")
+    for w in words { out.push(" "); out.push(shell_word(w)) }
+    out
+}
+
+/// Asks until the answer is a positive number of whole tokens.
+pub fn ask_amount(question: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
+    loop {
+        let text = prompt_line("$question ", false)?.trim().clone()
+        if is_human_amount(text) { return text }
+        say_line("  Enter a number, such as 0.1 or 250.")
+    }
+}
+
+priv fn pick_from(label: str, titles: [str]) -> u64 needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
+    let notes: Vec<str> = []
+    for _ in titles { notes.push("") }
+    let .Some(i) = choose(label, titles, notes)? else { fail bad("cancelled") }
+    i
+}
+
+/// Asks for the missing values that don't depend on the chain.
+pub fn ask_missing(c: Command, mut m: Matches, names: [str]) needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
+    for name in names {
+        match c.short {
+            .Trade | .Withdraw | .Position | .Deposit => continue
+            .Stock => {
+                if name == "stock" {
+                    let all = stock_catalog()
+                    let titles: Vec<str> = []
+                    for s in all { titles.push("${fit(s.symbol, 8)}${s.name}") }
+                    m.values.insert("stock", all[pick_from("Which stock?", titles)?].symbol.clone())
+                } else { m.values.insert("amount", ask_amount(if m.path[2] == "buy" { "How much USDC do you want to spend?" } else { "How many tokens do you want to sell?" })?) }
+                continue
+            }
+            .Lock => {
+                if name == "amount" { m.values.insert("amount", ask_amount("How much ${if (m.num("chain") ?? 8453.0) == 8453.0 { "AERO" } else { "VELO" }} do you want to lock?")?); m.values.insert("use-decimals", "true") }
+                else {
+                    let times: [(str, u64); 5] = [("1 week", 604_800u64), ("1 month", 2_592_000u64), ("6 months", 15_552_000u64), ("1 year", 31_536_000u64), ("4 years, the most votes", 126_144_000u64)]
+                    let titles = [t.0.clone() for t in times]
+                    m.values.insert("lock-duration-seconds", "${times[pick_from("For how long?", titles)?].1}")
+                }
+                continue
+            }
+            _ => {}
+        }
+        for f in c.flags {
+            if f.name != name { continue }
+            let words = value_words(m.path, name)
+            if f.kind is .Int { m.values.insert(name.clone(), ask_value(f, false)?); continue }
+            loop {
+                let text = prompt_line("${std.text.upper(cut(words, 0, 1))}${cut(words, 1, words.len())}: ", false)?.trim().clone()
+                if !text.is_empty() { m.values.insert(name.clone(), text); break }
+            }
+        }
+    }
+}
+
+/// What a command line left open that only the chain can answer.
+priv struct Dialogue { interactive: bool, asked: bool = false }
+
+/// How a person would type this token.
+priv fn token_word(tokens: [Token], t: Token) -> str { if exact_token(tokens, t.symbol).is_some() { t.symbol.clone() } else { t.id_text() } }
+
+/// Finds the token `raw` names. A person picks one when it isn't clear.
+priv fn find_listed(mut c: Client, raw: str, label: str, mut ask: Dialogue) -> Token
+    needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs } fails { Error }
+{
+    let listed: Vec<Token> = waiting_for("Reading the token list", { => try { c.get_all_tokens(true)? } })?
+    let tokens = dedupe_tokens(listed)
+    if exact_token(tokens, raw) is .Some(t) { return t }
+    // The saved list may be older than the token.
+    if !raw.is_empty() && search_tokens(tokens, raw, 1).is_empty() && lists_age_ms() > 600_000 {
+        forget_lists()
+        c.invalidate()
+        let again: Vec<Token> = waiting_for("Looking for $raw", { => try { c.get_all_tokens(true)? } })?
+        tokens = dedupe_tokens(again)
+        if exact_token(tokens, raw) is .Some(t) { return t }
+    }
+    if ask.interactive {
+        let start = raw.clone()
+        if !raw.is_empty() && search_tokens(tokens, raw, 1).is_empty() { say_line("No listed token is called \"${terminal_text(raw)}\"."); start = "" }
+        ask.asked = true
+        let .Some(t) = pick_token(label, tokens, start)? else { fail bad("cancelled") }
+        return t
+    }
+    let close: Vec<str> = []
+    for t in search_tokens(tokens, raw, 4) { close.push("${terminal_text(t.symbol)} (${t.id_text()})") }
+    if close.is_empty() { fail bad("No listed token is called \"$raw\" on ${chain_title(c.settings.chain_id)}. Check the spelling, or give its 0x address.") }
+    let same: u64 = 0
+    for t in tokens { if std.text.lower(t.symbol) == std.text.lower(raw) { same += 1 } }
+    fail bad(if same > 1 { "$same tokens are called \"$raw\": ${join(close, ", ")}. Give the 0x address of the one you mean." } else { "No listed token is called \"$raw\". Close matches: ${join(close, ", ")}." })
+}
+
+/// Turns token symbols into addresses. Explicit addresses pass through, so an unlisted token can
+/// be used on purpose.
+pub fn settle_tokens(mut c: Client, action: Action, mut p: Params, mut m: Matches, mut ask: Dialogue)
+    needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs } fails { Error }
+{
+    for x in [("from_token", "Pay with"), ("to_token", "Receive"), ("token0", "First token"), ("token1", "Second token")] {
+        let needed = action is .Swap | .Quote && (x.0 == "from_token" || x.0 == "to_token")
+        if !p.has(x.0) && !needed { continue }
+        let raw = p.text(x.0) ?? ""
+        if raw.starts_with("0x") { continue }
+        let t = find_listed(mut c, raw, x.1, mut ask)?
+        p.set(x.0, .Text(t.id_text()))
+        m.values.insert(kebab(x.0), token_word(c.get_all_tokens(true)?, t))
+    }
+}
+
+/// Asks how much to swap, showing what the wallet has.
+priv fn ask_swap_amount(mut c: Client, mut p: Params, mut m: Matches, account: Option<Address>, mut ask: Dialogue)
+    needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { Error }
+{
+    if p.has("amount") || !ask.interactive { return }
+    let .Some(t) = c.get_token(p.text("from_token") ?? "")? else { return }
+    let have = ""
+    if account is .Some(_) {
+        let raw: Option<uint.U256> = try { waiting_for("Reading your balance", { => try { c.get_token_balance(t, account)? } })? }
+        if raw is .Some(x) { have = " (you have ${amount_text(units_to_f64(x, t.decimals))})" }
+    }
+    let text = ask_amount("How much ${terminal_text(t.symbol)}$have?")?
+    ask.asked = true
+    p.set("amount", .Text(text.clone()))
+    p.set("use_decimals", .Flag(true))
+    m.values.insert("amount", text)
+    m.values.insert("use-decimals", "true")
+}
+
+/// Lets a person choose one of their positions that the action applies to.
+priv fn pick_position(mut c: Client, action: Action, mut p: Params, mut m: Matches, owner: Address, mut ask: Dialogue)
+    needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { Error }
+{
+    let all = waiting_for("Reading your positions", { => try { c.get_positions(.Some(owner))? } })?
+    let j = Json.new()
+    j.arr()
+    for x in all { position_json(x, mut j) }
+    j.end_arr()
+    let parsed: Option<Vec<PositionLine>> = try { position_lines(j.text())? }
+    let lines = parsed ?? []
+    if lines.is_empty() { fail bad("This wallet has no positions on ${chain_title(c.settings.chain_id)}. Add one with: aero deposit") }
+    let wants_staked = action is .Unstake | .ClaimEmissions
+    let fit_for: Vec<PositionLine> = []
+    let filled: u64 = 0
+    for l in lines {
+        if l.is_empty() || ((action is .Withdraw | .Stake) && l.holds == "-") { continue }
+        filled += 1
+        if l.staked == wants_staked { fit_for.push(l.clone()) }
+    }
+    if filled == 0 { fail bad("The positions of this wallet on ${chain_title(c.settings.chain_id)} are all empty.") }
+    if fit_for.is_empty() { fail bad(if wants_staked { "None of your positions is staked. Stake one with: aero stake" } else { "All your positions are staked. Unstake one first with: aero unstake" }) }
+    let titles: Vec<str> = []
+    for l in fit_for { titles.push("${if l.id == "0" { "" } else { "#${l.id}  " }}${l.pool}  ${l.holds}${if wants_staked && l.earned > 0.0 { "  earned ${amount_text(l.earned)}" } else { "" }}") }
+    let chosen = fit_for[pick_from("Which position?", titles)?].clone()
+    ask.asked = true
+    p.set("pool", .Text(chosen.lp.clone()))
+    m.values.insert("pool", chosen.lp)
+    if chosen.id != "0" { p.set("position", .Text(chosen.id.clone())); m.values.insert("position", chosen.id) }
+    if action is .Withdraw && !p.has("fraction") {
+        let part = ["1", "0.75", "0.5", "0.25"][pick_from("How much of it?", ["All of it", "75%", "50%", "25%"])?].clone()
+        p.set("fraction", .Text(part.clone()))
+        m.values.insert("fraction", part)
+    }
+}
+
+/// Token1 per token0 now.
+priv fn price_now(pool: Pool) -> f64 {
+    let root = u256_to_f64(pool.sqrt_ratio) / 79228162514264337593543950336.0
+    let x = root * root
+    for _ in 0..pool.token0.decimals { x = x * 10.0 }
+    for _ in 0..pool.token1.decimals { x = x / 10.0 }
+    x
+}
+
+/// A price short enough to type.
+priv fn price_word(x: f64) -> str { trim_zeros(fixed(x, if x >= 100.0 { 2 } else if x >= 0.01 { 5 } else { 14 })) }
+
+/// Fills a deposit from `0xPOOL 100 USDC`, asking a person for the pool, amount and range it lacks.
+priv fn complete_deposit(mut c: Client, mut p: Params, mut m: Matches, mut ask: Dialogue)
+    needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs } fails { Error }
+{
+    if p.has("token0") || p.has("token1") { return }
+    if !p.has("pool") {
+        let first = m.text("pair-0") ?? ""
+        let second = m.text("pair-1") ?? ""
+        if !ask.interactive { fail bad("Say which $first/$second pool. Find its address with: aero pools $first $second") }
+        let a = find_listed(mut c, first, "First token of the pool", mut ask)?
+        let b = find_listed(mut c, second, "Second token of the pool", mut ask)?
+        let found: Option<Vec<Pool>> = waiting_for("Finding ${a.symbol}/${b.symbol} pools", { => try { few_pools(mut c, [a.address, b.address], .None)? } })?
+        let pools = found ?? []
+        if found.is_none() {
+            for x in waiting_for("Finding ${a.symbol}/${b.symbol} pools", { => try { c.get_pools()? } })?.view_of() {
+                if (x.token0.address == a.address && x.token1.address == b.address) || (x.token0.address == b.address && x.token1.address == a.address) { pools.push(x.clone()) }
+            }
+        }
+        if pools.is_empty() { fail bad("There is no ${a.symbol}/${b.symbol} pool yet. To create one, see: aero deposit --help") }
+        pools.sort_by { x, y => descending(x.tvl, y.tvl) }
+        let titles: Vec<str> = []
+        for x in pools { titles.push("${fit(x.symbol, 26)} ${fit(format_usd(x.tvl), 10)} ${short_address(x.lp)}") }
+        let lp = pools[pick_from("Which pool?", titles)?].lp.text()
+        ask.asked = true
+        p.set("pool", .Text(lp.clone()))
+        m.values.insert("pool", lp)
+    }
+    let given = p.has("amount0") || p.has("amount1")
+    if given { return }
+    let address = Address.parse(p.text("pool") ?? "")?
+    let .Some(pool) = waiting_for("Reading the pool", { => aim_request(mut c, p); try { c.get_pool_by_address(address)? } })? else { fail bad("There is no pool at ${address.text()} on ${chain_title(c.settings.chain_id)}. Find one with: aero pools ETH USDC") }
+    let s0 = terminal_text(pool.token0.symbol)
+    let s1 = terminal_text(pool.token1.symbol)
+    if m.text("side-amount").is_none() {
+        if !ask.interactive { fail bad("Say how much to add, in one of the pool's tokens: aero deposit ${address.text()} 100 $s1") }
+        let which = pick_from("Give the amount in which token?", [s0.clone(), s1.clone()])?
+        let name = if which == 0 { s0.clone() } else { s1.clone() }
+        m.values.insert("side-token", name.clone())
+        m.values.insert("side-amount", ask_amount("How much $name?")?)
+        ask.asked = true
+    }
+    let wanted = std.text.lower(m.text("side-token") ?? "")
+    let is0 = wanted == std.text.lower(s0) || wanted == pool.token0.address.lower()
+    let is1 = wanted == std.text.lower(s1) || wanted == pool.token1.address.lower()
+    if is0 == is1 { fail bad("This pool holds $s0 and $s1, not ${m.text("side-token") ?? ""}. Write: aero deposit ${address.text()} ${m.text("side-amount") ?? "100"} $s1") }
+    p.set(if is0 { "amount0" } else { "amount1" }, .Text(m.text("side-amount") ?? ""))
+    p.set("use_decimals", .Flag(true))
+    if pool.is_cl() && !p.has("price_lower") && !p.has("price_upper") && !p.has("tick_lower") && !p.has("tick_upper") {
+        let now = price_now(pool)
+        let about = "1 $s0 = ${amount_text(now)} $s1 now"
+        if !ask.interactive { fail bad("${pool.symbol} is a concentrated pool, so it needs a price range ($about). For 10% either way, add: --price-lower ${price_word(now * 0.9)} --price-upper ${price_word(now * 1.1)}") }
+        say_line("This pool needs a price range. $about.")
+        let i = pick_from("How wide?", ["5% either way", "10% either way", "20% either way", "50% either way", "Choose the prices"])?
+        let lower = now
+        let upper = now
+        if i == 4 {
+            lower = js_number(ask_amount("Lowest price, in $s1 for 1 $s0?")?)
+            upper = js_number(ask_amount("Highest price, in $s1 for 1 $s0?")?)
+        } else {
+            let part: f64 = if i == 0 { 0.05 } else if i == 1 { 0.1 } else if i == 2 { 0.2 } else { 0.5 }
+            lower = now * (1.0 - part)
+            upper = now * (1.0 + part)
+        }
+        p.set("price_lower", .Num(js_number(price_word(lower))))
+        p.set("price_upper", .Num(js_number(price_word(upper))))
+        m.values.insert("price-lower", price_word(lower))
+        m.values.insert("price-upper", price_word(upper))
+        ask.asked = true
+    }
+}
+
+/// Raw amounts are easy to give by accident, so they're explained, and refused when they can't be one.
+priv fn explain_raw(mut c: Client, action: Action, p: Params, c_name: str) needs { Rpc, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    if p.flag("use_decimals", false) { return }
+    if action is .Swap | .Quote {
+        let text = p.text("amount") ?? ""
+        let .Some(t) = c.get_token(p.text("from_token") ?? "")? else { return }
+        let .Some(to) = c.get_token(p.text("to_token") ?? "")? else { return }
+        let symbol = terminal_text(t.symbol)
+        let human = "aero $c_name $text $symbol ${terminal_text(to.symbol)}"
+        if text.contains(".") { fail bad("--amount $text counts $symbol's smallest units, so it has to be a whole number. For $text $symbol write: $human") }
+        let whole: Option<str> = try { format_units(big_to_u256(js_bigint(text)?)?, t.decimals) }
+        if whole is .Some(x) { if std.sys.Stdio.is_tty(2) { say_err("--amount $text counts the smallest units: $x $symbol. For $text $symbol write: $human") } }
+        return
+    }
+    for name in ["amount", "amount0", "amount1"] {
+        if !(action is .CreateVenft | .Deposit) { break }
+        let .Some(text) = p.text(name) else { continue }
+        if text.contains(".") { fail bad("--$name $text counts the token's smallest units, so it has to be a whole number. For whole tokens add --use-decimals.") }
+        if std.sys.Stdio.is_tty(2) { say_err("--$name $text counts the token's smallest units. For whole tokens add --use-decimals.") }
+    }
+}

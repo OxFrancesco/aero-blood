@@ -1,0 +1,464 @@
+namespace aero
+
+// What a person sees in a terminal. Everything here is made from the same JSON a script gets.
+
+/// How to print: for a person, in colour, and how wide.
+@derive(Copy)
+pub struct Style { pub readable: bool = false, pub color: bool = false, pub width: u64 = 80 }
+
+const BOLD: str = "1"
+const DIM: str = "2"
+const RED: str = "31"
+const GREEN: str = "32"
+const YELLOW: str = "33"
+const CYAN: str = "36"
+
+/// `json` asks for the script's output even in a terminal.
+pub fn output_style(json: bool) -> Style needs { std.sys.Stdio, std.sys.Tty, std.sys.Env } {
+    if json || !std.sys.Stdio.is_tty(1) { return Style {} }
+    let plain = !(std.sys.Env.var("NO_COLOR") ?? "").is_empty() || (std.sys.Env.var("TERM") ?? "") == "dumb"
+    Style { readable: true, color: !plain, width: terminal_size().0 }
+}
+
+pub fn Style.ink(s: Style, code: str, text: str) -> str { if s.color && !code.is_empty() && !text.is_empty() { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() } }
+
+/// Whole thousands get commas: `1518.05` becomes `1,518.05`.
+priv fn grouped(text: str) -> str {
+    let point = (try text.find(".")).ok() ?? text.len()
+    let from: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let out = cut(text, 0, from)
+    for i in from..point {
+        if i > from && (point - i) % 3 == 0 { out.push(",") }
+        out.push(cut(text, i, i + 1))
+    }
+    "$out${cut(text, point, text.len())}"
+}
+
+priv fn trim_zeros(text: str) -> str {
+    if !text.contains(".") { return text.clone() }
+    let out = text.clone()
+    while out.ends_with("0") { out = cut(out, 0, out.len() - 1) }
+    if out.ends_with(".") { cut(out, 0, out.len() - 1) } else { out }
+}
+
+/// A token amount with enough digits to trade on.
+pub fn amount_text(x: f64) -> str {
+    let a = if x < 0.0 { 0.0 - x } else { x }
+    if !x.is_finite() { return "-" }
+    if a == 0.0 { return "0" }
+    if a >= 1000.0 { return grouped(fixed(x, 2)) }
+    if a >= 1.0 { return trim_zeros(fixed(x, 4)) }
+    let digits: u64 = 5
+    let y = a
+    while y < 0.1 && digits < 18 { y = y * 10.0; digits += 1 }
+    if digits >= 14 { return format_number(x) }
+    trim_zeros(fixed(x, digits))
+}
+
+pub fn usd_text(x: f64) -> str {
+    if x > 0.0 && x < 0.01 { return "under $$0.01" }
+    if x >= 1_000_000.0 { return format_usd(x) }
+    "$$${grouped(fixed(x, 2))}"
+}
+
+pub struct Cell { pub text: str, pub code: str = "" }
+pub struct Column { pub name: str, pub right: bool = false }
+
+priv fn c_of(text: str) -> Cell { Cell { text: text.clone() } }
+priv fn c_in(code: str, text: str) -> Cell { Cell { text: text.clone(), code: code.clone() } }
+priv fn left(name: str) -> Column { Column { name: name.clone() } }
+priv fn right(name: str) -> Column { Column { name: name.clone(), right: true } }
+
+/// Aligned columns. The widest one gives way when the terminal is too narrow, addresses last.
+pub fn table_text(s: Style, columns: [Column], rows: [Vec<Cell>]) -> str {
+    let widths: Vec<u64> = []
+    for c in columns { widths.push(text_cols(c.name)) }
+    for r in rows { for i in 0..columns.len { widths[i] = std.num.max(widths[i], text_cols(terminal_text(r[i].text))) } }
+    loop {
+        let total: u64 = 2 * (columns.len - 1)
+        for w in widths { total += w }
+        if total <= s.width { break }
+        let widest: u64 = 0
+        for i in 0..widths.len() { if widths[i] != 42 && (widths[widest] == 42 || widths[i] > widths[widest]) { widest = i } }
+        if widths[widest] <= 8 || widths[widest] == 42 { break }
+        widths[widest] -= 1
+    }
+    let out: Vec<str> = []
+    let line = ""
+    for i in 0..columns.len { if i > 0 { line.push("  ") }; line.push(place(columns[i].name, widths[i], columns[i].right, i + 1 == columns.len)) }
+    out.push(s.ink(DIM, line))
+    for r in rows {
+        let l = ""
+        for i in 0..columns.len {
+            if i > 0 { l.push("  ") }
+            l.push(s.ink(r[i].code, place(r[i].text, widths[i], columns[i].right, i + 1 == columns.len)))
+        }
+        out.push(l)
+    }
+    join(out, "\n")
+}
+
+priv fn place(text: str, width: u64, right: bool, last: bool) -> str {
+    let shown = fit(text, width)
+    if !right { return if last { shown.trim_end().clone() } else { shown } }
+    let bare = shown.trim_end().clone()
+    "${spaces(width - text_cols(bare))}$bare"
+}
+
+/// `label   value` rows with the values under each other, long ones wrapped.
+pub fn facts_text(s: Style, rows: [(str, Cell)]) -> str {
+    let column: u64 = 0
+    for r in rows { column = std.num.max(column, text_cols(r.0)) }
+    let out: Vec<str> = []
+    for r in rows {
+        let parts = wrap(terminal_text(r.1.text), if s.width > column + 24 { s.width - column - 4 } else { 20 })
+        for i in 0..parts.len() { out.push("  ${s.ink(DIM, fit(if i == 0 { r.0 } else { "" }, column))}  ${s.ink(r.1.code, parts[i])}") }
+    }
+    join(out, "\n")
+}
+
+/// How far a trade lands from the market price, in words.
+pub fn impact_cell(percent: Option<f64>, value: f64) -> Cell {
+    let .Some(p) = percent else { return c_in(DIM, "unknown, no market price for this pair") }
+    if p <= -3.0 { return c_in("", "none, but the reference price is ${fixed(0.0 - p, 1)}% lower, so check the rate") }
+    if p <= -0.05 { return c_in(GREEN, "none, ${fixed(0.0 - p, 2)}% better than the market price") }
+    if p < 0.01 { return c_in(GREEN, "none") }
+    let cost = value * p / 100.0
+    let text = "${fixed(p, 2)}%${if cost >= 0.01 { ", about ${usd_text(cost)} below the market price" } else { "" }}"
+    c_in(if p >= 5.0 { RED } else if p >= 1.0 { YELLOW } else { "" }, text)
+}
+
+
+/// What a quote or a swap plan says about the trade.
+priv fn quote_facts(q: std.json.Cursor, swap: bool) -> Vec<(str, Cell)> fails { std.json.Bad } {
+    let from = q.field("from_token")?.str_or("symbol", "?")?
+    let to = q.field("to_token")?.str_or("symbol", "?")?
+    let amount_in = q.f64_or("amount_in_decimal", 0.0)?
+    let amount_out = q.f64_or("amount_out_decimal", 0.0)?
+    let from_usd = (q.opt_f64("from_price_usd")? ?? 0.0) * amount_in
+    let to_usd = (q.opt_f64("to_price_usd")? ?? 0.0) * amount_out
+    let out: Vec<(str, Cell)> = []
+    out.push(("You pay", c_in(BOLD, "${amount_text(amount_in)} $from${if from_usd > 0.0 { "  (${usd_text(from_usd)})" } else { "" }}")))
+    out.push(("You receive", c_in(BOLD, "${amount_text(amount_out)} $to${if to_usd > 0.0 { "  (${usd_text(to_usd)})" } else { "" }}")))
+    if swap {
+        if q.opt_f64("min_amount_out_decimal")? is .Some(x) { out.push(("At least", c_of("${amount_text(x)} $to, or the swap is cancelled (${trim_zeros(fixed(q.f64_or("slippage", 0.0)? * 100.0, 3))}% slippage)"))) }
+    }
+    if amount_in > 0.0 && amount_out > 0.0 { out.push(("Rate", c_of("1 $from = ${amount_text(amount_out / amount_in)} $to"))) }
+    out.push(("Price impact", impact_cell(q.opt_f64("price_impact_pct")?, from_usd)))
+    let hops: Vec<str> = [from.clone()]
+    if q.get_field("route")? is .Some(route) { while route.next_elem()? is .Some(hop) { hops.push(hop.str_or("symbol", "?")?) } }
+    let direct = hops.len() == 1
+    hops.push(to.clone())
+    out.push(("Route", c_of("${join(hops, " → ")}${if direct { ", one pool" } else { "" }}")))
+    if swap {
+        for side in [("From token", "from_token"), ("To token", "to_token")] {
+            let id = q.field(side.1)?.str_or("address", "")?
+            if id.starts_with("0x") { out.push((side.0.clone(), c_in(DIM, id))) }
+        }
+    }
+    out
+}
+
+/// A raw integer as a decimal number.
+priv fn units_of(text: str, decimals: u64) -> f64 { scaled(text, decimals) }
+
+priv fn two_amounts(a: f64, sa: str, b: f64, sb: str) -> str {
+    if a <= 0.0 && b <= 0.0 { return "-" }
+    let parts: Vec<str> = []
+    if a > 0.0 { parts.push("${amount_text(a)} $sa") }
+    if b > 0.0 { parts.push("${amount_text(b)} $sb") }
+    join(parts, " + ")
+}
+
+/// One position as people talk about it.
+pub struct PositionLine { pub id: str, pub lp: str, pub pool: str, pub holds: str, pub staked: bool, pub earned: f64, pub fees: str }
+
+pub fn position_lines(json: str) -> Vec<PositionLine> fails { std.json.Bad } {
+    let out: Vec<PositionLine> = []
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(x) {
+        let pool = x.field("pool")?
+        let t0 = pool.field("token0")?
+        let t1 = pool.field("token1")?
+        let d0 = t0.u64_or("decimals", 18)?
+        let d1 = t1.u64_or("decimals", 18)?
+        let s0 = t0.str_or("symbol", "?")?
+        let s1 = t1.str_or("symbol", "?")?
+        out.push(PositionLine {
+            id: x.str_or("id", "0")?, lp: pool.str_or("lp", "")?, pool: pool.str_or("symbol", "?")?,
+            holds: two_amounts(units_of(x.str_or("amount_token0", "0")?, d0) + units_of(x.str_or("staked_token0", "0")?, d0), s0, units_of(x.str_or("amount_token1", "0")?, d1) + units_of(x.str_or("staked_token1", "0")?, d1), s1),
+            staked: x.str_or("staked", "0")? != "0", earned: units_of(x.str_or("emissions_earned", "0")?, 18),
+            fees: two_amounts(units_of(x.str_or("unstaked_earned0", "0")?, d0), s0, units_of(x.str_or("unstaked_earned1", "0")?, d1), s1),
+        })
+    }
+    out
+}
+
+/// Whether nothing is left in it, as after a full withdrawal.
+pub fn PositionLine.is_empty(p: PositionLine) -> bool { p.holds == "-" && p.fees == "-" && p.earned <= 0.0 }
+
+/// What a person would name the position by: its number, or its pool when it has none.
+pub fn PositionLine.name(p: PositionLine) -> str { if p.id == "0" { p.lp.clone() } else { p.id.clone() } }
+
+priv fn positions_text(s: Style, json: str, chain: u64) -> str fails { std.json.Bad } {
+    let list = position_lines(json)?
+    if list.is_empty() { return "No liquidity positions on ${chain_title(chain)}." }
+    let rows: Vec<Vec<Cell>> = []
+    let reward = if chain == 8453 { "AERO" } else { "VELO" }
+    let empty: u64 = 0
+    for p in list { if p.is_empty() { empty += 1; continue }; rows.push([c_in(CYAN, p.name()), c_of(p.pool), c_of(p.holds), if p.staked { c_in(GREEN, "staked") } else { c_in(DIM, "unstaked") }, c_of(if p.earned > 0.0 { "${amount_text(p.earned)} $reward" } else { p.fees })]) }
+    let shown = table_text(s, [left("POSITION"), left("POOL"), left("HOLDS"), left("STATE"), left("TO CLAIM")], rows)
+    let note = if empty == 0 { "" } else { "$empty empty position${if empty == 1 { "" } else { "s" }}${if rows.is_empty() { " and nothing else" } else { " left out" }}." }
+    if rows.is_empty() { return note }
+    if note.is_empty() { shown } else { "$shown\n${s.ink(DIM, note)}" }
+}
+
+priv struct PoolLine { lp: str, symbol: str, tvl: f64, emissions: f64, alive: bool }
+
+/// The largest pools first, at most `limit` of them.
+priv fn pools_text(s: Style, json: str, limit: u64) -> str fails { std.json.Bad } {
+    let list: Vec<PoolLine> = []
+    let all = std.json.Cursor.new(std.bytes.of_str(json))
+    while all.next_elem()? is .Some(x) {
+        list.push(PoolLine { lp: x.str_or("lp", "")?, symbol: x.str_or("symbol", "?")?, tvl: x.f64_or("tvl", 0.0)?, emissions: x.opt_f64("weekly_emissions")? ?? 0.0, alive: x.bool_or("gauge_alive", false)? })
+    }
+    if list.is_empty() { return "No pools for these tokens." }
+    list.sort_by { a, b => descending(a.tvl, b.tvl) }
+    let rows: Vec<Vec<Cell>> = []
+    let rewards = (for p in list { if p.alive { break true } } else { false })
+    for i in 0..std.num.min(limit, list.len()) {
+        let p: view PoolLine = list[i]
+        let r: Vec<Cell> = [c_of(p.symbol), c_of(format_usd(p.tvl))]
+        if rewards { r.push(c_in(if p.alive { GREEN } else { DIM }, if p.alive { "${format_number(p.emissions)}" } else { "-" })) }
+        r.push(c_in(CYAN, p.lp))
+        rows.push(r)
+    }
+    let columns: Vec<Column> = [left("POOL"), right("LIQUIDITY")]
+    if rewards { columns.push(right("REWARDS/WEEK")) }
+    columns.push(left("ADDRESS"))
+    let out = table_text(s, columns, rows)
+    if list.len() > limit { out.push(s.ink(DIM, "\n${list.len() - limit} more. Add a token to narrow the list, or --limit 100.")) }
+    out
+}
+
+const NO_VOTES: str = "No voting data. Votes moved to the new Aero contracts in October 2026, which this version doesn't read."
+
+priv fn epochs_text(s: Style, json: str, one_pool: bool) -> str fails { std.json.Bad } {
+    // Sugar reports rewards per second.
+    let found: Vec<(f64, Vec<Cell>)> = []
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(x) {
+        let name = x.str_or("epoch_date", "")?
+        if one_pool { name = cut(name, 0, std.num.min(10, name.len())) }
+        else { name = x.str_or("lp", "")?; if x.get_field("pool")? is .Some(p) { if p.kind()? is .Object { name = p.str_or("symbol", "?")? } } }
+        let votes = units_of(x.str_or("votes", "0")?, 18)
+        found.push((votes, [c_of(name), c_of(format_number(votes)), c_of(usd_text(x.f64_or("total_fees", 0.0)?)), c_of(usd_text(x.f64_or("total_incentives", 0.0)?)), c_of(format_number(units_of(x.str_or("emissions", "0")?, 18) * 604_800.0))]))
+    }
+    if found.is_empty() { return NO_VOTES }
+    if !one_pool { found.sort_by { a, b => descending(a.0, b.0) } }
+    let rows: Vec<Vec<Cell>> = []
+    for i in 0..std.num.min(found.len(), if one_pool { 100 } else { 25 }) { rows.push(found[i].1.clone()) }
+    let out = table_text(s, [left(if one_pool { "WEEK OF" } else { "POOL" }), right("VOTES"), right("FEES"), right("INCENTIVES"), right("REWARDS/WEEK")], rows)
+    if found.len() > rows.len() { out.push(s.ink(DIM, "\n${found.len() - rows.len()} more pools. --json lists all of them.")) }
+    out
+}
+
+priv fn stocks_text(s: Style, json: str) -> str fails { std.json.Bad } {
+    let list = stock_rows(json)?
+    let names = stock_catalog()
+    let holds = (for r in list { if (r.balance ?? 0.0) > 0.0 { break true } } else { false })
+    let rows: Vec<Vec<Cell>> = []
+    for r in list {
+        let company = ""
+        for n in names { if n.symbol == r.symbol { company = n.name.clone() } }
+        let row: Vec<Cell> = [c_in(CYAN, r.symbol), c_of(company), if r.price is .Some(p) { c_of(usd_text(p)) } else { c_in(DIM, "no price") }]
+        if holds {
+            let b = r.balance ?? 0.0
+            row.push(c_of(if b > 0.0 { amount_text(b) } else { "-" }))
+            row.push(c_of(if b > 0.0 && r.price.is_some() { usd_text(b * (r.price ?? 0.0)) } else { "-" }))
+        }
+        rows.push(row)
+    }
+    let columns: Vec<Column> = [left("STOCK"), left("COMPANY"), right("PRICE")]
+    if holds { columns.push(right("YOU HOLD")); columns.push(right("VALUE")) }
+    table_text(s, columns, rows)
+}
+
+/// The JSON a script reads from `aero balances`.
+pub fn balances_json(chain: u64, owner: Address, list: [Held]) -> str {
+    let j = Json.new()
+    j.arr()
+    for h in list {
+        j.obj()
+        j.f_int("chain_id", chain.to_i64())
+        j.f_addr("owner", owner)
+        j.f_str("symbol", h.token.symbol)
+        j.f_str("address", h.token.id_text())
+        j.f_int("decimals", h.token.decimals.to_i64())
+        j.f_big("balance", h.raw)
+        j.f_str("balance_decimal", format_units(h.raw, h.token.decimals))
+        j.f_opt("price_usd", h.price)
+        j.f_opt("value_usd", if h.price.is_some() { .Some(h.value()) } else { .None })
+        j.end_obj()
+    }
+    j.end_arr()
+    j.text()
+}
+
+pub fn balances_text(s: Style, chain: u64, list: [Held]) -> str {
+    if list.is_empty() { return "Nothing on ${chain_title(chain)} among the native and listed tokens." }
+    let rows: Vec<Vec<Cell>> = []
+    let total = 0.0
+    for h in list {
+        total += h.value()
+        rows.push([c_of(h.token.symbol), c_of(amount_text(h.amount)), if h.price is .Some(p) { c_of(usd_text(p)) } else { c_in(DIM, "-") }, if h.price.is_some() { c_of(usd_text(h.value())) } else { c_in(DIM, "-") }])
+    }
+    if list.len > 1 { rows.push([c_in(BOLD, "Total"), c_of(""), c_of(""), c_in(BOLD, usd_text(total))]) }
+    table_text(s, [left("TOKEN"), right("AMOUNT"), right("PRICE"), right("VALUE")], rows)
+}
+
+pub fn executions_text(s: Style, list: [Execution]) -> str {
+    if list.is_empty() { return "No saved plans." }
+    let rows: Vec<Vec<Cell>> = []
+    for e in list {
+        let sent: u64 = 0
+        for x in e.steps { if !x.hash.is_empty() { sent += 1 } }
+        let name = e.status.name()
+        let code = if name == "complete" || name == "completed" { GREEN } else if e.status is .Active { YELLOW } else { DIM }
+        rows.push([c_in(CYAN, e.id), c_of(iso_date(e.created_ms / 1000).replace("T", " ").replace(".000Z", "")), c_of(chain_title(e.chain_id)), c_in(code, name), c_of("$sent of ${e.steps.len()}")])
+    }
+    table_text(s, [left("ID"), left("MADE (UTC)"), left("NETWORK"), left("STATE"), left("SENT")], rows)
+}
+
+pub fn indices_text(s: Style, list: [StockIndex]) -> str {
+    if list.is_empty() { return "No saved indices. Make one: aero index create tech NVDAc=50,AAPLc=50" }
+    let rows: Vec<Vec<Cell>> = []
+    for x in list { rows.push([c_in(CYAN, x.name), c_of(x.allocations.replace(",", "  ").replace("=", " "))]) }
+    table_text(s, [left("INDEX"), left("TARGET %")], rows)
+}
+
+pub fn wallet_text(s: Style, active: Option<ActiveWallet>, local: Option<Address>) -> str {
+    let .Some(w) = active else { return "No wallet connected.\n  aero wallet connect --browser   Rabby or another browser extension\n  aero wallet connect             a phone wallet, with a QR code\n  aero wallet create              a new wallet on this computer" }
+    let rows: Vec<(str, Cell)> = [("Address", c_in(BOLD, w.address().text()))]
+    match w {
+        .Local(_) => rows.push(("Kept", c_of("on this computer, encrypted with your passphrase")))
+        .Browser { peer, .. } => rows.push(("Wallet", c_of("$peer, in the browser")))
+        .WalletConnect { peer, chains, .. } => {
+            rows.push(("Wallet", c_of("${if peer.is_empty() { "unknown wallet" } else { peer }}, through WalletConnect")))
+            let names: Vec<str> = []
+            for c in chains { names.push(chain_title(c)) }
+            rows.push(("Networks", c_of(join(names, ", "))))
+        }
+    }
+    if !(w is .Local(_)) { if local is .Some(x) { rows.push(("Also here", c_of("${x.text()}, used after you disconnect"))) } }
+    facts_text(s, rows)
+}
+
+/// A read's JSON as a person reads it.
+pub fn result_text(s: Style, action: Action, json: str, chain: u64) -> str {
+    let shown: Option<str> = try {
+        match action {
+            .Quote => facts_text(s, quote_facts(std.json.Cursor.new(std.bytes.of_str(json)), false)?)
+            .Positions => positions_text(s, json, chain)?
+            .Epochs => epochs_text(s, json, true)?
+            .EpochsLatest => epochs_text(s, json, false)?
+            .Stocks => stocks_text(s, json)?
+            _ => json.clone()
+        }
+    }
+    shown ?? json.clone()
+}
+
+priv fn tick_price(tick: i64) -> f64 {
+    let left: u64 = if tick < 0 { (0 - tick).to_u64() } else { tick.to_u64() }
+    let base: f64 = 1.0001
+    let out: f64 = 1.0
+    while left > 0 { if left % 2 == 1 { out = out * base }; base = base * base; left /= 2 }
+    if tick < 0 { 1.0 / out } else { out }
+}
+
+/// The range of a concentrated deposit in prices, since nobody thinks in ticks.
+priv fn price_range(json: str) -> str fails { std.json.Bad } {
+    let d = std.json.Cursor.new(std.bytes.of_str(json)).field("deposit")?
+    let pool = d.field("pool")?
+    // Raw over decimal amounts gives each token's scale.
+    let scale = parse_f64(d.str_or("amount0", "0")?) / d.f64_or("amount0_decimal", 0.0)? / (parse_f64(d.str_or("amount1", "0")?) / d.f64_or("amount1_decimal", 0.0)?)
+    let low = tick_price(d.field("tick_lower")?.as_i64()?) * scale
+    let high = tick_price(d.field("tick_upper")?.as_i64()?) * scale
+    let ticks = "ticks ${d.field("tick_lower")?.as_i64()?} to ${d.field("tick_upper")?.as_i64()?}"
+    if !low.is_finite() || !high.is_finite() { return ticks }
+    "${amount_text(low)} to ${amount_text(high)} ${pool.str_or("token1", "?")?} per ${pool.str_or("token0", "?")?} ($ticks)"
+}
+
+/// The summary lines of a plan under plainer names.
+priv fn plan_facts(action: Action, json: str, summary: [str]) -> Vec<(str, Cell)> {
+    if action is .Swap {
+        let found: Option<Vec<(str, Cell)>> = try { quote_facts(std.json.Cursor.new(std.bytes.of_str(json)).field("quote")?, true)? }
+        if found is .Some(f) { return f.clone() }
+    }
+    let out: Vec<(str, Cell)> = []
+    let range: Option<str> = if action is .Deposit { try { price_range(json)? } } else { .None }
+    for l in summary {
+        let t = l.trim()
+        let at: Option<u64> = (try t.find(": ")).ok()
+        let .Some(i) = at else { out.push(("", c_of(t))); continue }
+        let name = cut(t, 0, i)
+        let value = cut(t, i + 2, t.len())
+        if name == "position" && value == "0" { continue }
+        if name == "tick range" { if range is .Some(r) { out.push(("Price range", c_in(BOLD, r))); continue } }
+        if name == "amount0" || name == "amount1" {
+            let gap: Option<u64> = (try value.find(" ")).ok()
+            if gap is .Some(k) { value = "${amount_text(js_number(cut(value, 0, k)))}${cut(value, k, value.len())}" }
+        }
+        if name == "slippage" { value = "${trim_zeros(fixed(js_number(value) * 100.0, 3))}%" }
+        if name == "duration" { value = "${trim_zeros(fixed(js_number(cut(value, 0, value.len() - 1)) / 604_800.0, 1))} weeks" }
+        let label = match name {
+            "pool" => "Pool", "position" => "Position", "token0 asset" => "First token", "token1 asset" => "Second token", "lock" => "You lock", "duration" => "For"
+            "amount0" | "amount1" => if action is .Withdraw { "You receive" } else { "You add" }
+            "slippage" => "Slippage", "creates pool" => "New pool", "collect fees" => "Collect fees", "unwrap native" => "Unwrap ETH", "burn" => "Burn the NFT", "tick range" => "Tick range", "amount" => "Amount"
+            _ => name.clone()
+        }
+        out.push((label, c_in(if name == "amount0" || name == "amount1" || name == "lock" { BOLD } else if name.ends_with(" asset") { DIM } else { "" }, value)))
+    }
+    out
+}
+
+/// Everything a person should see before signing: the trade, who pays, and each transaction.
+pub fn plan_text(s: Style, action: Action, json: str, summary: [str], txs: [Tx], chain: u64, owner: Address, native: str) -> str {
+    let out: Vec<str> = []
+    out.push(s.ink(BOLD, "${action_title(action)} on ${chain_title(chain)}"))
+    out.push("")
+    let stock = action is .StockBuy | .StockSell | .IndexRebalance
+    if stock { for l in summary { out.push(l.clone()) }; out.push(facts_text(s, [("Wallet", c_of(owner.text()))])) }
+    else {
+        let rows = plan_facts(action, json, summary)
+        rows.push(("Wallet", c_of(owner.text())))
+        out.push(facts_text(s, rows))
+    }
+    out.push("")
+    out.push("  ${txs.len} transaction${if txs.len == 1 { "" } else { "s, in this order" }}")
+    for i in 0..txs.len {
+        let approval = i + 1 < txs.len
+        let value = if txs[i].value.is_zero() { "" } else { ", sends ${format_units(txs[i].value, 18)} $native" }
+        let name = std.text.lower(action_title(action))
+        out.push("  ${s.ink(DIM, "${i + 1}.")} ${fit(if approval { "approve" } else { name }, if txs.len > 1 { std.num.max(name.len(), 7) } else { name.len() })}  ${s.ink(DIM, txs[i].to.text())}$value")
+    }
+    join(out, "\n")
+}
+
+pub fn action_title(a: Action) -> str {
+    match a {
+        .Deposit => "Add liquidity", .Withdraw => "Withdraw liquidity", .ClaimEmissions => "Claim emissions", .ClaimFees => "Claim fees", .CreateVenft => "Lock"
+        _ => a.spec().title
+    }
+}
+
+priv fn explorer(chain: u64) -> str {
+    match chain { 8453 => "https://basescan.org/tx/", 10 => "https://optimistic.etherscan.io/tx/", 42220 => "https://celoscan.io/tx/", 130 => "https://uniscan.xyz/tx/", _ => "" }
+}
+
+pub fn sent_text(s: Style, chain: u64, hashes: [str]) -> str {
+    let out: Vec<str> = [s.ink(GREEN, "Done. ${hashes.len} transaction${if hashes.len == 1 { "" } else { "s" }} confirmed on ${chain_title(chain)}.")]
+    for h in hashes { out.push("  ${explorer(chain)}$h") }
+    join(out, "\n")
+}

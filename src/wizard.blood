@@ -42,7 +42,7 @@ priv fn choose(label: str, titles: [str], notes: [str]) -> Option<u64> needs { s
     let show = true
     while !done {
         if show {
-            if !first { say("\u{1b}[${page}A\r\u{1b}[J") } else { say("? $label (↑↓ move, enter select, esc cancel)\n") }
+            if !first { say("\u{1b}[${page}A\r\u{1b}[J") } else { say("${fit("? $label (↑↓ move, enter select, esc cancel${if titles.len > page { ", ${titles.len} in all" } else { "" }})", width - 1).trim_end()}\n") }
             first = false
             let from = if at < page { 0 } else { at + 1 - page }
             for i in from..(from + page) {
@@ -61,7 +61,7 @@ priv fn choose(label: str, titles: [str], notes: [str]) -> Option<u64> needs { s
         })?
     }
     say("\u{1b}[${page + 1}A\r\u{1b}[J")
-    say_line("✔ $label … ${if gone { "cancelled" } else { titles[at] }}")
+    say_line(fit("✔ $label ${if gone { "cancelled" } else { titles[at] }}", width - 1).trim_end())
     if gone { .None } else { .Some(at) }
 }
 
@@ -90,7 +90,7 @@ priv fn ask_value(f: Flag, dashes: bool) -> str needs { std.sys.Stdio, std.sys.T
 pub fn run_wizard(tree: Command, path: [str], move typed: Vec<str>) -> Option<Vec<str>> needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
     if !is_interactive() { fail bad("--wizard needs an interactive terminal") }
     let words = move typed
-    say_line("${tree.name} v$VERSION · Command wizard\n${tree.description}\nBuild a command interactively. Press Ctrl+C to cancel.\n")
+    say_line("Answer the questions to build a command. Ctrl+C cancels.\n")
     let at: Vec<str> = []
     for p in path { at.push(p.clone()) }
     loop {
@@ -99,11 +99,14 @@ pub fn run_wizard(tree: Command, path: [str], move typed: Vec<str>) -> Option<Ve
         if c.commands.is_empty() {
             for f in c.flags {
                 if (for w in words { if w == "--${f.name}" || w == "--no-${f.name}" || w.starts_with("--${f.name}=") { break true } } else { false }) { continue }
+                // People answer in whole tokens, so the smallest units are never assumed here.
+                if f.name == "use-decimals" { words.push("--use-decimals"); continue }
                 if f.kind is .Boolean {
                     if confirm("? ${flag_label(f, true)}")? { words.push("--${f.name}") }
                     continue
                 }
-                if !f.required { if !confirm("? Set ${flag_label(f, true)}?")? { continue } }
+                let needed = f.required || (c.short is .Trade && (f.name == "from-token" || f.name == "to-token"))
+                if !needed { if !confirm("? Set ${flag_label(f, true)}?")? { continue } }
                 let value = ask_value(f, true)?
                 // A value that starts with a dash would read as another flag.
                 if value.starts_with("-") { words.push("--${f.name}=$value") } else { words.push("--${f.name}"); words.push(value) }

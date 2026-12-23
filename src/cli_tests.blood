@@ -1,0 +1,80 @@
+namespace aero
+
+// How command lines turn into requests. Amounts are the part that can cost someone money.
+
+/// The values a command line gives, or what's wrong with it.
+priv fn typed(line: str) -> str {
+    let words = [w.clone() for w in line.split(" ")]
+    match parse_command_line(command_tree("alm.json"), words, 80) {
+        .Run(m) => {
+            let out: Vec<str> = []
+            for k in m.values.keys_view() { out.push("$k=${m.values.lookup(k) ?? ""}") }
+            out.sort()
+            join(out, " ")
+        }
+        .Missing { names, .. } => "missing ${join(names, " ")}"
+        .Usage { errors, .. } => "error ${join(errors, " | ")}"
+        .Print(_) => "help"
+        .Wizard { .. } => "wizard"
+    }
+}
+
+test "an amount without a flag is in whole tokens" {
+    assert typed("swap 0.1 ETH USDC") == "amount=0.1 from-token=ETH to-token=USDC use-decimals=true"
+    assert typed("quote 0.1 ETH to USDC") == "amount=0.1 from-token=ETH to-token=USDC use-decimals=true"
+    assert typed("swap 25 USDC/AERO -c op --slippage 0.5%") == "amount=25 chain=10 from-token=USDC slippage=0.005 to-token=AERO use-decimals=true"
+    assert typed("lock 100 1y") == "amount=100 lock-duration-seconds=31536000 use-decimals=true"
+    assert typed("deposit 0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59 100 USDC") == "pool=0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59 side-amount=100 side-token=USDC use-decimals=true"
+}
+
+test "an amount in a flag keeps counting the smallest unit" {
+    assert typed("swap --from-token ETH --to-token USDC --amount 5") == "amount=5 from-token=ETH to-token=USDC"
+    assert typed("swap ETH USDC --amount 5") == "amount=5 from-token=ETH to-token=USDC"
+    assert typed("create-venft --amount 5 --lock-duration-seconds 604800") == "amount=5 lock-duration-seconds=604800"
+}
+
+test "a value given twice is refused" {
+    assert typed("swap 0.1 ETH USDC --amount 5").starts_with("error You gave the amount twice")
+    assert typed("swap 0.1 ETH USDC --no-use-decimals").starts_with("error \"0.1\" is read as whole tokens")
+    assert typed("withdraw 123 50% --fraction 0.1").starts_with("error You gave how much to withdraw twice")
+    assert typed("deposit 0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59 100 USDC --amount0 1").starts_with("error You gave the amount twice")
+}
+
+test "unclear percentages are refused" {
+    assert typed("swap 0.1 ETH USDC --slippage 5") == "error --slippage 5 is unclear. For 5 percent write --slippage 5%."
+    assert typed("swap 0.1 ETH USDC --slippage 1").starts_with("error --slippage 1 is unclear")
+    assert typed("withdraw 123 50").starts_with("error \"50\" is unclear")
+    assert typed("withdraw 123 half") == "fraction=0.5 position=123"
+    assert typed("withdraw #123") == "position=123"
+    assert percent_as_fraction("33.3%") == .Some("0.333")
+    assert percent_as_fraction("100%") == .Some("1")
+    assert percent_as_fraction("0.5%") == .Some("0.005")
+    assert percent_as_fraction("-5%").is_none()
+}
+
+test "what's missing is named, and other words are explained" {
+    assert typed("swap") == "missing amount from-token to-token"
+    assert typed("swap 1 ETH") == "missing to-token"
+    assert typed("stake --yes") == "missing position"
+    assert typed("swap ETH USDC 0.1").starts_with("error \"ETH\" isn't an amount")
+    assert typed("swap 1,000 USDC ETH").starts_with("error \"1,000\" isn't an amount")
+    assert typed("balance").contains("aero balances")
+    assert typed("--chain 10 pools").starts_with("error Put --chain after the command")
+    assert typed("pools --chain nowhere").starts_with("error \"nowhere\" isn't a supported network")
+}
+
+test "the short command says the same as the answers" {
+    for line in ["swap 0.1 ETH USDC", "swap 25 USDC AERO --chain op --slippage 0.5% --dry-run", "withdraw 123 50%", "stocks buy 100 NVDAc", "lock 100 6m", "lock 1.5 2w", "index create tech NVDAc=50,AAPLc=50", "epochs 0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59 --limit 5"] {
+        let tree = command_tree("alm.json")
+        let words = [w.clone() for w in line.split(" ")]
+        let .Run(m) = parse_command_line(tree, words, 80) else { assert false; return }
+        assert short_command(find_command(tree, m.path), m) == "aero $line"
+    }
+}
+
+test "a gain never reads as a loss" {
+    assert impact_cell(.Some(-0.657), 100.0).text == "none, 0.66% better than the market price"
+    assert impact_cell(.Some(0.0), 100.0).text == "none"
+    assert impact_cell(.Some(2.0), 100.0).text == "2.00%, about $$2.00 below the market price"
+    assert impact_cell(.None, 0.0).text.starts_with("unknown")
+}

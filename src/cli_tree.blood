@@ -24,34 +24,59 @@ priv fn slug(label: str) -> str {
     out
 }
 
+/// Flag texts where the form's own wouldn't make sense in a terminal.
+priv fn flag_about(p: Param) -> str {
+    match p.name {
+        "from_token" => "Token you pay with", "to_token" => "Token you receive"
+        "amount" => if p.description.contains("raw units") { "Amount in the token's smallest unit, or in whole tokens with --use-decimals" } else { p.description.clone() }
+        "use_decimals" => "Read the amounts as whole tokens, such as 0.1 ETH"
+        "slippage" => "The most you accept to lose to price moves, such as 0.5% (default 1%)"
+        "deadline_minutes" => "Minutes until the transaction is void (default 30)"
+        "pool_type" => "Kind of pool"
+        "pool" => if p.picker is .Pool { "The pool's address. Leave it out to create a pool." } else { "The pool's address" }
+        "token0" | "token1" => if p.group is .NewPool { "${if p.name == "token0" { "First" } else { "Second" }} token of a new pool" } else { "${if p.name == "token0" { "First" } else { "Second" }} token" }
+        "amount0" => "Amount of the pool's first token", "amount1" => "Amount of the pool's second token"
+        "tick_spacing" => "Tick spacing of a new concentrated pool"
+        "price_lower" => "Lowest price of the range, concentrated pools only", "price_upper" => "Highest price of the range"
+        "tick_lower" => "Lowest tick, instead of a price", "tick_upper" => "Highest tick, instead of a price"
+        "initial_price" => "First price of a pool nobody has used yet"
+        "position" => "Position number, from aero positions", "fraction" => "How much to take out, such as 50% (default everything)"
+        "burn" => "Also burn the emptied position's NFT", "unwrap_native" => "Receive ETH instead of WETH"
+        "lock_duration_seconds" => "Lock time in seconds, rounded down to whole weeks"
+        "lp" => "The pool's address", "full" => "Include tokens, reserves, liquidity and rewards", "limit" => if p.placeholder == "20" { "Show at most this many, up to 100" } else { "How many weeks (default 10)" }
+        "offset" => "Skip this many weeks", "owner" => "Another wallet's address"
+        "stock" => "The stock: ${join(p.choices, ", ")}"
+        _ => p.description.clone()
+    }
+}
+
 priv fn flag_of(p: Param) -> Flag {
     let name = kebab(p.name)
+    if p.default_on { return Flag { name: "no-$name", kind: .Boolean, description: "Don't collect the fees owed" } }
+    let about = flag_about(p)
     match p.kind {
-        .Boolean => if p.default_on {
-            let d = p.description
-            Flag { name: "no-$name", kind: .Boolean, description: "Don't ${std.text.ascii_lower_str(cut(d, 0, 1))}${cut(d, 1, d.len())}" }
-        } else { Flag { name, kind: .Boolean, description: p.description.clone() } }
-        .Choice => Flag { name, kind: .Choice, description: p.description.clone(), choices: p.choices.clone(), required: p.required }
-        .Integer => Flag { name, kind: .Int, description: p.description.clone(), required: p.required }
-        .Number => Flag { name, kind: .Finite, description: p.description.clone(), required: p.required }
+        .Boolean => Flag { name, kind: .Boolean, description: about }
+        .Choice => Flag { name, kind: .Choice, description: about, choices: p.choices.clone(), required: p.required }
+        .Integer => Flag { name, kind: .Int, description: about, required: p.required }
+        .Number => Flag { name, kind: .Finite, description: about, required: p.required }
         _ => Flag {
-            name, kind: .Text, description: p.description.clone(),
-            metavar: match p.kind { .Address => "<0x address>", .Token => "<symbol|0x address>", _ => "<${slug(p.label)}>" },
+            name, kind: .Text, description: about,
+            metavar: match p.kind { .Address => "<0x address>", .Token => "<token>", _ => if p.name.starts_with("amount") { "<amount>" } else if p.name == "position" { "<number>" } else if p.name == "stock" { "<stock>" } else { "<${slug(p.label)}>" } },
             // A missing token opens the picker, or fails with its own message.
             required: p.required && !(p.kind is .Token),
         }
     }
 }
 
-priv fn chain_flag() -> Flag { Flag { name: "chain", kind: .Int, description: chain_param().description } }
-priv fn wallet_flag() -> Flag { Flag { name: "wallet", kind: .Text, metavar: "<0x address>", description: wallet_param().description } }
+priv fn chain_flag() -> Flag { Flag { name: "chain", kind: .Int, alias: "c", choices: network_names(), description: "Network: base (default), op, celo and others, or a chain id" } }
+priv fn wallet_flag() -> Flag { Flag { name: "wallet", kind: .Text, metavar: "<0x address>", description: "Another wallet's address, to preview without signing" } }
 priv fn text_flag(name: str, metavar: str, description: str, required: bool) -> Flag {
     Flag { name: name.clone(), kind: .Text, metavar: metavar.clone(), description: description.clone(), required }
 }
 priv fn switch(name: str, description: str) -> Flag { Flag { name: name.clone(), kind: .Boolean, description: description.clone() } }
 priv fn send_flags(mut out: Vec<Flag>) {
-    out.push(Flag { name: "yes", kind: .Boolean, alias: "y", description: "Skip the sign-and-broadcast confirmation prompt" })
-    out.push(switch("dry-run", "Always print the unsigned plan, never broadcast"))
+    out.push(Flag { name: "yes", kind: .Boolean, alias: "y", description: "Sign and send without asking" })
+    out.push(switch("dry-run", "Show the plan and stop. Nothing is signed or sent."))
 }
 
 priv fn action_command(a: Action, name: str) -> Command {
@@ -60,7 +85,50 @@ priv fn action_command(a: Action, name: str) -> Command {
     if a.accepts_wallet() { flags.push(wallet_flag()) }
     for p in spec.params { flags.push(flag_of(p)) }
     if a.is_tx() { send_flags(mut flags) }
-    Command { name: name.clone(), description: spec.description.clone(), flags, examples: spec.examples.clone() }
+    let words = action_words(a)
+    let examples: Vec<Example> = []
+    for e in words.examples { examples.push(example(e.0, e.1)) }
+    Command { name: name.clone(), description: words.about.clone(), flags, examples, short: words.short.clone(), usage: words.usage.clone(), section: words.section.clone() }
+}
+
+priv struct ActionWords { about: str, short: Short = .None, usage: str = "", section: str = "", examples: Vec<(str, str)> = [] }
+
+/// How an action reads on the command line: its short form, examples and place in the help.
+priv fn action_words(a: Action) -> ActionWords {
+    match a {
+        .Quote => ActionWords { about: "Price a swap", short: .Trade, usage: "<amount> <from> <to>", section: "Trade", examples: [("aero quote 0.1 ETH USDC", "What 0.1 ETH buys now")] }
+        .Swap => ActionWords { about: "Swap tokens through the best route", short: .Trade, usage: "<amount> <from> <to>", section: "Trade", examples: [
+            ("aero swap 0.1 ETH USDC", "Review the swap, then confirm"), ("aero swap 25 USDC AERO --slippage 0.5%", "Accept at most 0.5% less"), ("aero swap 25 USDC AERO --dry-run", "Only look at the plan")] }
+        .Pools => ActionWords { about: "Find pools by token", short: .Pair, usage: "[token] [token]", section: "Liquidity", examples: [
+            ("aero pools ETH USDC", "Every ETH/USDC pool, largest first"), ("aero pools AERO --pool-type cl", "Concentrated AERO pools")] }
+        .Deposit => ActionWords { about: "Add liquidity to a pool. Give one amount and the other is worked out.", short: .Deposit, usage: "<pool> <amount> <token>", section: "Liquidity", examples: [
+            ("aero deposit 0xPOOL 100 USDC", "Add 100 USDC and the matching amount of the other token"),
+            ("aero deposit 0xPOOL 100 USDC --price-lower 1500 --price-upper 3000", "Choose the price range of a concentrated pool")] }
+        .Withdraw => ActionWords { about: "Take liquidity out of a position", short: .Withdraw, usage: "<position> [percent]", section: "Liquidity", examples: [
+            ("aero withdraw 12345", "Take out everything"), ("aero withdraw 12345 50%", "Take out half"), ("aero withdraw 0xPOOL 50%", "The same for a basic pool, which has no position number")] }
+        .Positions => ActionWords { about: "Your liquidity positions", short: .Names(["owner"]), usage: "[address]", section: "Liquidity", examples: [
+            ("aero positions", "Positions of the connected wallet"), ("aero positions 0xADDRESS --chain op", "Another wallet's, on OP Mainnet")] }
+        .Stake => ActionWords { about: "Stake a position to earn emissions", short: .Position, usage: "<position>", section: "Rewards and votes", examples: [("aero stake 12345", "Stake position 12345")] }
+        .Unstake => ActionWords { about: "Take a position out of staking", short: .Position, usage: "<position>", section: "Rewards and votes", examples: [("aero unstake 12345", "Unstake position 12345")] }
+        .ClaimEmissions => ActionWords { about: "Claim what a staked position earned", short: .Position, usage: "<position>", section: "Rewards and votes", examples: [("aero claim-emissions 12345", "Claim for position 12345")] }
+        .ClaimFees => ActionWords { about: "Claim the trading fees of an unstaked position", short: .Position, usage: "<position>", section: "Rewards and votes", examples: [("aero claim-fees 12345", "Claim for position 12345")] }
+        .CreateVenft => ActionWords { about: "Lock AERO or VELO for voting power", short: .Lock, usage: "<amount> <time>", section: "Rewards and votes", examples: [("aero lock 100 1y", "Lock 100 AERO for a year"), ("aero lock 100 6m --chain op", "Lock 100 VELO for six months")] }
+        .EpochsLatest => ActionWords { about: "Votes, fees and incentives of every pool this week", section: "Rewards and votes", examples: [("aero epochs-latest --pool-type cl", "Only concentrated pools")] }
+        .Epochs => ActionWords { about: "Past voting weeks of one pool", short: .Names(["lp"]), usage: "<pool>", section: "Rewards and votes", examples: [("aero epochs 0xPOOL --limit 5", "The last five weeks")] }
+        .Stocks => ActionWords { about: "Prices, and what you hold", examples: [("aero stocks list", "Every stock with its price")] }
+        .StockBuy => ActionWords { about: "Buy a stock with USDC", short: .Stock, usage: "<USDC> <stock>", examples: [("aero stocks buy 100 NVDAc", "Spend 100 USDC on NVIDIA")] }
+        .StockSell => ActionWords { about: "Sell a stock for USDC", short: .Stock, usage: "<units> <stock>", examples: [("aero stocks sell 1.5 NVDAc", "Sell 1.5 NVIDIA tokens")] }
+        .IndexRebalance => ActionWords { about: "Trade your holdings toward a saved index" }
+    }
+}
+
+priv fn in_section(move c: Command, section: str) -> Command { let out = move c; out.section = section.clone(); out }
+priv fn with_words(move c: Command, names: [str], usage: str, examples: [(str, str)]) -> Command {
+    let out = move c
+    out.short = .Names([n.clone() for n in names])
+    out.usage = usage.clone()
+    for e in examples { out.examples.push(example(e.0, e.1)) }
+    out
 }
 
 priv fn leaf(name: str, description: str, move flags: Vec<Flag>) -> Command { Command { name: name.clone(), description: description.clone(), flags } }
@@ -71,67 +139,78 @@ priv fn index_command() -> Command {
     let name = text_flag("name", "<name>", "Saved index name", true)
     let weights = text_flag("allocations", "<SYMBOL=percent,...>", "Target percentages, e.g. NVDAc=50,AAPLc=50. Use 0 to exit a stock.", true)
     let trade: Vec<Flag> = [chain_flag(), wallet_flag(), name.clone(), text_flag("cash", "<USDC>", "USDC added on top of existing holdings (default 0)", false),
-        Flag { name: "slippage", kind: .Finite, description: "Slippage tolerance between 0 and 1 (0.01 = 1%)" }]
+        Flag { name: "slippage", kind: .Finite, description: "The most you accept to lose to price moves, such as 0.5% (default 1%)" }]
     send_flags(mut trade)
-    group("index", "Save target weights and rebalance wallet holdings toward them", [
-        leaf("create", "Save a new index with target weights", [name.clone(), weights.clone()]),
-        leaf("update", "Replace the weights of a saved index", [name.clone(), weights]),
-        leaf("list", "List saved indices", []),
-        leaf("show", "Show one saved index", [name.clone()]),
-        leaf("delete", "Delete saved weights (wallet holdings stay untouched)", [name]),
-        Command { name: "rebalance", description: "Trade wallet holdings toward a saved index", flags: trade,
-            examples: [example("aero index rebalance --name tech --cash 100 --dry-run", "Preview the trades that move holdings plus 100 USDC to the tech weights")] },
+    group("index", "Baskets of stocks with target weights", [
+        with_words(leaf("create", "Save a new index", [name.clone(), weights.clone()]), ["name", "allocations"], "<name> <weights>", [("aero index create tech NVDAc=50,AAPLc=50", "Half NVIDIA, half Apple")]),
+        with_words(leaf("update", "Replace the weights of an index", [name.clone(), weights]), ["name", "allocations"], "<name> <weights>", [("aero index update tech NVDAc=60,AAPLc=40", "Change the weights")]),
+        leaf("list", "Your saved indices", []),
+        with_words(leaf("show", "One saved index", [name.clone()]), ["name"], "<name>", [("aero index show tech", "The weights of tech")]),
+        with_words(leaf("delete", "Delete an index. What you hold stays.", [name]), ["name"], "<name>", [("aero index delete tech", "Forget the weights of tech")]),
+        with_words(leaf("rebalance", "Trade what you hold toward an index", trade), ["name"], "<name>", [("aero index rebalance tech --cash 100 --dry-run", "Preview the trades, with 100 USDC added")]),
     ])
 }
 
 priv fn alm_commands(config_path: str) -> Vec<Command> {
     let config = text_flag("config", "<path>", "ALM config file (default $config_path)", false)
     let id = Flag { name: "id", kind: .Text, required: true }
-    let serve = Command { name: "serve", description: "Watch your CL positions and auto-rebalance them like an ALM vault (dry-run by default)", flags: [
+    let serve = Command { name: "serve", description: "Rebalance your positions as prices move. Only reports, unless you add --execute.", section: "Automation", flags: [
         config.clone(), switch("execute", "Sign and broadcast rebalances (default: dry-run, print/notify only)"), switch("once", "Run a single pass and exit (useful for cron and testing)"),
         Flag { name: "interval", kind: .Int, description: "Override the poll interval in seconds" }, switch("allow-unsimulated", "Broadcast even when the RPC cannot pre-simulate via eth_simulateV1"), wallet_flag()],
-        examples: [example("aero alm init", "Scaffold the config from your current CL positions first"), example("aero serve", "Dry-run: log and notify what would be rebalanced"),
-            example("aero serve --execute", "Unlock the local wallet and actually rebalance"), example("aero serve --once", "Single pass (for cron)")] }
+        examples: [example("aero alm init", "First, write the settings from your positions"), example("aero serve", "Report what would be rebalanced"),
+            example("aero serve --execute", "Unlock the local wallet and rebalance"), example("aero serve --once", "Check once and stop, for cron")] }
     let strategies: Vec<str> = []
     for s in ALM_STRATEGIES { strategies.push(s.clone()) }
-    [serve, group("alm", "Configure the self-hosted ALM used by aero serve", [
+    [serve, in_section(group("alm", "Settings and recovery for aero serve", [
         leaf("init", "Scaffold the ALM config from your current CL positions", [chain_flag(), wallet_flag(), Flag { name: "position-id", kind: .Text, description: "Only configure this NFT, required when a pool has multiple positions" },
             Flag { name: "strategy", kind: .Choice, choices: strategies, description: "Strategy for every scaffolded position (default original)" }, switch("force", "Overwrite an existing config file"), config.clone()]),
         leaf("status", "Show tick, range, and gate status for every managed position", [config.clone(), wallet_flag()]),
         leaf("safe-setup", "Generate the one-time Safe + Zodiac Roles setup batch for unattended rebalancing", [text_flag("safe", "<0x address>", "The Safe that owns (or will own) the CL positions", true),
             text_flag("keeper", "<0x address>", "Keeper address (defaults to the local encrypted wallet)", false), Flag { name: "role", kind: .Text, description: "Role name (bytes32-encoded on-chain)" },
             Flag { name: "salt-nonce", kind: .Text, description: "ModuleProxyFactory salt nonce (change to deploy a fresh modifier)" }, text_flag("out", "<path>", "Output path for the Transaction Builder JSON (default ./aero-alm-safe-setup.json)", false), config]),
-        leaf("recover", "Reconcile ALM receipts without submitting or restarting any phase", [id.clone()]),
-        leaf("resolve", "Acknowledge manual ALM recovery without replaying any transactions", [id, Flag { name: "note", kind: .Text, required: true },
-            Flag { name: "position-id", kind: .Text, description: "NFT to track after manual repair, defaults to the recorded replacement or original NFT" }]),
-    ])]
+        with_words(leaf("recover", "Reconcile ALM receipts without submitting or restarting any phase", [id.clone()]), ["id"], "<id>", []),
+        with_words(leaf("resolve", "Acknowledge manual ALM recovery without replaying any transactions", [id, Flag { name: "note", kind: .Text, required: true },
+            Flag { name: "position-id", kind: .Text, description: "NFT to track after manual repair, defaults to the recorded replacement or original NFT" }]), ["id"], "<id>", []),
+    ]), "Automation")]
 }
 
 /// The whole command tree. `alm_config` is the default ALM config path shown in help.
 pub fn command_tree(alm_config: str) -> Command {
-    let commands: Vec<Command> = [leaf("tui", "Full-screen terminal UI: browse, analytics, guided forms, and signing", [])]
-    let top = [Action.Quote, Action.Swap, Action.Pools, Action.Deposit, Action.Withdraw, Action.Positions, Action.Stake, Action.Unstake, Action.ClaimEmissions, Action.ClaimFees, Action.CreateVenft, Action.EpochsLatest, Action.Epochs]
-    for a in top { commands.push(action_command(a, kebab(a.name()))) }
-    commands.push(group("stocks", "Trade tokenized stocks on Base with USDC", [action_command(.Stocks, "list"), action_command(.StockBuy, "buy"), action_command(.StockSell, "sell")]))
-    commands.push(index_command())
-    commands.push(group("wallet", "Connect, create, inspect, or remove the signing wallet", [
-        leaf("connect", "Pair over WalletConnect, or use --browser for Rabby and other browser extensions", [switch("browser", "Connect Rabby or another browser extension through a local page"), chain_flag()]),
-        leaf("create", "Generate a local wallet; the recovery phrase is encrypted with your passphrase (see: aero guide wallet)", []),
-        leaf("restore", "Import an existing recovery phrase into the encrypted local wallet", []),
-        leaf("status", "Show the active wallet", []), leaf("disconnect", "Disconnect the browser wallet and WalletConnect session", []), leaf("remove", "Delete the local encrypted wallet", []),
-    ]))
+    let commands: Vec<Command> = []
+    commands.push(action_command(.Swap, "swap"))
+    commands.push(action_command(.Quote, "quote"))
+    commands.push(in_section(group("stocks", "Trade tokenized stocks on Base", [action_command(.Stocks, "list"), action_command(.StockBuy, "buy"), action_command(.StockSell, "sell")]), "Trade"))
+    commands.push(in_section(index_command(), "Trade"))
+    for a in [Action.Pools, Action.Positions, Action.Deposit, Action.Withdraw, Action.Stake, Action.Unstake, Action.ClaimEmissions, Action.ClaimFees] { commands.push(action_command(a, kebab(a.name()))) }
+    let lock = action_command(.CreateVenft, "lock")
+    commands.push(move lock)
+    commands.push(action_command(.EpochsLatest, "epochs-latest"))
+    commands.push(action_command(.Epochs, "epochs"))
+    commands.push(in_section(with_words(leaf("balances", "What a wallet holds", [chain_flag(), text_flag("owner", "<0x address>", "Another wallet's address", false)]), ["owner"], "[address]", [("aero balances", "The connected wallet"), ("aero balances 0xADDRESS --chain op", "Another wallet, on OP Mainnet")]), "Wallet"))
+    commands.push(in_section(group("wallet", "Connect, create or remove a wallet", [
+        Command { name: "connect", description: "Connect a phone wallet with a QR code, or a browser wallet with --browser", flags: [switch("browser", "Use Rabby or another browser extension"), chain_flag()],
+            examples: [example("aero wallet connect --browser", "Rabby or another extension"), example("aero wallet connect", "A phone wallet, through WalletConnect")] },
+        leaf("create", "Make a new wallet on this computer, encrypted with a passphrase", []),
+        leaf("restore", "Import a recovery phrase", []),
+        leaf("status", "Which wallet is connected", []), leaf("disconnect", "Disconnect the browser or phone wallet", []), leaf("remove", "Delete the wallet stored on this computer", []),
+    ]), "Wallet"))
+    let id = Flag { name: "id", kind: .Text, required: true, description: "The plan's id, from aero executions list" }
+    commands.push(in_section(group("executions", "Plans you signed, and any that stopped halfway", [
+        leaf("list", "Every saved plan and its transactions", []),
+        with_words(leaf("resume", "Continue a plan. Sent transactions aren't sent again.", [id.clone()]), ["id"], "<id>", []), with_words(leaf("cancel", "Cancel the steps that weren't sent", [id.clone()]), ["id"], "<id>", []),
+        with_words(leaf("reconcile", "Say what happened to a step whose outcome is unknown", [id, Flag { name: "step", kind: .Int, required: true, description: "Step number, starting at 1" },
+            text_flag("hash", "<0x hash>", "The transaction hash your wallet shows for this step", false), switch("not-sent", "The wallet never sent this step")]), ["id", "step"], "<id> <step>", [("aero executions reconcile PLAN_ID 1 --not-sent", "Step 1 never went out")]),
+    ]), "Wallet"))
     let alm = alm_commands(alm_config)
     commands.append_move(move alm)
-    let id = Flag { name: "id", kind: .Text, required: true }
-    commands.push(group("executions", "Inspect, reconcile, and cancel persisted transaction plans", [
-        leaf("list", "List persisted executions and known transaction hashes", []),
-        leaf("resume", "Resume a saved plan without resending submitted transactions", [id.clone()]), leaf("cancel", "Cancel only steps that have not been submitted", [id.clone()]),
-        leaf("reconcile", "Record what happened to a step whose outcome is unknown", [id, Flag { name: "step", kind: .Int, required: true, description: "Step number, starting at 1" },
-            text_flag("hash", "<0x hash>", "The transaction hash your wallet shows for this step", false), switch("not-sent", "The wallet never sent this step")]),
-    ]))
+    commands.push(in_section(leaf("tui", "The full-screen app", []), "More"))
     let topics: Vec<str> = []
     for t in GUIDE_TOPICS { topics.push(t.clone()) }
-    commands.push(Command { name: "guide", description: "In-terminal walkthroughs: swaps, liquidity, staking, rewards, veNFTs, analytics",
+    commands.push(Command { name: "guide", description: "Short guides to swaps, liquidity, staking and more", section: "More",
         arg: .Some(Flag { name: "topic", kind: .Choice, choices: topics, description: "Guide to read (omit to list all topics)" }) })
-    Command { name: "aero", description: "Aerodrome/Velodrome from your terminal (early beta). Reads print JSON; transactions show a plan and ask before signing. Start with: aero guide getting-started, or aero tui.", commands }
+    // The earlier name of `lock`. It works, but isn't listed.
+    commands.push(in_section(action_command(.CreateVenft, "create-venft"), "-"))
+    Command { name: "aero", description: "Trade and provide liquidity on Aerodrome and Velodrome. Unofficial, early beta.", commands, examples: [
+        example("aero", "Open the full-screen app"), example("aero swap 0.1 ETH USDC", "Review a swap, then confirm"),
+        example("aero pools ETH USDC", "Find a pool"), example("aero guide getting-started", "A five-minute tour")] }
 }

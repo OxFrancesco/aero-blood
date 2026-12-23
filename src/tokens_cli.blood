@@ -115,6 +115,6 @@ pub fn resolve_tokens(mut c: Client, action: Action, mut p: Params, interactive:
         if raw.is_empty() { continue }
         let close: Vec<str> = []
         for t in search_tokens(tokens, raw, 5) { close.push("${terminal_text(t.symbol)} (${t.id_text()})") }
-        fail bad("--${kebab(name)} \"$raw\" does not match a listed Aerodrome token. Closest: ${join(close, ", ")}. Pass an exact symbol or a 0x address.")
+        fail bad("No single listed token is called \"$raw\". ${if close.is_empty() { "Check the spelling, or give" } else { "Close matches: ${join(close, ", ")}. Give the exact symbol or" }} its 0x address.")
     }
 }

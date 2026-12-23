@@ -1,0 +1,34 @@
+namespace aero
+
+// Shows that a chain read is still running. Only for a person: nothing is drawn when stderr is piped.
+
+const WHEEL: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+priv fn draw_wheel(label: str, done: std.sync.Channel<bool>) needs { std.sys.Stdio } {
+    let turn: u64 = 0
+    // Quick answers never show it.
+    if done.recv_timeout(200_000_000) is .Ok(_) { return }
+    loop {
+        say_err_raw("\r\u{1b}[36m${WHEEL[turn % 10]}\u{1b}[0m $label")
+        turn += 1
+        if done.recv_timeout(80_000_000) is .Ok(_) { break }
+    }
+    say_err_raw("\r\u{1b}[K")
+}
+
+priv fn say_err_raw(text: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } }
+
+/// Runs `work` with a spinner beside `label`. The line is gone again before this returns.
+pub fn waiting_for<T>(label: str, work: () -> Result<T, Error>) -> T needs { std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    if !std.sys.Stdio.is_tty(2) { return (work())? }
+    let done = std.sync.Channel.unbounded<bool>()
+    defer done.release()
+    scope {
+        let wheel = fork { draw_wheel(label, done) }
+        defer {
+            let _ = done.send(true)
+            let _ = std.tasks.Task.join(move wheel)
+        }
+        (work())?
+    }
+}

@@ -53,7 +53,7 @@ priv fn read_keys(question: str, step: (Key) -> bool) needs { std.sys.Stdio, std
         while at < pending.len() {
             let key = decode_key(pending.view_of()[at..pending.len()])
             at += key.1
-            if key.0 is .Ctrl('c') { say("\n"); fail bad("cancelled") }
+            if key.0 is .Ctrl('c') { say("\r\n"); fail bad("cancelled") }
             if step(key.0) { return }
         }
     }

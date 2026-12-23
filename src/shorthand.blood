@@ -1,0 +1,247 @@
+namespace aero
+
+// Short forms: `aero swap 0.1 ETH USDC` fills in the same values as the flags do. An amount
+// written this way is always in whole tokens, as people say it.
+
+/// How a command reads its plain words.
+pub enum Short {
+    None
+    /// Each word fills the next of these flags.
+    Names(Vec<str>)
+    /// `0.1 ETH USDC`
+    Trade
+    /// `ETH USDC` or `ETH/USDC`
+    Pair
+    /// `100 NVDAc` in either order
+    Stock
+    /// `0xPOOL 100 USDC`, or a pair to choose the pool from
+    Deposit
+    /// `12345 50%`
+    Withdraw
+    /// `12345`, or a pool address
+    Position
+    /// `100 1y`
+    Lock
+}
+
+const NETWORKS: [(str, u64); 17] = [
+    ("base", 8453), ("op", 10), ("celo", 42220), ("unichain", 130), ("lisk", 1135), ("mode", 34443), ("ink", 57073), ("soneium", 1868), ("fraxtal", 252), ("superseed", 5330),
+    ("optimism", 10), ("op-mainnet", 10), ("uni", 130), ("aerodrome", 8453), ("velodrome", 10), ("frax", 252), ("base-mainnet", 8453),
+]
+
+/// The names people can pass to `--chain`, the most used first.
+pub fn network_names() -> Vec<str> { [NETWORKS[i].0.clone() for i in 0..10] }
+
+pub fn network_name(id: u64) -> str {
+    for x in NETWORKS { if x.1 == id { return x.0.clone() } }
+    "$id"
+}
+
+/// A chain id from a name or a number.
+priv fn network_id(text: str) -> Option<str> {
+    let t = std.text.lower(text.trim())
+    for x in NETWORKS { if x.0 == t { return .Some("${x.1}") } }
+    if !is_digits(t) { return .None }
+    for id in SUPPORTED_CHAIN_IDS { if "$id" == t { return .Some(t.clone()) } }
+    .None
+}
+
+/// `33.3%` as `0.333`, without rounding.
+pub fn percent_as_fraction(text: str) -> Option<str> {
+    let t = text.trim().clone()
+    if !t.ends_with("%") { return .None }
+    t = cut(t, 0, t.len() - 1).trim().clone()
+    if t.starts_with(".") { t = "0$t" }
+    if t.is_empty() || !is_decimal_text(t) || std.text.lower(t).contains("e") { return .None }
+    let whole_part = t.clone()
+    let rest = ""
+    if (try t.find(".")).ok() is .Some(at) { whole_part = cut(t, 0, at); rest = cut(t, at + 1, t.len()) }
+    while whole_part.len() < 3 { whole_part = "0$whole_part" }
+    let n = whole_part.len()
+    let left = cut(whole_part, 0, n - 2)
+    while left.len() > 1 && left.starts_with("0") { left = cut(left, 1, left.len()) }
+    let digits = "${cut(whole_part, n - 2, n)}$rest"
+    while digits.ends_with("0") { digits = cut(digits, 0, digits.len() - 1) }
+    .Some(if digits.is_empty() { left } else { "$left.$digits" })
+}
+
+/// Seconds in `1y`, `6m`, `2w` or `30d`.
+pub fn duration_seconds(text: str) -> Option<u64> {
+    let t = std.text.lower(text.trim())
+    for unit in [("years", 31_536_000u64), ("year", 31_536_000u64), ("y", 31_536_000u64), ("months", 2_592_000u64), ("month", 2_592_000u64), ("m", 2_592_000u64), ("weeks", 604_800u64), ("week", 604_800u64), ("w", 604_800u64), ("days", 86_400u64), ("day", 86_400u64), ("d", 86_400u64)] {
+        if !t.ends_with(unit.0) { continue }
+        let n = cut(t, 0, t.len() - unit.0.len()).trim().clone()
+        if n.is_empty() || n.len() > 4 || !is_digits(n) { return .None }
+        return .Some(js_number(n).to_u64() * unit.1)
+    }
+    .None
+}
+
+/// A plain positive number, as people write amounts.
+priv fn is_human_amount(text: str) -> bool {
+    let t = if text.starts_with(".") { "0$text" } else { text.clone() }
+    is_decimal_text(t) && js_number(t) > 0.0
+}
+
+/// Rewrites friendly values such as `base`, `1%` and `50%` to what the requests take.
+priv fn tidy_values(c: Command, mut seen: Map<str, str>, mut errors: Vec<str>) {
+    if seen.lookup("chain") is .Some(v) {
+        if network_id(v) is .Some(id) { seen.insert("chain", id) }
+        else { errors.push("\"$v\" isn't a supported network. Use ${join(network_names(), ", ")}, or a chain id.") }
+    }
+    if seen.lookup("slippage") is .Some(v) {
+        if percent_as_fraction(v) is .Some(x) { seen.insert("slippage", x) }
+        else if is_decimal_text(v) && js_number(v) >= 1.0 { errors.push("--slippage $v is unclear. For $v percent write --slippage $v%.") }
+    }
+    if seen.lookup("fraction") is .Some(v) { if percent_as_fraction(v) is .Some(x) { seen.insert("fraction", x) } }
+}
+
+priv struct Words { seen: Map<str, str>, errors: Vec<str> = [] }
+
+/// Fills in `name`, unless a flag gave it too.
+priv fn Words.put(mut w: Words, name: str, value: str, what: str) {
+    if w.seen.contains(name) { w.errors.push("You gave $what twice: \"$value\" and --$name ${w.seen.lookup(name) ?? ""}. Keep one.") }
+    else { w.seen.insert(name.clone(), value.clone()) }
+}
+
+/// A spoken amount: whole tokens, never the smallest units.
+priv fn Words.put_amount(mut w: Words, value: str) {
+    if w.seen.contains("use-decimals") && !is_true(w.seen.lookup("use-decimals") ?? "") { w.errors.push("\"$value\" is read as whole tokens. For the smallest units, use --amount $value.") }
+    w.put("amount", value, "the amount")
+    w.seen.insert("use-decimals", "true")
+}
+
+/// Words with `ETH/USDC` split and, where there are more than `most`, joining words left out.
+priv fn plain_words(args: [str], most: u64) -> Vec<str> {
+    let parts: Vec<str> = []
+    for a in args {
+        if a.contains("/") { for p in a.split("/") { if !p.is_empty() { parts.push(p.clone()) } } } else { parts.push(a.clone()) }
+    }
+    if parts.len() <= most { return parts }
+    let out: Vec<str> = []
+    for p in parts { let l = std.text.lower(p); if !(l == "to" || l == "for" || l == "into" || l == "of" || l == "and" || l == "with" || l == "->" || l == "→") { out.push(p.clone()) } }
+    out
+}
+
+priv fn is_address_word(s: str) -> bool { s.starts_with("0x") && s.len() == 42 }
+
+/// Puts the plain words of a command into its flags. Returns what's wrong with them.
+priv fn read_words(c: Command, args: [str], move seen: Map<str, str>, usage: str) -> (Map<str, str>, Vec<str>) {
+    let w = Words { seen: move seen }
+    let shape = "Write: $usage"
+    match c.short {
+        .None => {}
+        .Names(names) => {
+            for i in 0..args.len() {
+                if i >= names.len() { w.errors.push("\"${args[i]}\" is one word too many. $shape"); break }
+                w.put(names[i], args[i], "the ${names[i].replace("-", " ")}")
+            }
+        }
+        .Trade => {
+            let words = plain_words(args, 3)
+            let at: u64 = 0
+            if !words.is_empty() && is_human_amount(words[0]) { w.put_amount(words[0]); at = 1 }
+            else if words.len() >= 3 || (!words.is_empty() && words[0].len() > 0 && words[0].contains(",")) { w.errors.push("\"${words[0]}\" isn't an amount. $shape"); return (w.seen.clone(), w.errors.clone()) }
+            if words.len() > at + 2 { w.errors.push("\"${words[at + 2]}\" is one word too many. $shape") }
+            if words.len() > at { w.put("from-token", words[at], "the token to pay with") }
+            if words.len() > at + 1 { w.put("to-token", words[at + 1], "the token to receive") }
+        }
+        .Pair => {
+            let words = plain_words(args, 2)
+            if words.len() > 2 { w.errors.push("\"${words[2]}\" is one word too many. $shape") }
+            if words.len() > 0 { w.put("token0", words[0], "the first token") }
+            if words.len() > 1 { w.put("token1", words[1], "the second token") }
+        }
+        .Stock => {
+            let words = plain_words(args, 2)
+            if words.len() > 2 { w.errors.push("\"${words[2]}\" is one word too many. $shape") }
+            for i in 0..std.num.min(words.len(), 2) {
+                if is_human_amount(words[i]) { w.put("amount", words[i], "the amount") } else { w.put("stock", words[i], "the stock") }
+            }
+        }
+        .Deposit => {
+            let words = plain_words(args, 3)
+            let at: u64 = 0
+            if !words.is_empty() && is_address_word(words[0]) { w.put("pool", words[0], "the pool"); at = 1 }
+            if words.len() > at && !is_human_amount(words[at]) {
+                if at == 0 && words.len() >= 2 && !is_human_amount(words[1]) { w.seen.insert("pair-0", words[0].clone()); w.seen.insert("pair-1", words[1].clone()); at = 2 }
+                else { w.errors.push("\"${words[at]}\" isn't ${if at == 0 { "a pool address" } else { "an amount" }}. $shape"); return (w.seen.clone(), w.errors.clone()) }
+            }
+            if words.len() > at {
+                for name in ["amount0", "amount1"] { if w.seen.contains(name) { w.errors.push("You gave the amount twice: \"${words[at]}\" and --$name. Keep one.") } }
+                w.seen.insert("side-amount", words[at].clone())
+                w.seen.insert("use-decimals", "true")
+                if words.len() > at + 1 { w.seen.insert("side-token", words[at + 1].clone()) }
+                else { w.errors.push("Say which token the ${words[at]} is. $shape") }
+                if words.len() > at + 2 { w.errors.push("\"${words[at + 2]}\" is one word too many. $shape") }
+            }
+        }
+        .Withdraw | .Position => {
+            let most: u64 = if c.short is .Withdraw { 2 } else { 1 }
+            if args.len() > most { w.errors.push("\"${args[most]}\" is one word too many. $shape") }
+            if !args.is_empty() {
+                if is_address_word(args[0]) { w.put("pool", args[0], "the pool") }
+                else {
+                    let id = if args[0].starts_with("#") { cut(args[0], 1, args[0].len()) } else { args[0].clone() }
+                    if is_digits(id) { w.put("position", id, "the position") } else { w.errors.push("\"${args[0]}\" isn't a position number. See yours with: aero positions") }
+                }
+            }
+            if most == 2 && args.len() > 1 {
+                let part = std.text.lower(args[1])
+                if part == "all" || part == "everything" { part = "100%" }
+                if part == "half" { part = "50%" }
+                if percent_as_fraction(part) is .Some(x) { w.put("fraction", x, "how much to withdraw") }
+                else if is_decimal_text(part) && js_number(part) < 1.0 { w.put("fraction", part, "how much to withdraw") }
+                else { w.errors.push("\"${args[1]}\" is unclear. Write a percentage: aero withdraw ${args[0]} ${if is_decimal_text(part) { "$part%" } else { "50%" }}") }
+            }
+        }
+        .Lock => {
+            if args.len() > 2 { w.errors.push("\"${args[2]}\" is one word too many. $shape") }
+            for i in 0..std.num.min(args.len(), 2) {
+                if duration_seconds(args[i]) is .Some(s) { w.put("lock-duration-seconds", "$s", "the lock time") }
+                else if is_human_amount(args[i]) && !w.seen.contains("amount") { w.put_amount(args[i]) }
+                else { w.errors.push("\"${args[i]}\" isn't ${if i == 0 { "an amount" } else { "a lock time" }}. Write: aero lock 100 1y (or 6m, 2w, up to 4y)") }
+            }
+        }
+    }
+    (w.seen.clone(), w.errors.clone())
+}
+
+/// What a flag stands for, in a sentence about what's missing.
+pub fn value_words(path: [str], name: str) -> str {
+    match name {
+        "amount" => if path.len > 2 && path[2] == "buy" { "how much USDC to spend" } else { "an amount" }
+        "from-token" => "the token to pay with"
+        "to-token" => "the token to receive"
+        "position" => "a position number"
+        "stock" => "a stock"
+        "lp" | "pool" => "a pool address"
+        "lock-duration-seconds" => "a lock time"
+        "allocations" => "the weights"
+        "name" => "a name"
+        "id" => "an id"
+        _ => "--$name"
+    }
+}
+
+/// Words people type for something that has another name here.
+const INTENTS: [(str, str); 40] = [
+    ("balance", "balances"), ("portfolio", "balances"), ("holdings", "balances"), ("buy", "swap 100 USDC AERO,stocks buy 100 NVDAc"), ("sell", "swap 25 AERO USDC,stocks sell 1.5 NVDAc"),
+    ("price", "quote 1 ETH USDC"), ("prices", "quote 1 ETH USDC"), ("trade", "swap 0.1 ETH USDC"), ("exchange", "swap 0.1 ETH USDC"), ("convert", "swap 0.1 ETH USDC"),
+    ("lp", "pools ETH USDC,deposit,positions"), ("liquidity", "pools ETH USDC,deposit"), ("add", "deposit"), ("provide", "deposit"), ("pool", "pools ETH USDC"), ("position", "positions"),
+    ("remove", "withdraw"), ("exit", "withdraw"), ("claim", "claim-fees,claim-emissions"), ("rewards", "claim-emissions,claim-fees"), ("harvest", "claim-emissions"), ("fees", "claim-fees"),
+    ("vote", "epochs-latest"), ("votes", "epochs-latest"), ("epoch", "epochs-latest"), ("ve", "lock 100 1y"), ("venft", "lock 100 1y"),
+    ("connect", "wallet connect --browser"), ("login", "wallet connect --browser"), ("account", "wallet status"), ("address", "wallet status"), ("whoami", "wallet status"),
+    ("stock", "stocks list"), ("history", "executions list"), ("pending", "executions list"), ("app", "tui"), ("ui", "tui"), ("rebalance", "index rebalance"), ("docs", "guide"), ("tutorial", "guide getting-started"),
+]
+
+/// Whole commands to offer for a first word that isn't one.
+pub fn command_ideas(word: str, names: [str]) -> Vec<str> {
+    let w = std.text.lower(word)
+    for x in INTENTS { if x.0 == w { return [p.clone() for p in x.1.split(",")] } }
+    let near = suggest(w, names)
+    if !near.is_empty() { return near }
+    let out: Vec<str> = []
+    if w.len() >= 3 { for n in names { if n.starts_with(w) { out.push(n.clone()) } } }
+    out
+}

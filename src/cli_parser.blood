@@ -1,7 +1,7 @@
 namespace aero
 
-// The command-line grammar of the TypeScript CLI, which uses the `effect` library: flag forms,
-// error texts, help layout and exit codes match it.
+// The command line: flags as the TypeScript CLI reads them, plus the short forms of shorthand.blood.
+// Every command line that works there does the same here. Help and error texts are this CLI's own.
 
 @derive(Copy, Eq)
 pub enum FlagKind { Boolean, Int, Finite, Text, Choice }
@@ -25,6 +25,11 @@ pub struct Command {
     pub arg: Option<Flag> = .None
     pub examples: Vec<Example> = []
     pub commands: Vec<Command> = []
+    /// How plain words are read, and how to write them: `<amount> <from> <to>`.
+    pub short: Short = .None
+    pub usage: str = ""
+    /// The heading it's listed under in `aero --help`.
+    pub section: str = ""
 }
 
 /// Flag values and arguments of the selected command.
@@ -45,9 +50,11 @@ pub enum Outcome {
     Run(Matches)
     /// Text to print, then exit 0.
     Print(str)
-    /// Help for the command at `path`, then the errors. Exits 1.
+    /// What's wrong with the command at `path`, or its help when there are no errors. Exits 1.
     Usage { path: Vec<str>, errors: Vec<str> }
     Wizard { path: Vec<str> }
+    /// A valid command that lacks these flags. A person can be asked for them.
+    Missing { matches: Matches, names: Vec<str> }
 }
 
 priv fn is_true(s: str) -> bool { s == "true" || s == "yes" || s == "on" || s == "1" || s == "y" }
@@ -59,6 +66,7 @@ pub fn global_flags() -> Vec<Flag> {
         Flag { name: "version", kind: .Boolean, alias: "v", description: "Show version information" },
         Flag { name: "wizard", kind: .Boolean, description: "Start wizard mode for a command" },
         Flag { name: "completions", kind: .Choice, metavar: "<bash|zsh|fish|sh>", choices: ["bash", "zsh", "fish", "sh"], description: "Print shell completion script" },
+        Flag { name: "json", kind: .Boolean, description: "Print JSON, as when the output is piped" },
         Flag { name: "log-level", kind: .Choice, metavar: "<all|trace|debug|info|warn|warning|error|fatal|none>", choices: ["all", "trace", "debug", "info", "warn", "warning", "error", "fatal", "none"], description: "Sets the minimum log level" },
     ]
 }
@@ -131,20 +139,22 @@ priv fn resolve(name: str, long: bool, flags: [Flag]) -> Option<Hit> {
     .None
 }
 
-priv fn type_name(f: Flag) -> str {
-    if !f.metavar.is_empty() { return f.metavar.clone() }
-    match f.kind { .Boolean => "boolean", .Int => "integer", .Finite => "number", .Text => "string", .Choice => "choice" }
+
+/// What a flag takes, as a sentence.
+priv fn takes(f: Flag) -> str {
+    if f.name == "chain" { return "Use ${join(network_names(), ", ")}, or a chain id." }
+    if f.name == "slippage" { return "Write a percentage, such as 0.5%." }
+    match f.kind {
+        .Boolean => "Write --${f.name} alone, or --${f.name}=false."
+        .Int => "It takes a whole number.", .Finite => "It takes a number."
+        .Choice => "Use ${format_choices(f.choices)}."
+        .Text => if f.metavar == "<0x address>" { "It takes an address that starts with 0x." } else { "It takes a value: ${f.metavar}." }
+    }
 }
 
-pub fn invalid_value(name: str, value: str, expected: str, argument: bool) -> str {
-    let hint = if expected.starts_with("Expected ") || expected.starts_with("Expected:") { expected.clone() } else { "Expected: $expected" }
-    if argument { return "Invalid value for argument <$name>: \"$value\". $hint" }
-    if value.is_empty() { return "Missing value for flag --$name. $hint" }
-    "Invalid value for flag --$name: \"$value\". $hint"
-}
-
-priv fn missing_value(f: Flag) -> str {
-    invalid_value(f.name, "", if f.kind is .Choice { join(f.choices, " | ") } else { type_name(f) }, false)
+pub fn invalid_value(f: Flag, value: str, argument: bool) -> str {
+    if value.is_empty() { return "--${f.name} needs a value. ${takes(f)}" }
+    "\"$value\" isn't valid for ${if argument { "the ${f.name}" } else { "--${f.name}" }}. ${takes(f)}"
 }
 
 /// Reads the value of the option at `at`, advancing past any word it uses.
@@ -153,7 +163,7 @@ priv fn take_value(tokens: [Tok], mut at: u64, f: Flag, negated: bool, inline: O
     if negated {
         let bad_value = inline.clone()
         if bad_value.is_none() { if next is .Some(w) { if is_true(w) || is_false(w) { at += 1; bad_value = .Some(w.clone()) } } }
-        if bad_value is .Some(v) { return .Err(invalid_value(f.name, v, "omit the value and use $raw by itself to set --${f.name} to false", false)) }
+        if bad_value.is_some() { return .Err("Write --no-${f.name} alone, without a value.") }
         return .Ok("false")
     }
     if inline is .Some(v) { return .Ok(v.clone()) }
@@ -162,7 +172,7 @@ priv fn take_value(tokens: [Tok], mut at: u64, f: Flag, negated: bool, inline: O
         return .Ok("true")
     }
     if next is .Some(w) { at += 1; return .Ok(w.clone()) }
-    .Err(missing_value(f))
+    .Err(invalid_value(f, "", false))
 }
 
 priv fn levenshtein(a: str, b: str) -> u64 {
@@ -187,10 +197,6 @@ priv fn suggest(input: str, candidates: [str]) -> Vec<str> {
     [c.clone() for c in candidates if levenshtein(input, c) == best]
 }
 
-priv fn did_you_mean(list: [str]) -> str {
-    if list.is_empty() { return "" }
-    "\n\n  Did you mean this?\n    ${join(list, "\n    ")}"
-}
 
 priv fn unrecognized(name: str, long: bool, flags: [Flag], path: [str]) -> str {
     let names: Vec<str> = []
@@ -202,7 +208,7 @@ priv fn unrecognized(name: str, long: bool, flags: [Flag], path: [str]) -> str {
     let hints: Vec<str> = []
     for s in suggest(name, names) { hints.push(if s.len() == 1 { "-$s" } else { "--$s" }) }
     let printable = if long { "--$name" } else { "-$name" }
-    "Unrecognized flag: $printable in command ${join(path, " ")}${did_you_mean(hints)}"
+    "$printable isn't an option of ${join(path, " ")}.${if hints.is_empty() { "" } else { " Did you mean ${join(hints, " or ")}?" }}"
 }
 
 pub fn find_command(root: Command, path: [str]) -> Command {
@@ -215,27 +221,18 @@ pub fn find_command(root: Command, path: [str]) -> Command {
     current
 }
 
-/// A whole number as `Schema.Int` accepts it, or why it's refused.
+/// Why a flag can't have this value, if so.
 priv fn check_value(f: Flag, value: str, argument: bool) -> Option<str> {
-    match f.kind {
-        .Boolean => if is_true(value) || is_false(value) { .None } else { .Some(invalid_value(f.name, value, "Expected \"true\" | \"yes\" | \"on\" | \"1\" | \"y\" | \"false\" | \"no\" | \"off\" | \"0\" | \"n\"", argument)) }
+    let ok = match f.kind {
+        .Boolean => is_true(value) || is_false(value)
         .Int | .Finite => {
-            if is_decimal_text(value) && !js_number(value).is_finite() { return .Some(invalid_value(f.name, value, "Expected a finite number", argument)) }
-            if !is_finite_text(value) { return .Some(invalid_value(f.name, value, "Expected a string representing a finite number", argument)) }
-            if f.kind is .Int {
-                let x = js_number(value)
-                if std.f64.floor(x) != x || x > 9007199254740991.0 || x < -9007199254740991.0 { return .Some(invalid_value(f.name, value, "Expected an integer", argument)) }
-            }
-            .None
+            let x = js_number(value)
+            is_finite_text(value) && x.is_finite() && !(f.kind is .Int && (std.f64.floor(x) != x || x > 9007199254740991.0 || x < -9007199254740991.0))
         }
-        .Text => .None
-        .Choice => {
-            if f.choices.contains(value) { return .None }
-            let quoted: Vec<str> = []
-            for c in f.choices { quoted.push("\"$c\"") }
-            .Some(invalid_value(f.name, value, join(quoted, " | "), argument))
-        }
+        .Text => true
+        .Choice => f.choices.contains(value)
     }
+    if ok { .None } else { .Some(invalid_value(f, value, argument)) }
 }
 
 /// `-1.5e3` and the like: an optional sign, digits with an optional fraction, an exponent.
@@ -245,7 +242,8 @@ priv fn is_finite_text(s: str) -> bool {
     is_decimal_text(t) && js_number(s).is_finite()
 }
 
-pub fn parse_command_line(root: Command, raw: [str]) -> Outcome {
+/// Reads a command line. `columns` is how wide help may be.
+pub fn parse_command_line(root: Command, raw: [str], columns: u64) -> Outcome {
     let trailing: Vec<str> = []
     let tokens = lex(join_negatives(root, raw), mut trailing)
     let globals = global_flags()
@@ -275,7 +273,11 @@ pub fn parse_command_line(root: Command, raw: [str]) -> Outcome {
                     awaiting = false
                     if current.arg.is_none() && !current.commands.is_empty() {
                         let names = [s.name.clone() for s in current.commands]
-                        errors.push("Unknown subcommand \"$w\" for \"${join(path, " ")}\"${did_you_mean(suggest(w, names))}")
+                        let top = path.len() == 1
+                        if top && w == "help" { set_globals.insert("help", "true"); awaiting = true; continue }
+                        let ideas: Vec<str> = []
+                        for x in if top { command_ideas(w, names) } else { suggest(w, names) } { ideas.push("  ${join(path, " ")} $x") }
+                        errors.push("\"$w\" isn't a command of ${join(path, " ")}.${if ideas.is_empty() { "" } else { " Did you mean:\n${join(ideas, "\n")}" }}")
                     }
                 }
                 args.push(w.clone())
@@ -296,6 +298,8 @@ pub fn parse_command_line(root: Command, raw: [str]) -> Outcome {
                         .Err(e) => global_errors.push(e.clone())
                     }
                 } else {
+                    let later = path.len() == 1 && (for x in current.commands { if resolve(name, long, x.flags).is_some() { break true } } else { false })
+                    if later { return .Usage { path, errors: ["Put ${if long { "--$name" } else { "-$name" }} after the command, as in: aero quote 0.1 ETH USDC --chain op"] } }
                     errors.push(unrecognized(name, long, current.flags, path))
                 }
             }
@@ -306,7 +310,7 @@ pub fn parse_command_line(root: Command, raw: [str]) -> Outcome {
         global_errors.append_move(move errors)
         return .Usage { path, errors: global_errors }
     }
-    if set_globals.contains("help") { return .Print(help_text(root, path)) }
+    if set_globals.contains("help") { return .Print(help_text(root, path, columns)) }
     if set_globals.contains("version") { return .Print("${root.name} v$VERSION") }
     if set_globals.contains("wizard") { return .Wizard { path } }
     if set_globals.lookup("completions") is .Some(shell) {
@@ -315,13 +319,27 @@ pub fn parse_command_line(root: Command, raw: [str]) -> Outcome {
     }
     if !errors.is_empty() { return .Usage { path, errors } }
     if !current.commands.is_empty() { return .Usage { path, errors: [] } }
+    if !(current.short is .None) {
+        let read = read_words(current, args, move seen, usage_line(current, path))
+        seen = read.0
+        errors.append_move(read.1.clone())
+        args.clear()
+    }
+    tidy_values(current, mut seen, mut errors)
+    if !errors.is_empty() { return .Usage { path, errors } }
+    let missing: Vec<str> = []
     for f in current.flags {
         if seen.get_view(f.name) is .Some(v) {
             if check_value(f, v, false) is .Some(e) { return .Usage { path, errors: [e] } }
-        } else if f.required {
-            return .Usage { path, errors: ["Missing required flag: --${f.name}"] }
-        }
+        } else if f.required { missing.push(f.name.clone()) }
     }
+    match current.short {
+        .Trade => { for name in ["from-token", "to-token"] { if !seen.contains(name) { missing.push(name.clone()) } } }
+        .Withdraw | .Position => { if !seen.contains("position") && !seen.contains("pool") { missing.push("position") } }
+        .Deposit => { if !seen.contains("pool") && !(seen.contains("token0") && seen.contains("token1")) { missing.push("pool") } }
+        _ => {}
+    }
+    if set_globals.contains("json") { seen.insert("json", set_globals.lookup("json") ?? "true") }
     let allowed: u64 = 0
     if current.arg is .Some(a) {
         allowed = 1
@@ -330,79 +348,125 @@ pub fn parse_command_line(root: Command, raw: [str]) -> Outcome {
     if args.len() > allowed {
         let quoted: Vec<str> = []
         for i in allowed..args.len() { quoted.push(json_quote(args[i])) }
-        return .Usage { path, errors: ["Unexpected positional ${if quoted.len() == 1 { "argument" } else { "arguments" }}: ${join(quoted, ", ")}"] }
+        return .Usage { path, errors: ["${join(path, " ")} doesn't take ${join(quoted, " ")}."] }
     }
-    if set_globals.lookup("log-level") is .Some(level) { if check_value(globals[4], level, false) is .Some(e) { return .Usage { path, errors: [e] } } }
-    .Run(Matches { path, values: seen, args })
+    if set_globals.lookup("log-level") is .Some(level) { if check_value(globals[5], level, false) is .Some(e) { return .Usage { path, errors: [e] } } }
+    let matches = Matches { path, values: seen, args }
+    if missing.is_empty() { .Run(move matches) } else { .Missing { matches: move matches, names: missing } }
 }
 
-/// The text printed to stderr after the help.
-pub fn errors_text(errors: [str]) -> str {
-    if errors.is_empty() { return "" }
-    let out = if errors.len() == 1 { "\nERROR" } else { "\nERRORS" }
-    for e in errors { out.push("\n  $e") }
+/// `aero swap <amount> <from> <to>`
+pub fn usage_line(c: Command, path: [str]) -> str {
+    let out = join(path, " ")
+    if !c.usage.is_empty() { out.push(" ${c.usage}") }
+    else if !c.commands.is_empty() { out.push(" <command>") }
+    else if c.arg is .Some(a) { out.push(" [${a.name}]") }
     out
+}
+
+/// What went wrong with a command line and how to write it, in a few lines.
+pub fn errors_text(root: Command, path: [str], errors: [str]) -> str {
+    let c = find_command(root, path)
+    let out: Vec<str> = []
+    let shown = false
+    for e in errors { out.push(e.clone()); if e.contains("aero ") && !e.contains(" isn't an option of ") && !e.contains(" needs ") { shown = true } }
+    if !shown && c.commands.is_empty() && !c.examples.is_empty() { out.push("Example: ${c.examples[0].command}") }
+    out.push("${if c.commands.is_empty() { "Options" } else { "Commands" }}: ${join(path, " ")} --help")
+    join(out, "\n")
+}
+
+/// What a command still needs, for someone who can't be asked.
+pub fn missing_text(root: Command, path: [str], names: [str]) -> str {
+    let words: Vec<str> = []
+    for n in names { words.push(value_words(path, n)) }
+    let list = if words.len() < 2 { join(words, "") } else { "${join(words.view_of()[0..(words.len() - 1)], ", ")} and ${words[words.len() - 1]}" }
+    errors_text(root, path, ["${join(path, " ")} needs $list."])
 }
 
 priv struct Row { left: str, right: str }
 
-priv fn table(rows: [Row], cap: u64, mut out: Vec<str>) {
-    let width: u64 = 0
-    for r in rows { width = std.num.max(width, r.left.len()) }
-    let column = std.num.min(width + 4, cap)
-    for r in rows { out.push("  ${pad_right(r.left, std.num.max(column, r.left.len() + 1))}${r.right}") }
-}
-
-priv fn flag_rows(flags: [Flag]) -> Vec<Row> {
-    let rows: Vec<Row> = []
-    for f in flags {
-        let left = "--${f.name}"
-        if !f.alias.is_empty() { left.push(", -${f.alias}") }
-        let kind = type_name(f)
-        if kind != "boolean" { left.push(" $kind") }
-        let right = f.description.clone()
-        if !f.choices.is_empty() { right.push("${if right.is_empty() { "" } else { " " }}(choices: ${join(f.choices, ", ")})") }
-        rows.push(Row { left, right })
+/// Two columns, the right one wrapped under itself.
+priv fn table(rows: [Row], column: u64, width: u64, mut out: Vec<str>) {
+    let room = if width > column + 14 { width - column } else { 14 }
+    for r in rows {
+        let parts = wrap(r.right, room)
+        let own_line = text_cols(r.left) + 2 > column
+        if own_line { out.push(r.left.clone()) }
+        for i in 0..parts.len() { out.push("${fit(if i == 0 && !own_line { r.left } else { "" }, column)}${parts[i]}".trim_end().clone()) }
     }
-    rows
 }
 
-pub fn help_text(root: Command, path: [str]) -> str {
+priv fn flag_row(f: Flag) -> Row {
+    let left = "  ${if f.alias.is_empty() { "" } else { "-${f.alias}, " }}--${f.name}"
+    let kind = if f.name == "chain" { "<network>" } else if f.kind is .Choice { "<${std.text.lower(f.name.replace("pool-", ""))}>" } else if !f.metavar.is_empty() { f.metavar.clone() }
+        else { match f.kind { .Boolean => "", .Int | .Finite => "<number>", _ => "<text>" } }
+    if !kind.is_empty() { left.push(" $kind") }
+    let right = f.description.clone()
+    if f.kind is .Choice { right.push("${if right.is_empty() { "" } else { ": " }}${join(f.choices, ", ")}") }
+    Row { left, right }
+}
+
+/// Flags that only repeat what the short form already says.
+priv fn repeats_words(c: Command, name: str) -> bool {
+    match c.short {
+        .None => false
+        .Names(names) => names.contains(name)
+        .Trade => name == "from-token" || name == "to-token" || name == "amount" || name == "use-decimals"
+        .Pair => name == "token0" || name == "token1"
+        .Stock => name == "stock" || name == "amount"
+        .Deposit => name == "pool" || name == "amount0" || name == "amount1" || name == "use-decimals"
+        .Withdraw => name == "position" || name == "pool" || name == "fraction"
+        .Position => name == "position" || name == "pool"
+        .Lock => name == "amount" || name == "lock-duration-seconds" || name == "use-decimals"
+    }
+}
+
+priv fn first_sentence(text: str) -> str {
+    let at: Option<u64> = (try text.find(". ")).ok()
+    if at is .Some(i) { cut(text, 0, i) } else { text.clone() }
+}
+
+const EVERYWHERE: str = "Every command also takes --json, --wizard and --help."
+
+pub fn help_text(root: Command, path: [str], columns: u64) -> str {
+    let width = std.num.clamp(columns, 40, 100)
     let c = find_command(root, path)
-    let out: Vec<str> = ["DESCRIPTION", "  ${c.description}", "", "USAGE"]
-    let usage = "  ${join(path, " ")}"
-    if !c.commands.is_empty() { usage.push(" <subcommand>") }
-    usage.push(" [flags]")
-    if c.arg is .Some(a) { usage.push(" [<${a.name}>]") }
-    out.push(usage)
+    let out: Vec<str> = []
+    for l in wrap(c.description, width) { out.push(l.clone()) }
     out.push("")
-    if c.arg is .Some(a) {
-        out.push("ARGUMENTS")
-        table([Row { left: "${a.name} ${type_name(a)}", right: "${a.description} (optional)" }], 25, mut out)
-        out.push("")
-    }
-    if !c.flags.is_empty() {
-        out.push("FLAGS")
-        table(flag_rows(c.flags), std.u64.MAX, mut out)
-        out.push("")
-    }
-    out.push("GLOBAL FLAGS")
-    table(flag_rows(global_flags()), std.u64.MAX, mut out)
-    if !c.commands.is_empty() {
-        out.push("")
-        out.push("SUBCOMMANDS")
-        let rows: Vec<Row> = []
-        for s in c.commands { rows.push(Row { left: s.name.clone(), right: s.description.clone() }) }
-        table(rows, 20, mut out)
-    }
+    out.push("  ${usage_line(c, path)}${if c.flags.is_empty() { "" } else { " [options]" }}")
     if !c.examples.is_empty() {
         out.push("")
-        out.push("EXAMPLES")
-        for i in 0..c.examples.len() {
-            if i > 0 { out.push("") }
-            out.push("  # ${c.examples[i].description}")
-            out.push("  ${c.examples[i].command}")
+        out.push("Examples")
+        let rows: Vec<Row> = []
+        let column: u64 = 0
+        for e in c.examples { column = std.num.max(column, text_cols(e.command) + 4); rows.push(Row { left: "  ${e.command}", right: e.description.clone() }) }
+        table(rows, std.num.min(column, width * 3 / 5), width, mut out)
+    }
+    if !c.commands.is_empty() {
+        let sections: Vec<str> = []
+        for s in c.commands { if s.section != "-" && !sections.contains(s.section) { sections.push(s.section.clone()) } }
+        for name in sections {
+            out.push("")
+            out.push(if name.is_empty() { "Commands" } else { name.clone() })
+            let rows: Vec<Row> = []
+            for s in c.commands { if s.section == name { rows.push(Row { left: "  ${s.name}", right: first_sentence(s.description) }) } }
+            table(rows, 19, width, mut out)
         }
     }
+    let plain: Vec<Row> = []
+    let repeated: Vec<Row> = []
+    let column: u64 = 0
+    for f in c.flags {
+        let r = flag_row(f)
+        column = std.num.max(column, std.num.min(text_cols(r.left) + 2, 34))
+        if repeats_words(c, f.name) { repeated.push(r) } else { plain.push(r) }
+    }
+    if !plain.is_empty() { out.push(""); out.push("Options"); table(plain, column, width, mut out) }
+    if !repeated.is_empty() { out.push(""); out.push("The same values as flags"); table(repeated, column, width, mut out) }
+    if c.arg is .Some(a) { out.push(""); for l in wrap("Topics: ${join(a.choices, ", ")}", width) { out.push(l.clone()) } }
+    out.push("")
+    if path.len == 1 { for l in wrap("aero <command> --help shows a command's options. For any command: --json for scripts, --chain op for another network. Also: --version, --completions zsh.", width) { out.push(l.clone()) } }
+    else { for l in wrap(EVERYWHERE, width) { out.push(l.clone()) } }
     join(out, "\n")
 }
