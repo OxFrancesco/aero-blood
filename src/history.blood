@@ -4,7 +4,7 @@ namespace aero
 pub struct PoolDay { pub from: u64, pub to: u64, pub fee0: Amount, pub fee1: Amount, pub volume0: Amount, pub volume1: Amount, pub swaps: u64 }
 
 pub fn PoolDay.fees(d: PoolDay) -> f64 { d.fee0.in_stable + d.fee1.in_stable }
-pub fn PoolDay.volume(d: PoolDay) -> f64 { d.volume0.in_stable + d.volume1.in_stable }
+pub fn PoolDay.volume(d: PoolDay) -> f64 { traded_value(d.volume0, d.volume1) }
 
 /// The last `days` days of a pool, newest first, at today's prices. The tape keeps no more than it
 /// has room for, so a busy pool can go back less far.
@@ -23,6 +23,7 @@ pub fn Client.get_pool_history(mut c: Client, lp: Address, days: u64) -> Vec<Poo
     for a in [pool.reserve0.clone(), pool.reserve1.clone()] { if a is .Some(x) { prices.insert(x.token.address, x.price) } }
     let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
     let out: Vec<PoolDay> = []
+    if rows.len() < 2 { return out }
     for i in 0..(rows.len() - 1) {
         let v = [U256_ZERO; 4]
         for k in 0..4u64 {
@@ -32,8 +33,8 @@ pub fn Client.get_pool_history(mut c: Client, lp: Address, days: u64) -> Vec<Poo
         }
         let s1 = u64_at(data, rows[i] + swaps_at * 32)?
         let s0 = u64_at(data, rows[i + 1] + swaps_at * 32)?
-        // A pool younger than the window answers with nothing before its first trade.
-        if s1 == 0 || (s1 == s0 && u64_at(data, rows[i + 1] + time_at * 32)? == 0) { break }
+        // Before its first record, the tape answers with that record again.
+        if s1 == 0 || u64_at(data, rows[i] + time_at * 32)? <= u64_at(data, rows[i + 1] + time_at * 32)? { break }
         out.push(PoolDay {
             from: now - (i + 1) * DAY, to: now - i * DAY, swaps: if s1 > s0 { s1 - s0 } else { 0 },
             fee0: amount_of(pool.token0, v[0], prices), fee1: amount_of(pool.token1, v[1], prices),

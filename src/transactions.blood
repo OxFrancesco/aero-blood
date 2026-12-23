@@ -25,7 +25,11 @@ pub fn Client.check_token_allowance(c: Client, token: Token, spender: Address) -
 
 /// Adds an approval to `out` when the current allowance is below `amount`.
 priv fn approve_if_needed(c: Client, token: Address, spender: Address, amount: uint.U256, mut out: Vec<Tx>) needs { Rpc, std.sys.Clock } fails { Error } {
-    if allowance(c, token, spender)?.lt(amount) { out.push(approve_tx(c, token, spender, amount)?) }
+    let now = allowance(c, token, spender)?
+    if !now.lt(amount) { return }
+    // Ethereum's USDT refuses to change an allowance that isn't zero.
+    if !now.is_zero() && c.settings.chain_id == 1 && token == Address.parse("0xdAC17F958D2ee523a2206206994597C13D831ec7")? { out.push(approve_tx(c, token, spender, U256_ZERO)?) }
+    out.push(approve_tx(c, token, spender, amount)?)
 }
 
 /// The approval that `spender` needs for `amount`, or `None` when the allowance already covers it.
@@ -40,6 +44,9 @@ pub fn Client.revoke_token_allowance(c: Client, token: Token, spender: Address) 
     [approve_tx(c, token.address, spender, U256_ZERO)?]
 }
 
+/// The same addresses exist on every network, so something read on one mustn't be used on another.
+priv fn on_chain(c: Client, chain_id: u64) fails { Error } { if chain_id != c.settings.chain_id { fail bad("This was read on ${chain_title(chain_id)}, not on ${c.settings.chain_name}") } }
+
 // Swaps
 
 /// Minutes a swap stays valid once built.
@@ -52,6 +59,7 @@ pub fn Client.swap(mut c: Client, from: Token, to: Token, amount: uint.U256, sli
 
 /// The approval and the swap for a quote.
 pub fn Client.swap_from_quote(c: Client, quote: Quote, slippage: f64) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    on_chain(c, quote.from_token.chain_id)?
     let plan = setup_planner(quote, slippage, c.signer()?, c.settings.router)?
     let out: Vec<Tx> = []
     if !quote.from_token.native { approve_if_needed(c, quote.from_token.address, c.settings.router, quote.amount_in, mut out)? }
@@ -66,6 +74,7 @@ pub fn Client.swap_basket_from_quotes(c: Client, quotes: [Quote], slippage: f64)
     let totals: Map<Address, uint.U256> = Map.new()
     let plan = RoutePlan {}
     for q in quotes {
+        on_chain(c, q.from_token.chain_id)?
         if q.from_token.native { fail bad("Basket inputs must be ERC-20 tokens") }
         let key = q.from_token.address
         let before = totals.lookup(key) ?? U256_ZERO
@@ -100,6 +109,7 @@ priv fn plenty() -> uint.U256 { max_uint(120) }
 
 /// Quotes the other side of a deposit into a basic pool.
 pub fn Client.quote_basic_deposit(c: Client, pool: Pool, amount0: Option<uint.U256>, amount1: Option<uint.U256>) -> DepositQuote needs { Rpc, std.sys.Clock } fails { Error } {
+    on_chain(c, pool.chain_id)?
     if pool.is_cl() { fail bad("quoteBasicDeposit requires a basic pool") }
     if pool.lp.is_zero() || pool.total_supply.is_zero() {
         let .Some(a0) = amount0 else { fail bad("new basic pool requires both amounts") }
@@ -123,6 +133,7 @@ pub struct ClDeposit {
 }
 
 pub fn Client.quote_concentrated_deposit(c: Client, pool: Pool, o: ClDeposit) -> DepositQuote needs { Rpc, std.sys.Clock } fails { Error } {
+    on_chain(c, pool.chain_id)?
     if !pool.is_cl() { fail bad("quoteConcentratedDeposit requires a CL pool") }
     if o.amount0.is_some() == o.amount1.is_some() { fail bad("supply exactly one amount") }
     let has_price = o.price_lower.is_some() || o.price_upper.is_some()
@@ -153,8 +164,12 @@ pub fn Client.quote_concentrated_deposit(c: Client, pool: Pool, o: ClDeposit) ->
         if o.amount0.is_some() { a1 = other } else { a0 = other }
     } else {
         if o.initial_price.is_some() { fail bad("initialPrice only applies to uninitialized pools") }
+        // The quoter works out the liquidity of both sides in 128 bits, so the open side can't just be
+        // huge. A thousand times what's needed never limits the typed side, even if the price moves.
+        let need = other_amount(pool.sqrt_ratio, lower, upper, o.amount0, o.amount1)?
+        let open = if need.is_zero() { U256_ZERO } else { need.checked_mul(u(1000)) ?? need }
         let data = c.read("quoteAddClLiquidity", c.settings.quoter, "quoteAddClLiquidityV3(address,int24,int24,uint256,uint256)",
-            [.A(pool.lp), int(lower), int(upper), .U(o.amount0 ?? plenty()), .U(o.amount1 ?? plenty())])?
+            [.A(pool.lp), int(lower), int(upper), .U(o.amount0 ?? open), .U(o.amount1 ?? open)])?
         // The typed side stays as typed; the pool takes at most that.
         if o.amount0.is_some() { a1 = word_at(data, 32)? } else { a0 = word_at(data, 0)? }
     }
@@ -163,7 +178,7 @@ pub fn Client.quote_concentrated_deposit(c: Client, pool: Pool, o: ClDeposit) ->
     quote
 }
 
-/// The other side of a first deposit, where no pool can be asked yet. Rounded up, because the pool
+/// About what the other side of a deposit has to be. Rounded up, because the pool
 /// takes the smaller of the two sides.
 priv fn other_amount(sqrt_price: uint.U256, lower: i64, upper: i64, amount0: Option<uint.U256>, amount1: Option<uint.U256>) -> uint.U256 fails { Error } {
     let here = u256_to_f64(sqrt_price) / Q96
@@ -173,12 +188,18 @@ priv fn other_amount(sqrt_price: uint.U256, lower: i64, upper: i64, amount0: Opt
         if here >= high { fail bad("this range takes only the second token") }
         if here <= low { return U256_ZERO }
         let liquidity = u256_to_f64(a) / (1.0 / here - 1.0 / high)
-        return f64_to_u256(std.f64.ceil(liquidity * (here - low)))
+        return whole_amount(liquidity * (here - low))?
     }
     if here <= low { fail bad("this range takes only the first token") }
     if here >= high { return U256_ZERO }
     let liquidity = u256_to_f64(amount1 ?? U256_ZERO) / (here - low)
-    f64_to_u256(std.f64.ceil(liquidity * (1.0 / here - 1.0 / high)))
+    whole_amount(liquidity * (1.0 / here - 1.0 / high))?
+}
+
+priv fn whole_amount(x: f64) -> uint.U256 fails { Error } {
+    // Tokens count in at most 128 bits here. A price at the very edge of the range asks for more.
+    if !x.is_finite() || x < 0.0 || x >= 3.0e38 { fail bad("The price is too close to the edge of this range. Choose a wider one.") }
+    f64_to_u256(std.f64.ceil(x))
 }
 
 priv fn is_native_leg(c: Client, t: Token) -> bool { t.native && t.address == c.settings.wrapped_native }
@@ -188,6 +209,7 @@ priv fn is_native_leg(c: Client, t: Token) -> bool { t.native && t.address == c.
 pub fn Client.deposit(c: Client, quote: DepositQuote, deadline_minutes: f64, slippage: f64, stake: bool) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
     validate_deposit_quote(quote)?
     let pool: view Pool = quote.pool
+    on_chain(c, pool.chain_id)?
     if stake && !pool.gauge_alive { fail bad("${pool.symbol} pays no AERO, so there is nothing to stake for") }
     let a0 = quote.amount0
     let a1 = quote.amount1
@@ -251,7 +273,10 @@ priv fn cleanup_calls(c: Client, pool: Pool, id: uint.U256, unwrap: bool, burn: 
 /// Removes liquidity. `collect` also takes owed fees; `unwrap` returns native currency.
 pub fn Client.withdraw(c: Client, w: Withdrawal, deadline_minutes: f64, slippage: f64, collect_fees: bool, unwrap: bool) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
     let pool: view Pool = w.pool
+    on_chain(c, pool.chain_id)?
     if w.liquidity.is_zero() { fail bad("liquidity must be positive") }
+    // Without amounts there would be no least amount to accept.
+    if w.amount0.is_zero() && w.amount1.is_zero() { fail bad("The pool didn't say what this position is worth, so there is no safe amount to accept. Try again.") }
     let min0 = apply_slippage(w.amount0, slippage)?
     let min1 = apply_slippage(w.amount1, slippage)?
     let deadline = future_timestamp(deadline_minutes)?
@@ -282,12 +307,13 @@ pub fn Client.withdraw(c: Client, w: Withdrawal, deadline_minutes: f64, slippage
     out
 }
 
-priv fn assert_gauge(p: Position) fails { Error } {
+priv fn assert_gauge(c: Client, p: Position) fails { Error } {
+    on_chain(c, p.chain_id)?
     if p.pool.gauge.is_zero() { fail bad("pool ${p.pool.symbol} has no gauge") }
 }
 
 pub fn Client.stake(c: Client, p: Position) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
-    assert_gauge(p)?
+    assert_gauge(c, p)?
     let pool: view Pool = p.pool
     if !pool.gauge_alive { fail bad("gauge for ${pool.symbol} is not active") }
     if pool.is_cl() {
@@ -305,7 +331,7 @@ pub fn Client.stake(c: Client, p: Position) -> Vec<Tx> needs { Rpc, std.sys.Cloc
 
 /// Unstakes a concentrated position, or `amount` of a basic one (all of it by default).
 pub fn Client.unstake(c: Client, p: Position, amount: Option<uint.U256>) -> Vec<Tx> fails { Error } {
-    assert_gauge(p)?
+    assert_gauge(c, p)?
     let value = if p.pool.is_cl() {
         if p.staked.is_zero() { fail bad("CL position #${dec(p.id)} is not staked") }
         p.id
@@ -320,13 +346,15 @@ pub fn Client.unstake(c: Client, p: Position, amount: Option<uint.U256>) -> Vec<
 
 /// Claims the AERO a staked position earned.
 pub fn Client.claim_emissions(c: Client, p: Position) -> Vec<Tx> fails { Error } {
-    assert_gauge(p)?
+    assert_gauge(c, p)?
     let me = c.signer()?
     if p.pool.is_cl() { return [call_tx(c, p.pool.gauge, "claimEmissions(address,address,uint256[])", [.A(me), .A(me), .Array([.U(p.id)])])?] }
     [call_tx(c, p.pool.gauge, "claimEmissions(address,address)", [.A(me), .A(me)])?]
 }
 
 pub fn Client.claim_fees(c: Client, p: Position, burn: bool, unwrap: bool) -> Vec<Tx> fails { Error } {
+    on_chain(c, p.chain_id)?
+    if !p.pool.is_cl() && (burn || unwrap) { fail bad("Fees of a basic pool are paid as they are: there's no NFT to burn, and wrapped currency stays wrapped") }
     if !p.pool.is_cl() { return [call_tx(c, p.pool.lp, "claimFees(address)", [.A(c.signer()?)])?] }
     require_nfpm(p.pool)?
     if !p.staked.is_zero() { fail bad("position is staked; unstake first to claim fees") }

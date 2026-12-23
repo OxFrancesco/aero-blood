@@ -333,8 +333,12 @@ priv fn complete_deposit(mut c: Client, mut p: Params, mut m: Matches, mut ask: 
         ask.asked = true
     }
     let wanted = std.text.lower(m.text("side-token") ?? "")
-    let is0 = wanted == std.text.lower(s0) || wanted == pool.token0.address.lower()
-    let is1 = wanted == std.text.lower(s1) || wanted == pool.token1.address.lower()
+    // The chain's own currency pays the wrapped side.
+    let own = native_token(c.settings)
+    let native = !own.address.is_zero() && wanted == std.text.lower(own.symbol)
+    if native { p.set("pay_native", .Flag(true)) }
+    let is0 = wanted == std.text.lower(s0) || wanted == pool.token0.address.lower() || (native && pool.token0.address == own.address)
+    let is1 = wanted == std.text.lower(s1) || wanted == pool.token1.address.lower() || (native && pool.token1.address == own.address)
     if is0 == is1 { fail bad("This pool holds $s0 and $s1, not ${m.text("side-token") ?? ""}. Write: aero deposit ${address.text()} ${m.text("side-amount") ?? "100"} $s1") }
     p.set(if is0 { "amount0" } else { "amount1" }, .Text(m.text("side-amount") ?? ""))
     p.set("use_decimals", .Flag(true))

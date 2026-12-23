@@ -523,7 +523,8 @@ pub fn Client.read_pools(mut c: Client, list: [SwapPool]) -> Vec<Pool> needs { R
         let held0 = if cl { word_or(state[row + 5], 0, U256_ZERO) } else { word_or(first, 0, U256_ZERO) }
         let held1 = if cl { word_or(state[row + 6], 0, U256_ZERO) } else { word_or(first, 32, U256_ZERO) }
         let gauge = gauges[i]
-        let active = !gauge.is_zero() && !word_or(rewards[i * 3], 4 * 32, U256_ZERO).is_zero()
+        // A gauge that was switched off stays activated, with nothing left to pay out.
+        let active = !gauge.is_zero() && !word_or(rewards[i * 3], 4 * 32, U256_ZERO).is_zero() && !word_or(rewards[i * 3 + 1], 0, U256_ZERO).is_zero()
         let power = if active { gauge_power(rewards[i * 3], now) } else { U256_ZERO }
         let rate = reward_rate(power, word_or(rewards[i * 3 + 1], 0, U256_ZERO), per_power)
         let supply = word_or(state[row + 1], 0, U256_ZERO)
@@ -557,7 +558,7 @@ pub fn Client.read_pools(mut c: Client, list: [SwapPool]) -> Vec<Pool> needs { R
             total_supply: supply, decimals: if cl { 0 } else { 18 }, token0, reserve0: .Some(reserve0), token1, reserve1: .Some(reserve1),
             token0_fees: .Some(fee0), token1_fees: .Some(fee1), pool_fee: fee, gauge, gauge_alive: active, gauge_total_supply: staked,
             allocated: units_to_f64(power, 18), emissions_rate: rate, emissions_token: paid, weekly_emissions: weekly, nfpm: if cl { s.nfpm } else { ADDRESS_ZERO }, tvl, total_fees,
-            volume: volume0.in_stable + volume1.in_stable,
+            volume: traded_value(volume0, volume1),
             staker_fees, staker_apr: if directed > 1.0 { staker_fees * 365.0 / directed * 100.0 } else { 0.0 },
             apr: if active && earning > 1.0 { yearly / earning * 100.0 } else { 0.0 },
             fee_apr: if whole_band > 1.0 { total_fees * 365.0 / whole_band * 100.0 } else { 0.0 },
@@ -565,6 +566,9 @@ pub fn Client.read_pools(mut c: Client, list: [SwapPool]) -> Vec<Pool> needs { R
     }
     out
 }
+
+/// What was traded. Each trade counts on both sides, once as what went in and once as what came out.
+pub fn traded_value(a: Amount, b: Amount) -> f64 { if a.price > 0.0 && b.price > 0.0 { (a.in_stable + b.in_stable) / 2.0 } else { a.in_stable + b.in_stable } }
 
 priv fn part_of_value(value: f64, part: uint.U256, whole: uint.U256) -> f64 { if whole.is_zero() { 0.0 } else { value * u256_to_f64(part) / u256_to_f64(whole) } }
 

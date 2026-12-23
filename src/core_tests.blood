@@ -136,3 +136,23 @@ test "the bridged dollar has its own name" {
     let old = Address.parse("0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8")?
     assert (bridged_name(42161, old) ?? "") == "USDC.e" && bridged_name(8453, old).is_none()
 }
+
+priv fn dollars_of(x: f64, price: f64) -> Amount fails { Error } {
+    let t = Token { chain_id: 8453, chain_name: "Base", symbol: "T", address: ADDRESS_ZERO, decimals: 6, listed: true, emerging: false }
+    Amount { token: t, amount: U256_ZERO, decimal: x, price, in_stable: x * price }
+}
+
+test "a trade counts once, whichever sides have a price" {
+    assert traded_value(dollars_of(1_000.0, 1.0)?, dollars_of(1_000.0, 1.0)?) == 1_000.0
+    assert traded_value(dollars_of(1_000.0, 1.0)?, dollars_of(5.0, 0.0)?) == 1_000.0
+}
+
+test "the open side of a deposit stays small enough for the quoter" {
+    // WETH/USDC near 2,000, a range from about 1,000 to 2,200, and one WETH.
+    let root = sqrt_ratio_from_price(2000.0, 18, 6)?
+    let need = other_amount(root, -207_250, -199_350, .Some(u(1_000_000_000_000_000_000)), .None)?
+    let dollars = units_to_f64(need, 6)
+    assert dollars > 1_000.0 && dollars < 50_000.0
+    let edge: Result<uint.U256, Error> = try whole_amount(1.0 / 0.0)
+    assert edge.is_err()
+}

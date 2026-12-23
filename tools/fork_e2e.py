@@ -9,7 +9,7 @@ could be replayed on a live network. Needs `anvil` and `cast`.
 `fork_state.py` keeps the state of the pinned block in ~/.cache/aero-fork, so only the first run
 fetches it. Needs `faketime` to skip ahead in time.
 """
-import hashlib, json, os, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.request
+import hashlib, json, math, os, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.request
 
 AERO_BIN = os.path.abspath(sys.argv[1])
 ONLY = sys.argv[2:]
@@ -150,6 +150,17 @@ def liquidity(f, pool, name):
         made = [int(l['topics'][3], 16) for r in receipts for l in r['logs'] if len(l['topics']) == 4 and l['topics'][0] == TRANSFER and int(l['topics'][1], 16) == 0 and l['topics'][2][-40:] == ME[2:]]
         check(f'{name} position number is in the receipt', made == [int(ident)], made)
     value = position_usdc(mine[0]); check(f'{name} deposit is worth what was paid', 300 < value < 500, f'{value:.2f} USDC')
+    if pool == CL_POOL:
+        # The other side given, and a tight range between two dollars: both once overflowed the quoter.
+        f.run('deposit', pool, '0.05', 'ETH', *ranges)
+        extra = [p for p in f.aero('positions', '--owner', ME) if p['pool']['lp'] == pool and p['id'] != ident]
+        check('CL deposit given in ETH', len(extra) == 1 and abs(int(extra[0]['amount_token0']) - 5 * 10**16) < 10**13, extra[0]['amount_token0'] if extra else '')
+        f.run('withdraw', extra[0]['id'], '--burn')
+        tight = max((p for p in f.aero('pools', 'WETH', '--pool-type', 'cl') if p['symbol'] in ('CL1-cbETH/WETH', 'CL1-WETH/cbETH', 'CL1-WETH/wstETH', 'CL1-WETH/msETH')), key=lambda p: p['tvl'])
+        root = int(f.rpc('eth_call', {'to': tight['lp'], 'data': '0x3850c7bd'}, 'latest')[2:66], 16); tick = math.floor(math.log((root / 2**96)**2, 1.0001))
+        side = '--amount0' if tight['token0']['symbol'] == 'WETH' else '--amount1'
+        plan = f.aero('deposit', '--pool', tight['lp'], side, '0.01', '--use-decimals', '--tick-lower', str(tick - 20), '--tick-upper', str(tick + 20), '--dry-run', '--wallet', ME)
+        check('CL deposit in a tight range', 0 < plan['deposit']['amount0_decimal'] < 1 and 0 < plan['deposit']['amount1_decimal'] < 1, f"{tight['symbol']} {plan['deposit']['amount0_decimal']} and {plan['deposit']['amount1_decimal']}")
     f.run('stake', ident)
     held = position(f, pool, ident); check(f'{name} stake', held['staked'] != '0')
     # Only concentrated gauges keep the reward of someone who leaves within 150 blocks.
@@ -235,8 +246,9 @@ def staking(f):
     f.run('extend-stake', timed['id'], 'permanent')
     check('make a stake permanent', all(h['permanent'] for h in f.aero('stakes', ME)))
     f.run('lock', '10', '1w'); short = next(h for h in f.aero('stakes', ME) if not h['permanent'])
+    f.run('allocate', short['id'], busy); f.pass_time(600); f.run('swap', '20', 'ETH', 'USDC')
     refused = f.aero('unlock', short['id'], '--dry-run', '--wallet', ME, ok=False); check('an early withdrawal is refused in plain words', isinstance(refused, str) and 'ends in' in refused, str(refused).strip()[-120:])
-    f.pass_time(15 * 86400); before = f.balance(token); f.run('unlock', short['id']); check('withdraw an ended stake', f.balance(token) - before == 10 * 10**18)
+    f.pass_time(15 * 86400); before = f.balance(token); plan, _ = f.run('unlock', short['id']); check('withdraw an ended stake that pointed at a pool', f.balance(token) - before == 10 * 10**18, f"{len(plan['transactions'])} transactions")
 
 
 def stocks(f):

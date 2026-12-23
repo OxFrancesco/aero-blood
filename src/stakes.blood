@@ -137,9 +137,31 @@ pub fn Client.make_stake_permanent(c: Client, id: uint.U256) -> Vec<Tx> fails { 
     [call_tx(c, root_only(c.settings.escrow)?, "upgradeToPermanentStake(uint256)", [.U(id)])?]
 }
 
-/// Takes the AERO out of a stake that has ended.
-pub fn Client.withdraw_stake(c: Client, id: uint.U256) -> Vec<Tx> fails { Error } {
-    [call_tx(c, root_only(c.settings.escrow)?, "withdraw(uint256,address)", [.U(id), .A(c.signer()?)])?]
+/// Takes the AERO out of a stake that has ended. A part that still points at pools on Base is moved
+/// back first, and what it earned is claimed before that.
+pub fn Client.withdraw_stake(mut c: Client, id: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    let escrow = root_only(c.settings.escrow)?
+    let voter = root_only(c.settings.voter)?
+    let me = c.signer()?
+    let stake = c.get_stake(id)?
+    let data = c.read_all([
+        read_of("allocationChainAmounts", voter, "allocationChainAmounts(uint256,uint256)", [.U(id), n(0)]),
+        read_of("allocationChainAmounts", voter, "allocationChainAmounts(uint256,uint256)", [.U(id), n(ROOT_CHAIN)]),
+    ])?
+    let here = word_at(data[1], 0)?
+    if word_at(data[0], 0)?.wrapping_add(here).lt(stake.amount) { fail bad("Part of stake #${dec(id)} directs rewards on another network. Move it back at app.aero.xyz first.") }
+    let out: Vec<Tx> = []
+    if (for a in stake.allocations { if a.is_owed() { break true } } else { false }) { out.append_move(c.claim_stake_rewards(id)?) }
+    if !here.is_zero() {
+        let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+        if stake.free_at > now { fail bad("Stake #${dec(id)} changed its pools a moment ago. It can be withdrawn in ${wait_text(stake.free_at - now)}.") }
+        // The voter reads this address as "take it back".
+        let word = std.crypto.keccak256(std.bytes.of_str("DROMOS_DEALLOC_GAUGE"))
+        let back = address_at(word, 0)?
+        out.push(call_tx(c, voter, "allocateGauges(uint256,uint256,(address,uint128,bytes)[],uint256,address)", [.U(id), n(ROOT_CHAIN), .Array([.Tuple([.A(back), .U(here), .Bytes([])])]), n(LOCAL_GAS), .A(me)])?)
+    }
+    out.push(call_tx(c, escrow, "withdraw(uint256,address)", [.U(id), .A(me)])?)
+    out
 }
 
 /// Splits `total` by `weights` (in hundredths of a percent, adding up to 10,000). The rounding goes
@@ -180,7 +202,7 @@ pub fn Client.allocate(mut c: Client, id: uint.U256, pools: [Address], weights: 
     let rows: Vec<(Address, uint.U256)> = []
     for i in 0..pools.len() {
         let gauge = address_at(data[2 + i], 0)?
-        if gauge.is_zero() || c.read_word("isActivated", c.settings.leaf_voter, "isActivated(address)", [.A(gauge)])?.is_zero() { fail bad("Pool ${pools[i].text()} can't receive AERO rewards") }
+        if gauge.is_zero() || c.read_word("isActivated", c.settings.leaf_voter, "isActivated(address)", [.A(gauge)])?.is_zero() || c.read_word("emissionCap", c.settings.registry, "emissionCap(address)", [.A(gauge)])?.is_zero() { fail bad("Pool ${pools[i].text()} can't receive AERO rewards") }
         for r in rows { if r.0 == gauge { fail bad("A pool can appear only once") } }
         rows.push((gauge, parts[i]))
     }

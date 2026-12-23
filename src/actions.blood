@@ -220,11 +220,7 @@ priv fn usable(x: Option<f64>) -> Option<f64> {
 priv fn quote_fields(mut c: Client, q: Quote, mut j: Json) -> Option<f64> needs { Rpc, std.sys.Clock } fails { Error } {
     let from_price: Option<f64> = .None
     let to_price: Option<f64> = .None
-    let native = c.get_token(c.settings.native_symbol.clone())?
-    let stable = c.get_token(c.settings.stable_token.text())?
     let wanted: Vec<Token> = [q.from_token.clone(), q.to_token.clone()]
-    if native is .Some(t) { wanted.push(t.clone()) }
-    if stable is .Some(t) { wanted.push(t.clone()) }
     let unique: Map<TokenKey, Token> = Map.new()
     for t in wanted { unique.insert(t.key(), t.clone()) }
     // Prices only add context, so a failed read leaves them out.
@@ -380,7 +376,7 @@ priv fn run_deposit(mut c: Client, p: Params, mut j: Json, mut lines: Vec<str>) 
         })?
     } else { c.quote_basic_deposit(pool, amount0, amount1)? }
     let short: Option<str> = .None
-    if c.account is .Some(owner) { short = pay_from_wallet(c, mut quote, owner)? }
+    if c.account is .Some(owner) { short = pay_from_wallet(c, mut quote, owner, p.flag("pay_native", false))? }
     pool = quote.pool.clone()
     let slippage = p.num("slippage") ?? 0.01
     let staked = p.flag("stake", false)
@@ -412,16 +408,17 @@ priv fn run_deposit(mut c: Client, p: Params, mut j: Json, mut lines: Vec<str>) 
     txs
 }
 
-/// Pays the wrapped side in the chain's own currency when the wallet has too little of the wrapped
-/// one. Says what the wallet is short of, if anything.
-priv fn pay_from_wallet(c: Client, mut quote: DepositQuote, owner: Address) -> Option<str> needs { Rpc, std.sys.Clock } fails { Error } {
+/// Pays the wrapped side in the chain's own currency when that's asked, or when the wallet has too
+/// little of the wrapped one. Says what the wallet is short of, if anything.
+priv fn pay_from_wallet(c: Client, mut quote: DepositQuote, owner: Address, native: bool) -> Option<str> needs { Rpc, std.sys.Clock } fails { Error } {
     let own = native_token(c.settings)
     let short: Option<str> = .None
     for first in [true, false] {
         let token = if first { quote.pool.token0.clone() } else { quote.pool.token1.clone() }
         let amount = if first { quote.amount0 } else { quote.amount1 }
         let have = c.get_token_balance(token, .Some(owner))?
-        if !have.lt(amount) { continue }
+        let wraps = native && !token.native && token.address == own.address
+        if !have.lt(amount) && !wraps { continue }
         if !token.native && !own.address.is_zero() && token.address == own.address && !c.get_token_balance(own, .Some(owner))?.lt(amount) {
             if first { quote.pool.token0 = own.clone() } else { quote.pool.token1 = own.clone() }
             continue
@@ -568,6 +565,7 @@ priv fn run_staking(mut c: Client, action: Action, p: Params, mut j: Json, mut l
             if s.permanent { fail bad("Stake #${dec(s.id)} is permanent, so it can't be withdrawn") }
             if s.ends_at > now { fail bad("Stake #${dec(s.id)} ends in ${wait_text(s.ends_at - now)}. It can't be withdrawn before then.") }
             line(mut lines, "receive", "${format_units(s.amount, 18)} AERO")
+            for a in s.allocations { if a.is_owed() { line(mut lines, "note", "Claims what the stake earned first"); break } }
             c.withdraw_stake(s.id)?
         }
         .Allocate => {

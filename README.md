@@ -175,7 +175,7 @@ Pass `.Some(owner)` to `aero.Client.new` to build unsigned transactions with met
 
 ## How it is checked
 
-`blood test` runs 131 unit tests in `src/*_tests.blood`. They cover ABI and math helpers, CLI parsing and shorthands, wallet crypto and storage, browser and WalletConnect protocols, execution journals, ALM strategies and recovery, and the terminal interface.
+`blood test` runs 140 unit tests in `src/*_tests.blood`. They cover ABI and math helpers, CLI parsing and shorthands, wallet crypto and storage, browser and WalletConnect protocols, execution journals, ALM strategies and recovery, and the terminal interface.
 
 End-to-end tools in `tools/` exercise a compiled `aero` binary:
 

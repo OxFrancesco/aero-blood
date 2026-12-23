@@ -108,14 +108,15 @@ pub fn write_scan(path: str, scan: Scan) needs { std.sys.Fs, std.sys.Random } {
     let _ = try { write_private(path, "${scan.saved_ms} ${checksum(body)}\n$body", true)? }
 }
 
-/// Whether a group of facts is worth keeping: it can be read, and at least one contract answered. A
-/// node that lags behind can answer with nothing where there are pools.
+/// Whether a group of facts is worth keeping: nearly every contract answered. A few tokens never do,
+/// and a node that lags behind or runs out of gas answers with nothing where there are pools.
 pub fn keeps_page(_selector: str, result: str) -> bool {
     let good: Option<bool> = try {
         let data = unhex(std.bytes.of_str(result))?
-        let answered = false
-        for at in array_at(data, offset_at(data, 0, 0)?, 0)? { if bool_at(data, at)? { if !bytes_at(data, offset_at(data, at, at + 32)?)?.is_empty() { answered = true } } }
-        answered
+        let answered: u64 = 0
+        let all = array_at(data, offset_at(data, 0, 0)?, 0)?
+        for at in all { if bool_at(data, at)? { if !bytes_at(data, offset_at(data, at, at + 32)?)?.is_empty() { answered += 1 } } }
+        answered > 0 && answered * 10 >= all.len() * 9
     }
     good ?? false
 }
