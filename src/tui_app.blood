@@ -76,7 +76,6 @@ pub const T_VOTES: u64 = 4
 pub const T_WALLET: u64 = 6
 
 pub const CHARTS: [str; 5] = ["Health", "Votes", "Pools", "Token", "Rivals"]
-pub const LENSES: [str; 5] = ["tvl", "volume", "fees", "turnover", "rpv"]
 pub const POOL_TYPES: [str; 4] = ["All", "Concentrated", "Volatile", "Stable"]
 pub const POOL_SORTS: [str; 4] = ["TVL", "Rewards", "Fee", "Name"]
 
@@ -86,6 +85,8 @@ pub struct Screen {
     pub tab: u64 = 0
     pub cursor: u64 = 0
     pub scroll: u64 = 0
+    /// The page was scrolled by hand, so it doesn't jump back to the chosen row until a key moves that.
+    pub free: bool = false
     /// Analytics: the page moves to keep the chosen row in view, until it's scrolled by hand.
     pub tracking: bool = false
     pub filter: Field = Field {}
@@ -166,6 +167,8 @@ pub struct App {
     pub animated: bool = false
     /// The window is tall enough for space between fields.
     pub airy: bool = false
+    /// How far the last drawing was scrolled.
+    pub shown_scroll: u64 = 0
     pub touched_ms: u64 = 0
     /// A broadcast is running. Leaving needs two presses of ctrl+c.
     pub busy: bool = false
@@ -179,6 +182,8 @@ pub struct App {
     pub stopped: Vec<u64> = []
     pub queue: Vec<(u64, bool, Task)> = []
     pub idle: Vec<bool> = [true, true, true]
+    /// Lists to load again once the load that's running is done, because the chain changed meanwhile.
+    pub again: Vec<List> = []
     /// Tasks without a last answer yet, and what they load.
     pub sent: Vec<(u64, str)> = []
     // Data of the current chain and wallet
@@ -308,7 +313,16 @@ pub fn App.want(mut a: App, l: List, urgent: bool, fresh: bool) {
     if l is .Stocks && a.chain != 8453 { return }
     if a.busy_list(l) {
         // It may be waiting behind work done in advance.
-        if urgent { for i in 0..a.queue.len() { if a.queue[i].2.job is .Load { list, .. } { if list == l { a.queue[i].1 = true } } } }
+        for i in 0..a.queue.len() {
+            if a.queue[i].2.job is .Load { list, fresh: old } {
+                if list != l { continue }
+                if urgent { a.queue[i].1 = true }
+                if fresh && !old { a.queue[i].2.job = .Load { list: l, fresh: true } }
+                return
+            }
+        }
+        // One that already runs may have read the old state.
+        if fresh && !a.again.contains(l) { a.again.push(l) }
         return
     }
     let age = a.list_age(l)
@@ -349,6 +363,7 @@ pub fn App.reset_data(mut a: App) {
     let kept: Vec<(u64, bool, Task)> = []
     for q in a.queue { if q.2.job is .Seal { .. } | .Connect { .. } | .Disconnect | .Send { .. } { kept.push(q.clone()) } }
     a.queue = kept
+    a.again.clear()
     let sent: Vec<(u64, str)> = []
     for x in a.sent { if x.1 == "seal" { sent.push(x.clone()) } }
     a.sent = sent
@@ -416,13 +431,41 @@ pub fn App.refresh_wallet(mut a: App) -> bool needs { std.sys.Env, std.sys.Fs } 
     let kept: Vec<(u64, bool, Task)> = []
     for q in a.queue {
         let old_list = q.2.job is .Load { list: .Positions, .. } | .Load { list: .Stocks, .. } | .Load { list: .Holdings, .. } | .Saved(.Positions) | .Saved(.Holdings)
-        if !old_list { kept.push(q.clone()) }
+        // A plan is for the wallet it was built for.
+        if !old_list && !(q.2.job is .Run { .. } | .Deposit { .. } | .NewPool(_)) { kept.push(q.clone()) }
     }
     a.queue = kept
+    a.again.clear()
+    a.release_forms()
     a.want(.Holdings, true, false)
     a.want(.Positions, false, false)
     if a.screens[a.top()].route is .Positions | .Stocks { a.enter() }
     true
+}
+
+/// Takes back everything built for a wallet that's gone. What was typed stays, and so does a broadcast.
+priv fn App.release_forms(mut a: App) {
+    let kept: Vec<Screen> = []
+    for s in a.screens {
+        if s.stage is .Sending | .Sent || s.route is .History { kept.push(s.clone()); continue }
+        // The other wallet's positions, and the forms opened from them.
+        if s.position.is_some() { if s.task > 0 { a.stopped.push(s.task) }; continue }
+        let x = s.clone()
+        if x.route is .Form && x.stage is .Running | .Plan | .Result {
+            if x.task > 0 { a.stopped.push(x.task) }
+            x.task = 0
+            x.stage = .Edit
+            x.result = .None
+            x.error = ""
+            x.scroll = 0
+        }
+        kept.push(x)
+    }
+    a.screens = kept
+    // A question about signing the old plan goes with it.
+    let dialogs: Vec<Dialog> = []
+    for d in a.dialogs { if !(d.purpose is .Unlock) { dialogs.push(d.clone()) } }
+    a.dialogs = dialogs
 }
 
 // Tokens and balances
@@ -433,6 +476,7 @@ pub fn App.symbol_of(a: App, id: str) -> str {
     for t in a.tokens { if t.id_text() == id { return t.symbol.clone() } }
     for h in a.holdings.items { if h.id == id { return h.symbol.clone() } }
     if is_usual_stable(a.chain, id) { return "USDC" }
+    if id == CELO_TOKEN { return "CELO" }
     if id.len() == 42 { "${cut(id, 0, 6)}…${cut(id, 38, 42)}" } else { id.clone() }
 }
 
@@ -449,6 +493,8 @@ pub fn App.decimals_of(a: App, id: str) -> Option<u64> {
 pub fn App.balance(a: App, id: str) -> Option<HeldInfo> {
     if !a.holdings.loaded { return .None }
     for h in a.holdings.items { if h.id == id { return .Some(h.clone()) } }
+    // Balances cover listed tokens only, so an unlisted one stays unknown.
+    if (for t in a.tokens { if t.id_text() == id { break !t.listed } } else { false }) { return .None }
     if a.decimals_of(id) is .Some(d) { .Some(HeldInfo { id: id.clone(), symbol: a.symbol_of(id), decimals: d, raw: "0", amount: 0.0 }) } else { .None }
 }
 
@@ -508,9 +554,10 @@ pub fn App.load_indices(mut a: App) needs { std.sys.Env, std.sys.Fs } {
 pub fn App.go(mut a: App, name: str) needs { std.sys.Env, std.sys.Fs } {
     for i in 0..TABS.len { if std.text.lower(TABS[i]) == name { a.bar = false; a.show_tab(i); return } }
     match name {
-        "indices" => { a.show_tab(T_STOCKS); a.load_indices(); a.push(Screen { route: .Indices }) }
-        "lock" => { a.show_tab(T_VOTES); a.push(lock_form()) }
-        "new_pool" => { a.show_tab(T_POOLS); a.push(new_pool_form(a.chain)) }
+        // Stocks, their indices and votes don't exist on every network. Their tabs say so.
+        "indices" => { a.bar = false; a.show_tab(T_STOCKS); if a.chain != 8453 { return }; a.load_indices(); a.push(Screen { route: .Indices, title: "Indices" }) }
+        "lock" => { a.bar = false; a.show_tab(T_VOTES); if !a.vote_token().is_empty() { a.push(lock_form()) } }
+        "new_pool" => { a.show_tab(T_POOLS); a.create_pool() }
         "chain" => a.open_chains()
         "help" => { a.help = true }
         "quit" => a.ask_quit()
@@ -643,12 +690,20 @@ pub fn App.press_list(mut a: App, k: Press, list: List) -> bool needs { std.sys.
     true
 }
 
+/// The wallet has no positions, and that's certain.
+pub fn App.no_positions(a: App) -> bool { a.positions.loaded && a.positions.items.is_empty() && !a.positions.busy && a.positions.error.is_empty() }
+
+pub fn App.create_pool(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    a.push(new_pool_form(a.chain))
+    a.fill_new_pool(a.top())
+}
+
 /// Opens the chosen row.
 pub fn App.open_row(mut a: App) needs { std.sys.Env, std.sys.Fs } {
     let at = a.top()
     if a.screens[at].shown.is_empty() {
-        // The only thing to do on an empty page is what it suggests.
-        if a.screens[at].route is .Positions { if a.wallet.is_none() { a.ask_wallet() } else { a.show_tab(T_POOLS) } }
+        // An empty page has one button. Rows that are loading or filtered out don't count as empty.
+        if a.screens[at].route is .Positions { if a.wallet.is_none() { a.ask_wallet() } else if a.no_positions() { a.show_tab(T_POOLS) } }
         return
     }
     let i = a.screens[at].shown[a.screens[at].cursor]
@@ -730,9 +785,12 @@ pub fn App.press_actions(mut a: App, k: Press) -> bool needs { Curve, std.sys.En
     let i = std.num.min(a.screens[at].cursor, if items.is_empty() { 0 } else { items.len() - 1 })
     match k {
         .Up | .Char("k") => { if i == 0 { a.bar = true } else { a.screens[at].cursor = i - 1 } }
-        .Down | .Char("j") => { a.screens[at].cursor = moved(i, items.len(), 1) }
-        .PageUp => { a.screens[at].scroll -= std.num.min(a.screens[at].scroll, 10) }
-        .PageDown => { a.screens[at].scroll += 10 }
+        .Down | .Char("j") => {
+            // Past the last row, the rest of the page scrolls into view.
+            if i + 1 >= items.len() { a.scroll_page(true, 1) } else { a.screens[at].cursor = i + 1; a.screens[at].free = false }
+        }
+        .PageUp => a.scroll_page(false, 10)
+        .PageDown => a.scroll_page(true, 10)
         .Enter => { if i < items.len() { a.act(items[i].value) } }
         .Char("y") => { if a.screens[at].route is .Wallet { if a.wallet.is_some() { a.to_clipboard(a.wallet_text(), "your address") } } else { a.act("copy") } }
         .Char("r") => { if a.screens[at].route is .Wallet { a.want(.Holdings, true, true) } }
@@ -903,7 +961,7 @@ pub fn App.ranked(a: App) -> Vec<Score> {
     for p in o.pools {
         if voting { if p.rpv() > 0.0 { out.push(p.clone()) } }
         // Turnover of a tiny or badly priced pool is noise.
-        else if p.tvl >= 100_000.0 && (lens != 3 || sane_turnover(p.tvl, p.volume)) && (lens != 4 || p.rpv() > 0.0) { out.push(p.clone()) }
+        else if p.sound && p.tvl >= 100_000.0 && (lens != 3 || sane_turnover(p.tvl, p.volume)) && (lens != 4 || p.rpv() > 0.0) { out.push(p.clone()) }
     }
     out.sort_by { x, y => descending(lens_value(x, lens), lens_value(y, lens)) }
     while out.len() > (if voting { 10 } else { 20 }) { let _ = try out.pop() }
@@ -952,6 +1010,13 @@ pub fn App.press_analytics(mut a: App, k: Press) -> bool needs { std.sys.Env, st
 
 // Keys and clicks
 
+/// Moves the page itself, away from the chosen row.
+pub fn App.scroll_page(mut a: App, down: bool, by: u64) {
+    let at = a.top()
+    if !a.screens[at].free { a.screens[at].free = true; a.screens[at].scroll = a.shown_scroll }
+    if down { a.screens[at].scroll += by } else { a.screens[at].scroll -= std.num.min(a.screens[at].scroll, by) }
+}
+
 /// Handles one key or click.
 pub fn App.press(mut a: App, k: Press) needs { Curve, std.sys.Env, std.sys.Fs, std.sys.Random } {
     a.touched_ms = a.now
@@ -962,13 +1027,15 @@ pub fn App.press(mut a: App, k: Press) needs { Curve, std.sys.Env, std.sys.Fs, s
     if !a.dialogs.is_empty() { a.press_dialog(k); return }
     let at = a.top()
     if a.busy && a.screens[at].stage is .Sending { return }
+    let onward = k is .PageUp | .PageDown || (k is .Down | .Char("j") && a.screens[at].route is .Pool | .Position | .Wallet)
+    if !onward { a.screens[at].free = false }
     if k is .Ctrl('k') | .Ctrl('p') { a.open_commands(); return }
     if a.bar { a.press_bar(k); return }
     let used = match a.screens[at].route {
         .Form => a.press_form(k)
         .Pools => { if a.press_list(k, .Pools) { true } else { a.press_pools(k) } }
         .Positions => a.press_list(k, .Positions)
-        .Votes => { if a.press_list(k, .Epochs) { true } else if k is .Char("l") { a.push(lock_form()); true } else { false } }
+        .Votes => { if a.press_list(k, .Epochs) { true } else if k is .Char("l") && !a.vote_token().is_empty() { a.push(lock_form()); true } else { false } }
         .Stocks => a.press_stocks(k)
         .Indices => a.press_indices(k)
         .Editor => a.press_editor(k)
@@ -978,6 +1045,8 @@ pub fn App.press(mut a: App, k: Press) needs { Curve, std.sys.Env, std.sys.Fs, s
             if a.connecting > 0 && k is .Escape { a.cancel(a.connecting); a.connecting = 0; true }
             else if a.connecting > 0 && k is .Down { a.screens[at].scroll += 1; true }
             else if a.connecting > 0 && k is .Up { a.screens[at].scroll -= std.num.min(a.screens[at].scroll, 1); true }
+            // The menu isn't on screen while a wallet connects.
+            else if a.connecting > 0 { !(k is .Char(_) | .Tab | .BackTab) }
             else { a.press_actions(k) }
         }
         .History => a.press_history(k)
@@ -1010,7 +1079,7 @@ pub fn App.press_pools(mut a: App, k: Press) -> bool needs { std.sys.Env, std.sy
     match k {
         .Char("t") => { a.screens[at].kind = (a.screens[at].kind + 1) % POOL_TYPES.len; a.screens[at].cursor = 0; a.refilter() }
         .Char("s") => { a.screens[at].sort = (a.screens[at].sort + 1) % POOL_SORTS.len; a.screens[at].cursor = 0; a.refilter() }
-        .Char("n") => a.push(new_pool_form(a.chain))
+        .Char("n") => a.create_pool()
         _ => return false
     }
     true
@@ -1070,9 +1139,14 @@ pub fn App.tap(mut a: App, tap: str) needs { Curve, std.sys.Env, std.sys.Fs, std
         "key" => {
             a.bar = false
             let name = cut(tap, 4, tap.len())
+            if name == "?" { a.help = true; return }
+            // A button isn't typing, even while the search line is open.
+            if name != "esc" && name != "enter" { a.screens[at].searching = false }
             a.press(match name { "enter" => .Enter, "esc" => .Escape, "ctrl+k" => .Ctrl('k'), "tab" => .Tab, _ => .Char(name) })
         }
-        "row" => { a.bar = false; a.screens[at].cursor = n; if a.screens[at].route is .Analytics | .Editor { return }; a.press(.Enter) }
+        "row" => { a.bar = false; a.screens[at].cursor = n; if a.screens[at].route is .Editor { return }; a.press(.Enter) }
+        "kind" => { a.bar = false; a.screens[at].kind = n; a.screens[at].cursor = 0; a.refilter() }
+        "sort" => { a.bar = false; a.screens[at].sort = (a.screens[at].sort + 1) % POOL_SORTS.len; a.screens[at].cursor = 0; a.refilter() }
         "in" => { a.bar = false; a.click_input(n) }
         "pick" => { a.bar = false; let to: Option<u64> = try { std.num.parse_u64(parts[2])? }; a.pick_choice(n, to ?? 0) }
         "part" => { a.bar = false; let of: Option<u64> = try { std.num.parse_u64(parts[2])? }; a.take_part(of ?? 0, n) }
@@ -1092,7 +1166,7 @@ pub fn App.wheel(mut a: App, down: bool) {
     let at = a.top()
     if a.screens[at].route is .Pools | .Positions | .Votes | .Stocks { a.screens[at].cursor = moved(a.screens[at].cursor, a.screens[at].shown.len(), if down { 3 } else { -3 }); return }
     a.screens[at].tracking = false
-    if down { a.screens[at].scroll += 3 } else { a.screens[at].scroll -= std.num.min(a.screens[at].scroll, 3) }
+    a.scroll_page(down, 3)
 }
 
 // Time
@@ -1172,6 +1246,8 @@ pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
             a.busy = false
             if form is .Some(i) { a.screens[i].hashes = hashes.clone(); a.screens[i].stage = .Sent; a.screens[i].task = 0 }
             else { a.toast(.Success, "Transactions confirmed", "") }
+            // Whatever was read before the broadcast is out of date, also if it's still on its way.
+            for l in [List.Pools, List.Epochs, List.Stocks] { if a.busy_list(l) { a.want(l, false, true) } }
             a.pools.live_ms = 0
             a.epochs.live_ms = 0
             a.stocks.live_ms = 0
@@ -1224,14 +1300,16 @@ pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
     }
     if m.generation != a.generation { return }
     let of_wallet = m.answer is .Positions(_) | .Stocks(_) | .Holdings(_) || name == "positions" || name == "stocks" || name == "holdings"
-    if of_wallet && m.wallet != a.wallet_text() { return }
+    // A plan built for another wallet is never shown, whoever still waits for it.
+    if (of_wallet || m.answer is .Ran(_)) && m.wallet != a.wallet_text() { return }
     match m.answer {
         .Pools(rows) => { fill_feed<PoolInfo>(mut a.pools, rows.clone(), m.saved_ms, a.now); a.refilter_all() }
         .Positions(rows) => { fill_feed<PositionInfo>(mut a.positions, rows.clone(), m.saved_ms, a.now); a.refilter_all() }
         .Epochs(rows) => { fill_feed<EpochRow>(mut a.epochs, rows.clone(), m.saved_ms, a.now); a.refilter_all() }
         .Stocks(rows) => { fill_feed<StockRow>(mut a.stocks, rows.clone(), m.saved_ms, a.now); a.refilter_all() }
         .Holdings(rows) => { fill_feed<HeldInfo>(mut a.holdings, rows.clone(), m.saved_ms, a.now); a.fill_picker() }
-        .Tokens(list) => { if m.saved_ms == 0 || a.tokens.is_empty() { a.tokens = list.clone(); a.fill_picker() } }
+        .Tokens(list) => { if m.saved_ms == 0 || a.tokens.is_empty() { a.keep_unlisted(list); a.fill_forms(); a.fill_picker() } }
+        .Token(t) => { if a.decimals_of(t.id_text()).is_none() { a.tokens.push(t.clone()) }; a.fill_forms() }
         .Onchain(o) => { a.onchain = .Some(o.clone()); if m.last { a.onchain_busy = false } }
         .Llama(x) => { if m.last { a.llama_busy = false }; if x.is_some() { a.llama = x.clone() } }
         .Dune(x) => { if m.last { a.dune_busy = false }; if x.is_some() { a.dune = x.clone() } }
@@ -1251,6 +1329,20 @@ pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
         .Failed(message) => a.lost(name, message)
         _ => {}
     }
+    if m.last { a.load_again(name) }
+}
+
+/// Takes a new token list, along with the unlisted tokens someone looked up.
+priv fn App.keep_unlisted(mut a: App, list: [Token]) {
+    let out = [t.clone() for t in list]
+    for t in a.tokens { if !t.listed && !t.native { if (for x in list { if x.id_text() == t.id_text() { break false } } else { true }) { out.push(t.clone()) } } }
+    a.tokens = out
+}
+
+/// Starts the load that waited for this one to finish.
+priv fn App.load_again(mut a: App, name: str) {
+    let l: List = match name { "pools" => .Pools, "positions" => .Positions, "epochs" => .Epochs, "stocks" => .Stocks, "holdings" => .Holdings, _ => { return } }
+    for i in 0..a.again.len() { if a.again[i] == l { let _ = try a.again.remove(i); a.want(l, true, true); return } }
 }
 
 /// There is a wallet now. Goes back to whatever needed it.
