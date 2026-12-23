@@ -238,13 +238,19 @@ priv fn quote_grouped(c: Client, calls: [Vec<u8>], which: [u64], most: u64, limi
         let g = groups[k]
         let data: Vec<u8> = match results[k] { .Value(reply) => reply.data() ?? [], .Refused { .. } => [] }
         let items: Vec<u64> = if data.is_empty() { [] } else { array_at(data, offset_at(data, 0, 0)?, 0) ?? [] }
+        // How many calls in a row, up to this one, failed without a reason.
+        let silent: u64 = 0
         for i in g.0..g.1 {
             if i - g.0 >= items.len() { missing.push(which[i]); continue }
             let at = items[i - g.0]
-            if !(bool_at(data, at)?) { continue }
             let answer = bytes_at(data, offset_at(data, at, at + 32)?)?
+            if !(bool_at(data, at)?) { if answer.is_empty() { silent += 1 } else { silent = 0 }; continue }
+            silent = 0
             if (try word_at(answer, 0)).ok() is .Some(amount_out) { outputs[which[i]] = .Some(amount_out) } else { missing.push(which[i]) }
         }
+        // A call that uses up the group's gas makes every later one fail silently. A silent end of a
+        // large group is therefore asked again in small groups.
+        if limit > 1024 && !items.is_empty() { for i in (g.1 - silent)..g.1 { missing.push(which[i]) } }
     }
     missing
 }

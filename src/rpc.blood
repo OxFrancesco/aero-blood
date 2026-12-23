@@ -115,8 +115,8 @@ pub layer Rpc.Http(move backups: Vec<str>): Rpc needs { http.Client } {
                 let result = results.pop() ?? .Err(http.ClientError.Request { method: .Post, url: "", kind: .Cancelled })
                 let reply = read_http(move result, bodies[i].contains("\"method\":\"eth_call\""))
                 if reply is .Failed { retryable: true, .. } { again.push(i) }
-                // Backups allow less gas per call, so their refusal doesn't settle a passing failure.
-                if round > 0 { if reply is .Failed { retryable: false, revert: false, .. } { again.push(i); continue } }
+                // Backups allow less gas per call, so only a contract's own revert settles a passing failure.
+                if round > 0 { if reply is .Failed { retryable: false, detail, .. } { if !std.text.lower(detail).contains("revert") { again.push(i); continue } } }
                 std.mem.replace(mut replies[i], move reply)
             }
             waiting = move again
