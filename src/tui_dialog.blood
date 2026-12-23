@@ -100,7 +100,7 @@ priv fn all_commands() -> Vec<Item> {
     [Item { label: "Swap tokens", value: "swap" }, Item { label: "Browse pools", detail: "and add liquidity", value: "pools" }, Item { label: "Create a pool", value: "new_pool" },
         Item { label: "Your positions", detail: "withdraw, stake, claim", value: "positions" }, Item { label: "Stocks", value: "stocks" }, Item { label: "Stock indices", detail: "baskets with target weights", value: "indices" },
         Item { label: "Your staked AERO", detail: "point it at pools, claim fees", value: "stake" }, Item { label: "Stake AERO", value: "lock" }, Item { label: "Upgrade old AERO", detail: "from before October 2026", value: "upgrade" }, Item { label: "Analytics", value: "analytics" },
-        Item { label: "Wallet", detail: "connect, balances", value: "wallet" }, Item { label: "Switch network", value: "chain" }, Item { label: "Help", detail: "every key", value: "help" }, Item { label: "Quit", value: "quit" }]
+        Item { label: "Wallet", detail: "connect, balances", value: "wallet" }, Item { label: "Switch network", value: "chain" }, Item { label: "Start screen", value: "home" }, Item { label: "Help", detail: "every key", value: "help" }, Item { label: "Quit", value: "quit" }]
 }
 
 pub fn App.open_commands(mut a: App) { a.open(Dialog { kind: .Select, title: "Go to", purpose: .Command, items: a.commands() }) }

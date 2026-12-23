@@ -29,6 +29,7 @@ pub struct PoolInfo {
     pub fee_apr: f64 = 0.0
     /// Dollars of the last day.
     pub volume: f64 = 0.0
+    pub fees: f64 = 0.0
     /// Which token is the chain's wrapped currency: 0, 1, or 2 for neither.
     pub wrapped: u64 = 2
     /// Both tokens are listed and both sides hold real value, so the TVL can be believed.
@@ -134,7 +135,7 @@ pub fn pool_info(p: Pool, s: ChainSettings) -> PoolInfo {
     PoolInfo {
         lp: p.lp.text(), t0: p.token0.symbol.clone(), t1: p.token1.symbol.clone(), a0: p.token0.id_text(), a1: p.token1.id_text(),
         d0: p.token0.decimals, d1: p.token1.decimals, kind: p.kind, fee: u256_to_f64(p.pool_fee) / 10_000.0,
-        tvl: p.tvl, price, r0, r1, usd0, usd1, gauge: p.gauge_alive, apr: p.apr, fee_apr: p.fee_apr, volume: p.volume,
+        tvl: p.tvl, price, r0, r1, usd0, usd1, gauge: p.gauge_alive, apr: p.apr, fee_apr: p.fee_apr, volume: p.volume, fees: p.total_fees,
         wrapped: if p.token0.address == s.wrapped_native { 0 } else if p.token1.address == s.wrapped_native { 1 } else { 2 },
         sound: believable(p),
     }

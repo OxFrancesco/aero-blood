@@ -157,6 +157,10 @@ pub struct App {
     /// The tab bar has the keys.
     pub bar: bool = false
     pub help: bool = false
+    /// The start screen is open, since when, and what is chosen on it.
+    pub home: bool = false
+    pub home_ms: u64 = 0
+    pub home_cursor: u64 = 0
     pub screens: Vec<Screen> = root_screens(8453)
     /// Where to go back to once a wallet is connected.
     pub return_tab: Option<u64> = .None
@@ -168,6 +172,8 @@ pub struct App {
     pub copied: str = ""
     /// The last drawing moves by itself.
     pub animated: bool = false
+    /// How long one of its frames lasts.
+    pub frame_ms: u64 = 80
     /// The window is tall enough for space between fields.
     pub airy: bool = false
     /// How far the last drawing was scrolled.
@@ -178,6 +184,8 @@ pub struct App {
     pub armed_ms: u64 = 0
     pub quit: bool = false
     pub reads: u64 = 0
+    /// The count when the current load began.
+    pub reads_from: u64 = 0
     // Work for other threads
     pub generation: u64 = 1
     pub last_task: u64 = 0
@@ -337,12 +345,20 @@ pub fn App.want(mut a: App, l: List, urgent: bool, forced: bool) {
     a.outdated = [x for x in a.outdated if x != l]
     let age = a.list_age(l)
     if !fresh { if age is .Some(ms) { if ms < (if l is .Holdings { 20_000 } else { 60_000 }) { return } } }
+    a.count_from_here()
     a.set_busy(l, true)
     if age.is_none() && !outdated && !(l is .Stocks) { let _ = a.ask(2, urgent, .Saved(l)) }
     let _ = a.ask(if l is .Holdings { 2 } else { 1 }, urgent, .Load { list: l, fresh })
 }
 
+/// Starts the count of reads over, unless another load is still adding to it.
+priv fn App.count_from_here(mut a: App) {
+    for l in [List.Pools, List.Positions, List.Paid, List.Stakes, List.Stocks, List.Holdings] { if a.busy_list(l) { return } }
+    if !a.onchain_busy { a.reads_from = a.reads }
+}
+
 pub fn App.want_analytics(mut a: App, fresh: bool) {
+    if !a.onchain_busy { a.count_from_here() }
     if !a.onchain_busy && (fresh || a.onchain.is_none()) { a.onchain_busy = true; a.onchain_error = ""; let _ = a.ask(1, true, .Onchain { fresh }) }
     a.want_llama(fresh)
     // Every Dune load spends the user's Dune credits, so it waits until this screen opens.
@@ -540,6 +556,7 @@ pub fn App.pop(mut a: App) {
 
 /// Opens a tab as it was left.
 pub fn App.show_tab(mut a: App, i: u64) {
+    a.home = false
     a.tab = i
     a.enter()
 }
@@ -574,6 +591,7 @@ pub fn App.go(mut a: App, name: str) needs { std.sys.Env, std.sys.Fs } {
         "upgrade" => { a.bar = false; a.show_tab(T_STAKE); if a.chain == 8453 { a.push(upgrade_form()) } }
         "new_pool" => { a.show_tab(T_POOLS); a.create_pool() }
         "chain" => a.open_chains()
+        "home" => a.go_home()
         "help" => { a.help = true }
         "quit" => a.ask_quit()
         _ => {}
@@ -1180,6 +1198,7 @@ pub fn App.press(mut a: App, k: Press) needs { Curve, std.sys.Env, std.sys.Fs, s
     let onward = k is .PageUp | .PageDown || (k is .Down | .Char("j") && a.screens[at].route is .Pool | .Position | .Stake | .Wallet)
     if !onward { a.screens[at].free = false }
     if k is .Ctrl('k') | .Ctrl('p') { a.open_commands(); return }
+    if a.home { a.press_home(k); return }
     if a.bar { a.press_bar(k); return }
     let used = match a.screens[at].route {
         .Form => a.press_form(k)
@@ -1250,7 +1269,8 @@ pub fn App.press_bar(mut a: App, k: Press) {
     match k {
         .Left | .BackTab => a.show_tab(turned(a.tab, TABS.len, false))
         .Right | .Tab => a.show_tab(turned(a.tab, TABS.len, true))
-        .Down | .Enter | .Escape => { a.bar = false }
+        .Down | .Enter => { a.bar = false }
+        .Escape => a.go_home()
         .Char(c) => a.letter(c)
         _ => {}
     }
@@ -1314,6 +1334,7 @@ pub fn App.wheel(mut a: App, down: bool) {
         a.dialogs[d].cursor = moved(a.dialogs[d].cursor, a.dialogs[d].shown.len(), if down { 3 } else { -3 })
         return
     }
+    if a.home { a.home_cursor = turned(a.home_cursor, TABS.len, down); return }
     let at = a.top()
     if a.screens[at].route is .Pools | .Positions | .Stakes | .Direct | .Stocks { a.screens[at].cursor = moved(a.screens[at].cursor, a.screens[at].shown.len(), if down { 3 } else { -3 }); return }
     a.screens[at].tracking = false

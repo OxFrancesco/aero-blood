@@ -1,0 +1,177 @@
+namespace aero
+
+// The start screen: the mark, what the chain is doing, and the way into every tab.
+
+/// Six ribbons, top to bottom. Their left ends meet in a tip between the third and the fourth.
+const RIBBONS: [u32; 6] = [0x5b6b9c, 0x2f5ee6, 0x7fb2ff, 0xeef0f5, 0xef4a2f, 0xb8352a]
+/// Where each ribbon starts, in columns: 1.4 times the distance to the tip to the power of 1.5.
+const RIBBON_LEFT: [f64; 6] = [5.534, 2.572, 0.495, 0.495, 2.572, 5.534]
+const MARK_COLS: u64 = 22
+const MARK_ROWS: u64 = 9
+
+const LETTERS: [str; 6] = [
+    " █████╗ ███████╗██████╗  ██████╗ ",
+    "██╔══██╗██╔════╝██╔══██╗██╔═══██╗",
+    "███████║█████╗  ██████╔╝██║   ██║",
+    "██╔══██║██╔══╝  ██╔══██╗██║   ██║",
+    "██║  ██║███████╗██║  ██║╚██████╔╝",
+    "╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝ ╚═════╝ ",
+]
+const LETTER_COLS: u64 = 33
+
+/// The ribbons fly in, rest, and every few seconds a light runs over them.
+const INTRO_MS: u64 = 1440
+const REST_MS: u64 = 6000
+const SWEEP_MS: u64 = 1200
+
+@derive(Copy, Eq)
+pub enum MarkPhase { Intro, Rest, Sweep }
+
+/// What the mark does `ms` after the screen opened, and how many 40 ms frames into it.
+pub fn mark_phase(ms: u64) -> (MarkPhase, f64) {
+    if ms < INTRO_MS { return (.Intro, ms.to_f64() / 40.0) }
+    let t = (ms - INTRO_MS) % (REST_MS + SWEEP_MS)
+    if t < REST_MS { (.Rest, 0.0) } else { (.Sweep, (t - REST_MS).to_f64() / 40.0) }
+}
+
+/// How far from the right a ribbon still has to come in.
+priv fn reveal_edge(ribbon: u64, frame: f64) -> f64 {
+    let left = 1.0 - std.num.clamp((frame - ribbon.to_f64() * 3.0) / 18.0, 0.0, 1.0)
+    MARK_COLS.to_f64() * left * left * left
+}
+
+priv fn lighter(color: u32, amount: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] {
+        let x = ((color >> shift) & 255).to_f64()
+        out = out | (((x + (255.0 - x) * amount).to_u64().to_u32() & 255) << shift)
+    }
+    out
+}
+
+priv fn mark_color(ribbon: u64, x: f64, phase: MarkPhase, frame: f64) -> u32 {
+    let base = RIBBONS[ribbon]
+    match phase {
+        .Intro => { let far = x - reveal_edge(ribbon, frame); if far < 3.0 { lighter(base, std.num.clamp(0.7 - far * 0.2, 0.0, 1.0)) } else { base } }
+        .Sweep => {
+            let gap = x - ribbon.to_f64() * 0.8 - (frame / 30.0 * 34.0 - 6.0)
+            let far = if gap < 0.0 { 0.0 - gap } else { gap }
+            if far < 2.5 { lighter(base, 0.55 * (1.0 - far / 2.5)) } else { base }
+        }
+        .Rest => base
+    }
+}
+
+/// One row of the mark. Ribbons are two half rows thick with one half row between them.
+pub fn mark_row(y: u64, phase: MarkPhase, frame: f64) -> Line {
+    let l = Line.new()
+    let upper = (y * 2) % 3 < 2
+    let lower = (y * 2 + 1) % 3 < 2
+    let ribbon = std.num.min(if upper { y * 2 / 3 } else { (y * 2 + 1) / 3 }, 5)
+    let marks: [str; 3] = if upper && lower { ["█", "▌", "▐"] } else if upper { ["▀", "▘", "▝"] } else { ["▄", "▖", "▗"] }
+    let from = if phase is .Intro { std.num.max(RIBBON_LEFT[ribbon], reveal_edge(ribbon, frame)) } else { RIBBON_LEFT[ribbon] }
+    let to = RIBBON_LEFT[ribbon] * 1.35 + 9.0
+    for i in 0..MARK_COLS {
+        let x = i.to_f64()
+        let left = std.num.min(x + 0.5, to) - std.num.max(x, from) >= 0.25
+        let right = std.num.min(x + 1.0, to) - std.num.max(x + 0.5, from) >= 0.25
+        let mark = if left && right { marks[0] } else if left { marks[1] } else if right { marks[2] } else { " " }
+        l.spans.push(Span { text: mark.clone(), fg: mark_color(ribbon, x, phase, frame) })
+    }
+    l
+}
+
+/// What each tab is for, in the order of the tabs.
+const TAB_NOTES: [str; 7] = ["trade through the best route", "browse pools and add liquidity", "your liquidity, staking and claims", "buy, sell and browse holdings", "earn trading fees with AERO", "volume, fees, rewards and rivals", "connect or create a wallet, see balances"]
+
+/// Opens the start screen from its beginning.
+pub fn App.go_home(mut a: App) {
+    a.home = true
+    a.home_ms = 0
+    a.home_cursor = a.tab
+    a.bar = false
+}
+
+pub fn App.press_home(mut a: App, k: Press) {
+    match k {
+        .Up | .BackTab | .Char("k") => { a.home_cursor = turned(a.home_cursor, TABS.len, false) }
+        .Down | .Tab | .Char("j") => { a.home_cursor = turned(a.home_cursor, TABS.len, true) }
+        .Enter => a.show_tab(a.home_cursor)
+        .Char("r") => a.want(.Pools, true, true)
+        .Char(c) => a.letter(c)
+        _ => {}
+    }
+}
+
+/// A spinner that counts the chain reads done so far, so a long load is seen to move.
+pub fn App.loading_line(a: App, label: str) -> Line {
+    let l = a.spinner(label)
+    if a.reads > a.reads_from { l.add("  ${grouped("${a.reads - a.reads_from}")} chain reads", C_BORDER_ACTIVE) }
+    l
+}
+
+/// The chain's figures, or how far their load is.
+priv fn App.pulse(a: App) -> Line {
+    let f: view Feed<PoolInfo> = a.pools
+    if !f.loaded {
+        if f.error.is_empty() { return a.loading_line("Loading pools on ${chain_title(a.chain)}") }
+        let l = row("${f.error} ", C_WARNING)
+        l.add_tap("Press r to retry.", C_PRIMARY, "key:r")
+        return l
+    }
+    let sums: [f64; 3] = [0.0, 0.0, 0.0]
+    for p in f.items { if p.sound { sums[0] = sums[0] + p.tvl; sums[1] = sums[1] + p.volume; sums[2] = sums[2] + p.fees } }
+    let l = Line.new()
+    l.add("TVL ", C_MUTED)
+    l.add(format_usd(sums[0]), C_SUCCESS)
+    if sums[1] > 0.0 { l.add("   Volume 24h ", C_MUTED); l.add(format_usd(sums[1]), C_PRIMARY) }
+    if sums[2] > 0.0 { l.add("   Fees 24h ", C_MUTED); l.add(format_usd(sums[2]), C_WARNING) }
+    l
+}
+
+pub fn App.draw_home(mut a: App, mut g: terminal.Grid) {
+    let edge = screen_edge(g.rows)
+    let width = g.cols - 4
+    if a.home_ms == 0 { a.home_ms = a.now }
+    let now = mark_phase(a.now - std.num.min(a.home_ms, a.now))
+    let place = a.place_line(width, if width >= 90 { 0 } else { 1 })
+    let top = Line.new()
+    top.to(width - std.num.min(place.width(), width))
+    top.append(place)
+    a.show(mut g, 2, edge, width, top, C_PAGE)
+    a.show(mut g, 2, g.rows - 1 - edge, width, a.footer([("↑↓", "move"), ("enter", "open"), ("c", "network"), ("q", "quit")], width), C_PAGE)
+    let art: Vec<Line> = []
+    let whole = width >= MARK_COLS + LETTER_COLS + 3 && g.rows >= 26
+    if whole {
+        for y in 0..MARK_ROWS {
+            let l = mark_row(y, now.0, now.1)
+            l.add(if y >= 2 && y < 8 { LETTERS[y - 2] } else { spaces(LETTER_COLS) }, C_PRIMARY)
+            art.push(l)
+        }
+    } else if width >= LETTER_COLS && g.rows >= 20 { for x in LETTERS { art.push(row(x, C_PRIMARY)) } }
+    else if g.rows >= 14 { let l = Line.new(); l.add_bold("AERO", C_PRIMARY); art.push(l) }
+    if !art.is_empty() { art.push(Line.new()) }
+    art.push(a.pulse())
+    if g.rows >= 14 { art.push(Line.new()) }
+    if whole { art.push(Line.new()) }
+    let first = edge + 1
+    let last = g.rows - 1 - edge
+    let menu = std.num.min(width, 58)
+    let tall = art.len() + TABS.len
+    let y = first + (if last - first > tall { (last - first - tall) / 2 } else { 0 })
+    for l in art { if y < last { let w = std.num.min(l.width(), width); a.show(mut g, 2 + (width - w) / 2, y, w, l, C_PAGE); y += 1 } }
+    for i in 0..TABS.len {
+        if y >= last { break }
+        let on = i == a.home_cursor
+        let l = Line.new()
+        l.add("  ${i + 1}  ", C_BORDER_ACTIVE)
+        l.add_bold(fit(TABS[i], 12), C_TEXT)
+        l.add(fit(TAB_NOTES[i], less(menu, 17, 0)), C_MUTED)
+        let shown = pick_row(l, on).tapping("tab:$i")
+        a.show(mut g, 2 + (width - menu) / 2, y, menu, shown, C_PAGE)
+        y += 1
+    }
+    // The mark needs smooth frames only while it moves.
+    a.animated = true
+    a.frame_ms = if !(now.0 is .Rest) && whole { 33 } else if !a.pools.loaded { 80 } else { 250 }
+}

@@ -88,7 +88,7 @@ priv fn pump(mut h: terminal.Host, mut a: App, one: std.sync.Channel<Task>, two:
         // Another `aero` may have connected or removed a wallet.
         if a.now >= wallet_at + 2000 { wallet_at = a.now; if a.refresh_wallet() { dirty = true } }
         // Only a spinner or a countdown needs new frames by itself.
-        if dirty || (a.animated && a.now >= drawn_ms + 80) || (a.counting_down() && a.now >= drawn_ms + 1000) {
+        if dirty || (a.animated && a.now >= drawn_ms + a.frame_ms) || (a.counting_down() && a.now >= drawn_ms + 1000) {
             drawn_ms = a.now
             a.draw(mut g)
             out.clear()
@@ -98,7 +98,7 @@ priv fn pump(mut h: terminal.Host, mut a: App, one: std.sync.Channel<Task>, two:
         }
         if !a.copied.is_empty() { let _ = h.write(terminal.clip_seq_for(a.copied, clipboard_path())); a.copied = "" }
         terminal.compact_input(mut keys, mut rx)
-        let tick = std.perf.now_ns() + (if working || a.animated { 80 } else { a.waiting_ms() }) * 1_000_000
+        let tick = std.perf.now_ns() + (if a.animated { if working { std.num.min(a.frame_ms, 80) } else { std.num.min(a.frame_ms, a.waiting_ms()) } } else if working { 80 } else { a.waiting_ms() }) * 1_000_000
         let buffer: [u8; 1024] = [0; 1024]
         h.sync_input_deadline(keys.deadline)
         let got = h.read(keys.wait_deadline(tick), mut buffer)
@@ -148,8 +148,12 @@ pub fn run_tui() -> u8
         let w0 = fork { run_worker(0, one, answers, meter) }
         let w1 = fork { run_worker(1, two, answers, meter) }
         let w2 = fork { run_worker(2, three, answers, meter) }
-        let a = App {}
+        let a = App { home: true }
+        // The window's own padding takes the page's colour, so there's no frame around the page.
+        let tinted = (std.sys.Env.var("TERM") ?? "") != "linux"
+        if tinted { let _ = h.write(b"\x1b]11;#0a0c10\x1b\\") }
         let working = pump(mut h, mut a, one, two, three, answers, meter)
+        if tinted { let _ = h.write(b"\x1b]111\x1b\\") }
         let code = terminal.Host.close(move h)
         std.sync.Shared.with_mutex(meter) { mut m => m.quit = true }
         // A broadcast, a pairing or a wallet file being written holds a lock or a connection. It gets

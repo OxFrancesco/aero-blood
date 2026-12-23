@@ -176,6 +176,13 @@ pub fn bar(value: f64, max: f64, width: u64, color: u32, y: u64) -> Span {
     Span { text: out, fg: color }
 }
 
+/// A bar as a line, for tables, where full blocks would run into the rows around them.
+pub fn thin_bar(value: f64, max: f64, width: u64) -> str {
+    if max <= 0.0 || value <= 0.0 { return spaces(width) }
+    let halves = std.num.clamp((value / max * width.to_f64() * 2.0 + 0.5).to_u64(), 1, width * 2)
+    fit("${repeat("━", halves / 2)}${if halves % 2 == 1 { "╸" } else { "" }}", width)
+}
+
 pub struct Slice { pub value: f64, pub color: u32 }
 
 /// One bar split into shares.

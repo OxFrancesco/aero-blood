@@ -440,6 +440,33 @@ test "tabs open by click, digit and arrow, and keep their state" {
     }
 }
 
+test "the start screen leads into the tabs and back" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = App { now: 1000, home: true, reads: 40 }
+        a.want(.Pools, true, false)
+        a.reads = 52
+        assert(screen_text(mut a, 120, 40).contains("Loading pools on Base  12 chain reads"))
+        // Its mark moves at first, then rests.
+        assert(a.animated && a.frame_ms == 33)
+        a.now += 2000
+        a.pools = Feed<PoolInfo> { items: [cl_pool(), PoolInfo { tvl: 9.0e12, sound: false, ..cl_pool() }], loaded: true, live_ms: a.now }
+        // A pool with a made-up value doesn't count.
+        assert(screen_text(mut a, 120, 40).contains("TVL $$5.00M   Volume 24h $$9.00M") && a.frame_ms == 250)
+        a.press(.Down)
+        a.press(.Enter)
+        assert(!a.home && a.tab == 1)
+        a.press(.Escape)
+        a.press(.Escape)
+        assert(a.home && a.home_cursor == 1)
+        let _ = screen_text(mut a, 120, 40)
+        for t in a.targets { if t.tap == "tab:6" { a.press(.Click(t.x + 3, t.y)); break } }
+        assert(!a.home && a.tab == 6)
+        a.go("home")
+        a.press(.Char("5"))
+        assert(!a.home && a.tab == 4)
+    }
+}
+
 test "a picker opens before its tokens do and fills when they come" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let a = App { now: 1000 }
@@ -618,7 +645,8 @@ test "a range that takes one token counts that amount" {
         a.screens[at].set("low", "2000.1")
         a.screens[at].set("high", "2000.2")
         a.submit()
-        assert(a.screens[at].stage is .Edit && screen_text(mut a, 100, 40).contains("narrower than the pool's price steps"))
+        assert(a.screens[at].stage is .Edit && a.screens[at].inputs[a.screens[at].input("range") ?? 0].error.contains("narrower than the pool's price steps"))
+        assert(screen_text(mut a, 100, 40).contains("narrower than"))
     }
 }
 
@@ -703,7 +731,7 @@ test "nothing is offered where it does not exist" {
 test "every screen fits its window" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         for size in [(80u64, 24u64), (60u64, 16u64), (140u64, 45u64), (40u64, 12u64), (30u64, 8u64)] {
-            for name in ["swap", "pools", "positions", "stake", "one stake", "direct", "stocks", "indices", "analytics", "wallet", "new_pool", "lock", "pool", "position", "plan", "help", "commands"] {
+            for name in ["swap", "pools", "positions", "stake", "one stake", "direct", "stocks", "indices", "analytics", "wallet", "new_pool", "lock", "pool", "position", "plan", "help", "commands", "home"] {
                 let a = if name == "plan" { plan_app(3)? } else { owned_app() }
                 a.pools = Feed<PoolInfo> { items: [PoolInfo { t0: "日本語\u{202e}", tvl: 5.0e9, ..cl_pool() }], loaded: true, live_ms: a.now }
                 a.onchain = .Some(build_onchain([], .None))

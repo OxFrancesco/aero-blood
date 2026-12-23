@@ -12,6 +12,8 @@ pub const C_MUTED: u32 = 0x7a8194
 pub const C_PAGE: u32 = 0x0a0c10
 pub const C_PANEL: u32 = 0x12151c
 pub const C_ELEMENT: u32 = 0x1b2030
+/// A button that would be pressed next, before it has the focus.
+pub const C_BUTTON: u32 = 0x223a66
 pub const C_BORDER: u32 = 0x2a3040
 pub const C_BORDER_ACTIVE: u32 = 0x3d4660
 /// Means "keep the background that is already there".

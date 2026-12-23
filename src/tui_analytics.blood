@@ -305,6 +305,7 @@ pub fn App.analytics_page(a: App, width: u64) -> Page {
     p.head.push(Line.new())
     if s.chart == 2 { p.keys.push(("s", "sort, now by ${LENS_TITLES[s.lens]}")) }
     if (s.chart == 1 || s.chart == 2) && !a.ranked().is_empty() { p.keys.push(("enter", "by day")) }
+    if a.onchain_busy && a.onchain.is_none() && a.llama.is_none() && a.dune.is_none() { p.loading = "Loading on-chain, Dune and DefiLlama figures"; return p }
     let wide = width >= 106
     let w = if wide { (width - 1) / 2 } else { width }
     p.body = match s.chart {
