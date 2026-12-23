@@ -502,6 +502,31 @@ pub fn App.editor_page(a: App, width: u64) -> Page {
 
 // Wallet
 
+/// The wallet's address as a QR code, white around it so that a camera finds its edge.
+priv fn App.code_lines(a: App) -> Vec<Line> {
+    if a.code.is_empty() { return [] }
+    let lines = a.code.lines()
+    let edge = repeat("█", text_cols(lines[0]))
+    let out: Vec<Line> = []
+    // The last line of the code is only its border.
+    for i in 0..lines.len() + 1 {
+        let middle = if i == 0 || i == lines.len() { edge.clone() } else { lines[i - 1].clone() }
+        out.push(Line { spans: [Span { text: "█$middle█", fg: 0xffffff, bg: 0x000000 }] })
+    }
+    out
+}
+
+/// The networks a phone wallet approved, and whether the open one is among them.
+priv fn App.approved_lines(a: App, chains: Vec<u64>, width: u64) -> Vec<Line> {
+    let names: Vec<str> = []
+    // A wallet may approve networks that Aero isn't on.
+    for c in SUPPORTED_CHAIN_IDS { if chains.contains(c) { names.push(chain_title(c)) } }
+    let out: Vec<Line> = []
+    if !names.is_empty() { for l in wrap("Approved networks: ${join(names, ", ")}", width) { out.push(row(l, C_MUTED)) } }
+    if !chains.contains(a.chain) { for l in wrap("${chain_title(a.chain)} isn't approved. Connect the phone wallet again to send transactions there.", width) { out.push(row(l, C_WARNING)) } }
+    out
+}
+
 pub fn App.wallet_page(a: App, width: u64) -> Page {
     let s: view Screen = a.screens[a.top()]
     if a.connecting > 0 {
@@ -539,6 +564,7 @@ pub fn App.wallet_page(a: App, width: u64) -> Page {
         .Browser { peer, .. } => "$peer. You approve in the browser."
         .WalletConnect { peer, .. } => "${if peer.is_empty() { "Phone wallet" } else { peer }}. You approve on the phone."
     }, C_MUTED))
+    if w is .WalletConnect { chains, .. } { for l in a.approved_lines(chains, width) { p.head.push(l.clone()) } }
     if !a.wallet_error.is_empty() { for l in wrap(a.wallet_error, width) { p.head.push(row(l, C_ERROR)) } }
     p.head.push(Line.new())
     let held: Vec<Line> = []
@@ -557,8 +583,10 @@ pub fn App.wallet_page(a: App, width: u64) -> Page {
     if wide {
         // Only the menu reacts to clicks, not the balances beside it.
         for i in 0..menu.body.len() { for k in 0..menu.body[i].spans.len() { menu.body[i].spans[k].tap = menu.body[i].tap.clone() } }
-        p.body = beside(held, menu.body, 46, 2)
-
+        let code = a.code_lines()
+        // The code goes beside the menu, or under it where the window is too narrow.
+        if width >= 146 { p.body = beside(beside(held, menu.body, 46, 2), code, 106, 4) }
+        else { if !code.is_empty() { menu.body.push(Line.new()) }; for l in code { menu.body.push(l.clone()) }; p.body = beside(held, menu.body, 46, 2) }
         p.follow = menu.follow
         return p
     }
@@ -567,6 +595,9 @@ pub fn App.wallet_page(a: App, width: u64) -> Page {
     let base = p.body.len()
     for l in menu.body { p.body.push(l.clone()) }
     if menu.follow is .Some(i) { p.follow = .Some(base + i) }
+    let code = a.code_lines()
+    if !code.is_empty() { p.body.push(Line.new()) }
+    for l in code { p.body.push(l.clone()) }
     p
 }
 
@@ -795,12 +826,13 @@ pub fn App.fields_page(a: App, s: Screen, mut p: Page, width: u64) {
     } } }
     // Boxes run from the labels to the edge of the form.
     let wide = less(width, LABEL + 2, 8)
+    let noted = false
     for k in 0..rows.len() {
         let i = rows[k]
         let x: view Input = s.inputs[i]
         let on = k == cursor && !a.bar
         // Fields without a box around them stand apart where there's room.
-        if a.airy && k > 0 && (x.ask is .Choice | .Toggle || x.ask is .Flip && a.wallet.is_some()) { p.body.push(Line.new()) }
+        if a.airy && k > 0 && (x.ask is .Choice | .Toggle || x.ask is .Flip && noted) { p.body.push(Line.new()) }
         let after_flip = k > 0 && s.inputs[rows[std.num.max(k, 1) - 1]].ask is .Flip
         if a.loose && k > 0 && !after_flip && !(x.ask is .Flip | .Go) { p.body.push(Line.new()) }
         if x.ask is .Go {
@@ -881,6 +913,7 @@ pub fn App.fields_page(a: App, s: Screen, mut p: Page, width: u64) {
         let said = x.ask is .Amount && a.wallet.is_some() && a.shortfall(a.token_of(s, x.name), x.value.text).is_some()
         if !x.error.is_empty() && !said { p.body.push(below(x.error, C_ERROR)) }
         if on { p.follow = .Some(p.body.len() - 1) }
+        noted = !x.error.is_empty() || x.ask is .Amount && a.wallet.is_some()
     }
     if !help.is_empty() { p.body.push(Line.new()); for l in remark(help, C_MUTED, width) { p.body.push(l.clone()) } }
     let x: view Input = s.inputs[rows[cursor]]
@@ -1101,6 +1134,10 @@ pub fn App.draw(mut a: App, mut g: terminal.Grid) {
     if a.home { a.draw_home(mut g); a.draw_over(mut g); return }
     let width = g.cols - 4
     let at = a.top()
+    if a.screens[at].route is .Wallet {
+        let who = a.wallet_text()
+        if who != a.code_of { a.code = if who.is_empty() { "" } else { qr_text(who) ?? "" }; a.code_of = who }
+    }
     let bar = a.tab_bar(width)
     let edge = screen_edge(g.rows)
     a.show(mut g, 2, edge, width, bar.0, C_PAGE)

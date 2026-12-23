@@ -390,8 +390,9 @@ pub fn App.submit(mut a: App) {
     let at = a.top()
     if !(a.screens[at].stage is .Edit) { return }
     a.screens[at].error = ""
-    if !a.check() { return }
+    // Connecting a wallet needs no answers. The form is still here afterwards.
     if a.wallet.is_none() { a.ask_wallet(); return }
+    if !a.check() { return }
     let s = a.screens[at].clone()
     let job: Job = if s.action is .Deposit && s.input("type").is_none() {
         let .Some(pool) = s.pool else { return }

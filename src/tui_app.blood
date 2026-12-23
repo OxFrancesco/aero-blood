@@ -154,6 +154,9 @@ pub struct App {
     pub wallet: Option<ActiveWallet> = .None
     pub local: Option<Address> = .None
     pub wallet_error: str = ""
+    /// An address as a QR code, and which address it is.
+    pub code: str = ""
+    pub code_of: str = ""
     pub tab: u64 = 0
     /// The tab bar has the keys.
     pub bar: bool = false
@@ -253,6 +256,9 @@ pub fn App.depth(a: App) -> u64 {
 }
 
 pub fn App.wallet_text(a: App) -> str { if a.wallet is .Some(w) { w.address().text() } else { "" } }
+
+/// The networks a phone wallet approved.
+pub fn App.approved(a: App) -> Vec<u64> { if a.wallet is .Some(.WalletConnect { chains, .. }) { chains.clone() } else { [] } }
 
 pub fn App.toast(mut a: App, tone: Tone, title: str, message: str) {
     a.toasts.push(Toast { tone, title: title.clone(), message: message.clone(), until_ms: a.now + 5000 })
@@ -446,6 +452,7 @@ pub fn App.set_chain(mut a: App, id: u64) {
 /// Reads the stored wallets again. Returns whether the active one changed.
 pub fn App.refresh_wallet(mut a: App) -> bool needs { std.sys.Env, std.sys.Fs } {
     let old = a.wallet_text()
+    let approved = a.approved()
     let found: Result<Option<ActiveWallet>, Error> = try active_wallet()
     a.wallet_error = ""
     match found {
@@ -457,7 +464,8 @@ pub fn App.refresh_wallet(mut a: App) -> bool needs { std.sys.Env, std.sys.Fs } 
         .Ok(x) => { a.local = x }
         .Err(e) => { a.local = .None; a.wallet_error = e.message.clone() }
     }
-    if a.wallet_text() == old { return false }
+    // The same wallet can be connected again with other networks.
+    if a.wallet_text() == old { return a.approved() != approved }
     a.positions = Feed<PositionInfo> {}
     a.stocks = Feed<StockRow> {}
     a.holdings = Feed<HeldInfo> {}

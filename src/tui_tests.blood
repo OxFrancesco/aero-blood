@@ -518,6 +518,37 @@ test "stocks sort by name and by what you hold" {
     }
 }
 
+test "connecting a wallet needs no amount" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = App { now: 1000 }
+        let _ = screen_text(mut a, 120, 40)
+        let rows = a.screens[0].rows()
+        a.tap("in:${rows[rows.len() - 1]}")
+        assert(a.tab == T_WALLET)
+        for i in rows { assert(a.screens[0].inputs[i].error.is_empty()) }
+        // Back on the form with a wallet, the amount does matter.
+        a.wallet = .Some(.Local(Address.parse(OWNER)?))
+        a.show_tab(0)
+        a.submit()
+        assert(screen_text(mut a, 120, 40).contains("Enter an amount") && a.screens[0].stage is .Edit)
+    }
+}
+
+test "a phone wallet shows the networks it approved" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = owned_app()
+        // Aero isn't on Polygon, so its name says nothing here.
+        a.wallet = .Some(.WalletConnect { address: Address.parse(OWNER)?, topic: "t", chains: [137, 10, 8453], peer: "Rainbow" })
+        a.go("wallet")
+        for cols in [44u64, 120u64] {
+            let text = screen_text(mut a, cols, 40)
+            assert(text.contains("Approved networks: ") && text.contains("OP Mainnet") && !text.contains("137") && !text.contains("isn't approved"))
+        }
+        a.chain = 57073
+        assert(screen_text(mut a, 120, 40).contains("Ink isn't approved."))
+    }
+}
+
 test "a picker opens before its tokens do and fills when they come" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let a = App { now: 1000 }
