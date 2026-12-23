@@ -361,8 +361,10 @@ priv fn run_deposit(mut c: Client, p: Params, mut j: Json, mut lines: Vec<str>) 
         let token0 = require_token(mut c, p.text("token0"), "token0")?
         let token1 = require_token(mut c, p.text("token1"), "token1")?
         let kind = p.text("pool_type") ?? ""
-        if kind == "cl" { c.pool_spec(token0, token1, opt_i64(p.num("tick_spacing")), .None)? }
-        else { c.pool_spec(token0, token1, .None, .Some(kind == "stable"))? }
+        let made = if kind == "cl" { c.pool_spec(token0, token1, opt_i64(p.num("tick_spacing")), .None)? } else { c.pool_spec(token0, token1, .None, .Some(kind == "stable"))? }
+        // Amounts for a new pool set its price. An existing one has a price, and would refuse them.
+        if c.find_twin(made)? is .Some(lp) { fail bad("${made.symbol} exists already. Add to it with: aero deposit ${lp.text()} <amount> ${token0.symbol}") }
+        made
     }
     let human = p.flag("use_decimals", false)
     let amount0: Option<uint.U256> = if p.text("amount0") is .Some(t) { .Some(parse_amount(pool.token0, t, human, "amount0 must be positive")?) } else { .None }

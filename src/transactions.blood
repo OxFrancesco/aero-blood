@@ -89,6 +89,12 @@ pub fn Client.pool_spec(c: Client, token0: Token, token1: Token, tick_spacing: O
     create_pool_spec(c.settings, token0, token1, .Cl(tick_spacing ?? 0))?
 }
 
+/// The pool that `spec` would create, when it's there already.
+pub fn Client.find_twin(mut c: Client, spec: Pool) -> Option<Address> needs { Rpc, std.sys.Clock } fails { Error } {
+    for p in c.get_pools_for_swaps()? { if p.token0 == spec.token0.address && p.token1 == spec.token1.address && p.kind == spec.kind && p.factory == spec.factory { return .Some(p.lp) } }
+    .None
+}
+
 /// Large enough to never limit a one-sided quote, small enough not to overflow the quoter.
 priv fn plenty() -> uint.U256 { max_uint(120) }
 

@@ -245,10 +245,8 @@ priv fn plan_new_pool(mut c: Client, n: NewPool) -> ActionView needs { Rpc, std.
     let token1 = if turn { first.clone() } else { second.clone() }
     let price = if turn && n.price > 0.0 { 1.0 / n.price } else { n.price }
     let lead = if turn { 1 - n.lead } else { n.lead }
-    for p in c.get_pools_for_swaps()? {
-        if p.token0 == token0.address && p.token1 == token1.address && p.kind == n.kind && (n.kind <= 0 || p.factory == c.settings.cl_factory) { fail bad("This pool exists already. Open it in Pools to add liquidity.") }
-    }
     let pool = if n.kind > 0 { c.pool_spec(token0, token1, .Some(n.kind), .None)? } else { c.pool_spec(token0, token1, .None, .Some(n.kind == 0))? }
+    if c.find_twin(pool)?.is_some() { fail bad("This pool exists already. Open it in Pools to add liquidity.") }
     let info = PoolInfo { price, ..pool_info(pool, c.settings) }
     let facts: Vec<Fact> = [fact("Pool", "Creates ${info.pair()}, ${std.text.lower(info.type_name())}", "", false)]
     if n.kind <= 0 {

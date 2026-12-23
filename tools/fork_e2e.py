@@ -248,11 +248,21 @@ def stocks(f):
 
 
 def pools(f):
-    f.run('swap', '2', 'ETH', 'USDC'); f.run('stocks', 'buy', '500', 'NVDAc'); f.run('swap', '0.5', 'ETH', 'AERO')
+    refused = f.aero('deposit', '--token0', 'AERO', '--token1', 'NVDAc', '--pool-type', 'volatile', '--amount0', '100', '--amount1', '0.2', '--use-decimals', '--dry-run', '--wallet', ME, ok=False)
+    check('a pool that exists is not created again', 'exists already' in str(refused), str(refused).strip()[:140])
+    # A stock without a volatile AERO pool and without a CL 200 WETH pool.
+    known = {(p['symbol'], p['token0']['address'], p['token1']['address']) for p in f.aero('pools')}; names = {n for n, _, _ in known}
+    stock = next(x['symbol'] for x in f.aero('stocks', 'list') if x.get('price_usdc') and not any(n in names for n in (f"vAMM-AERO/{x['symbol']}", f"vAMM-{x['symbol']}/AERO", f"CL200-WETH/{x['symbol']}", f"CL200-{x['symbol']}/WETH")))
+    f.run('swap', '2', 'ETH', 'USDC'); f.run('stocks', 'buy', '500', stock); f.run('swap', '0.5', 'ETH', 'AERO')
     mine = lambda: {p['pool']['symbol']: p for p in f.aero('positions', '--owner', ME)}
-    f.run('deposit', '--token0', 'AERO', '--token1', 'NVDAc', '--pool-type', 'volatile', '--amount0', '100', '--amount1', '0.2', '--use-decimals')
+    order = lambda a, b, x, y: ['--token0', a, '--token1', b, '--amount0', x, '--amount1', y]
+    try: f.run('deposit', *order('AERO', stock, '100', '0.1'), '--pool-type', 'volatile', '--use-decimals')
+    except RuntimeError as e:
+        if 'order' not in str(e): raise
+        f.run('deposit', *order(stock, 'AERO', '0.1', '100'), '--pool-type', 'volatile', '--use-decimals')
     made = [n for n in mine() if n.startswith('vAMM')]; check('create a volatile pool', len(made) == 1, made)
-    before = f.balance('ETH'); f.run('deposit', '--token0', 'ETH', '--token1', 'NVDAc', '--pool-type', 'cl', '--tick-spacing', '200', '--initial-price', '8', '--price-lower', '4', '--price-upper', '16', '--amount0', '0.05', '--use-decimals')
+    before = f.balance('ETH')
+    f.run('deposit', '--token0', 'ETH', '--token1', stock, '--pool-type', 'cl', '--tick-spacing', '200', '--initial-price', '8', '--price-lower', '4', '--price-upper', '16', '--amount0', '0.05', '--use-decimals')
     made = [p for n, p in mine().items() if n.startswith('CL200')]; check('create a concentrated pool, paid in ETH', len(made) == 1 and before - f.balance('ETH') >= 49 * 10**15, [(p['pool']['symbol'], p['amount_token0'], p['amount_token1']) for p in made])
     stable = next(p for p in f.aero('pools', 'USDC', '--pool-type', 'stable') if p['tvl'] > 100_000 and p['gauge_alive'])
     other = stable['token1'] if stable['token0']['symbol'] == 'USDC' else stable['token0']
@@ -276,7 +286,7 @@ def upgrade(f):
     before = f.balance(token_of(f)); f.run('upgrade', '100'); check('upgrade old AERO', f.balance(token_of(f)) - before == 100 * 10**18, f'{(f.balance(token_of(f)) - before) / 1e18} AERO')
 
 
-READS = (['quote', '1', 'ETH', 'USDC'], ['quote', '3', 'ETH', 'USDC'], ['quote', '5', 'ETH', 'USDC'], ['quote', '20', 'ETH', 'USDC'], ['quote', '4000', 'USDC', 'ETH'], ['quote', '20000', 'USDC', 'ETH'], ['quote', '500', 'USDC', 'ETH'], ['quote', '1', 'ETH', 'AERO'], ['quote', '10', 'AERO', 'USDC'], ['positions', '--owner', HOLDER], ['pools', 'ETH', 'USDC'], ['stakes', HOLDER], ['quote', '300', 'USDC', 'NVDAc'], ['quote', '100', 'USDC', 'AAPLc'], ['quote', '100', 'USDC', 'GOOGLc'], ['quote', '0.5', 'ETH', 'AERO'], ['pools', 'USDC', '--pool-type', 'stable'])
+READS = (['quote', '1', 'ETH', 'USDC'], ['quote', '3', 'ETH', 'USDC'], ['quote', '5', 'ETH', 'USDC'], ['quote', '20', 'ETH', 'USDC'], ['quote', '4000', 'USDC', 'ETH'], ['quote', '20000', 'USDC', 'ETH'], ['quote', '500', 'USDC', 'ETH'], ['quote', '1', 'ETH', 'AERO'], ['quote', '10', 'AERO', 'USDC'], ['positions', '--owner', HOLDER], ['pools', 'ETH', 'USDC'], ['stakes', HOLDER], ['quote', '300', 'USDC', 'NVDAc'], ['quote', '100', 'USDC', 'AAPLc'], ['quote', '100', 'USDC', 'GOOGLc'], ['quote', '0.5', 'ETH', 'AERO'], ['pools', 'USDC', '--pool-type', 'stable'], ['pools'], ['stocks', 'list'])
 
 
 def warm():

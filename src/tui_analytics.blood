@@ -184,7 +184,7 @@ pub fn App.flywheel_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
         l.add(" ${format_usd(entries[i].1)}/week", C_MUTED)
         doors.push(l)
     }
-    if earning { for l in wrap("LP is a staked position in the best paid pool above $$1M. AERO is a stake pointed at the best pool for stakers.", inner) { doors.push(row(l, C_MUTED)) } }
+    if earning { for l in wrap("LP is a staked position in a narrow range of the best paid pool above $$1M, at this moment's rate. It stops earning when the price leaves the range. AERO is a stake pointed at the best pool for stakers.", inner) { doors.push(row(l, C_MUTED)) } }
     let right: Vec<Line> = []
     put(mut right, panel("Last 24 hours", "on-chain", S_SUGAR, day, w))
     put(mut right, panel("What $$10,000 would earn", "on-chain", S_SUGAR, doors, w))

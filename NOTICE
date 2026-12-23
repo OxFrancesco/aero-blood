@@ -12,13 +12,21 @@ the same origins and open questions. File names below that start with src/
 and end in .ts are the TypeScript package's. Their Blood counterparts:
 - Python Sugar SDK origin (Apache-2.0): src/client.blood, models.blood,
   types.blood, config.blood, known_tokens.blood, quotes.blood,
-  planner.blood, transactions.blood, superswap.blood, actions.blood and
-  num.blood. The contract signatures in abi.blood, client.blood and
-  venfts.blood follow the JSON artifacts named below.
+  planner.blood, transactions.blood, actions.blood and num.blood. The
+  contract signatures in client.blood and transactions.blood follow the
+  JSON artifacts named below where the interfaces overlap; abi.blood holds
+  the ABI encoder and decoder.
 - Mellow reference (see the BUSL-1.1 section): src/strategy.blood holds the
   strategies. alm_config.blood, alm_chain.blood and alm_engine.blood
   also reference Mellow behavior.
 - src/wallet_page.blood embeds the TypeScript package's own browser page.
+
+Aero contracts
+https://app.aero.xyz/docs/security/
+The Aero contract sources, dromos-labs/metadex-public and
+dromos-labs/metadex-slipstream-public, are under the Dromos Restricted
+Use License. This code calls those deployed contracts and copies none of
+their source.
 
 libsecp256k1
 https://github.com/bitcoin-core/secp256k1
