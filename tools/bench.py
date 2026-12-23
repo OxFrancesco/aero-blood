@@ -74,6 +74,23 @@ elif section == 'commands':
 elif section == 'memory':
     home = tempfile.mkdtemp()
     r = {n: {v: spread([peak(VERSIONS[v] + a, env(home, p)) for _ in range(5)]) for v in ('TypeScript', 'Blood')} for n, (a, p) in {'--version': (['--version'], PROXY), **COMMANDS}.items()}
+elif section == 'build':
+    # Blood: a fresh clone with its dependencies already fetched, then again after one changed line.
+    # TypeScript: bundling, and the type check that Blood's build includes.
+    clone, blood, r = Path(tempfile.mkdtemp()) / 'aero', {}, {}
+    timed = lambda argv, cwd: (lambda t: (subprocess.run(argv, cwd=cwd, check=True, capture_output=True), time.perf_counter() - t)[1])(time.perf_counter())
+    for k in range(3):
+        shutil.rmtree(clone, ignore_errors=True)
+        subprocess.run(['git', 'clone', '-q', str(ROOT), str(clone)], check=True)
+        blood.setdefault('release build, fresh clone', []).append(timed(['blood', 'build', '-o', 'aero'], clone))
+        for name, args in (('release build, one line changed', ['blood', 'build', '-o', 'aero']), ('dev build, one line changed', ['blood', 'build', '--dev', '-o', 'aero-dev']), ('check, one line changed', ['blood', 'check'])):
+            f = clone / 'src/cli_tree.blood'
+            f.write_text(f.read_text().replace('VERSION: str = "0.1.', 'VERSION: str = "0.1.1', 1))
+            blood.setdefault(name, []).append(timed(args, clone))
+        r.setdefault('TypeScript', {}).setdefault('bundle', []).append(timed(['bun', 'scripts/build-cli.ts', str(clone.parent / 'dist')], TS))
+        r['TypeScript'].setdefault('type check', []).append(timed(['bun', 'run', 'typecheck'], TS))
+    shutil.rmtree(clone.parent, ignore_errors=True)
+    r = {'Blood': {k: spread(v) for k, v in blood.items()}, 'TypeScript': {k: spread(v) for k, v in r['TypeScript'].items()}}
 elif section == 'live':
     e = {'PATH': os.environ['PATH'], 'HOME': tempfile.mkdtemp()}
     r = {}

@@ -98,6 +98,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 ```
 
+To depend on this package, put it and your own package in one Blood workspace. Blood accepts `grants` only at the root, so move that block from this `package.blood` to your `workspace.blood`.
+
 Pass `.Some(owner)` to `aero.Client.new` to build unsigned transactions with methods such as `client.swap_from_quote(quote, 0.01)?`, which returns `Vec<aero.Tx>` without signing.
 
 ## How the port is checked
@@ -116,7 +118,7 @@ Each verification tool in `tools/` runs from the repository root:
 - `tools/compare.py` runs a corpus through both the TypeScript and Blood CLIs with `libfaketime` and reports any stdout, stderr or exit-code difference: `python3 tools/compare.py tests/base.json`.
 - `tools/official.py` compares Blood CLI reads against Velodrome's official Python SDK on the same recorded proxy answers: `AERO=./aero PROXY=http://127.0.0.1:8598 <venv>/bin/python tools/official.py positions epochs pools`.
 - `tools/sdk_calls.ts` calls 48 SDK methods the CLI cannot reach and prints one line per call to diff against `AERO_SDK_CALLS=1 blood test src/sdk_calls_tests.blood --show-output`: `TS_PACKAGE=<BeeGreat>/packages/sugar bun tools/sdk_calls.ts`.
-- `tools/bench.py` measures startup, recorded commands, peak memory, sizes, line counts and live reads across both CLIs, with results in the comparison report: `TS_PACKAGE=<BeeGreat>/packages/sugar AERO=./aero python3 tools/bench.py startup out.json`.
+- `tools/bench.py` measures startup, recorded commands, peak memory, sizes, build times, line counts and live reads across both CLIs, with results in the comparison report: `TS_PACKAGE=<BeeGreat>/packages/sugar AERO=./aero python3 tools/bench.py startup out.json`.
 - `tools/alm_e2e.py` runs both CLIs' ALM with `--execute` against local `tools/alm_stub.ts` chains and compares output, exit codes, sent transactions, state and journals. Because the ALM only runs on real chain IDs, it signs Base transactions with the public Hardhat and Foundry test phrase for the local stub and requires `--sign`: `python3 tools/alm_e2e.py --sign`. Nothing reaches a network.
 
 Run `blood test` for the Blood test suite in `src/`, and run `bun <aero-blood>/tools/wallet_e2e.ts <aero-blood>/aero` from `BeeGreat/packages/sugar` to test browser, WalletConnect and reconcile flows against localhost stubs with Chromium and the official WalletConnect SDK.
