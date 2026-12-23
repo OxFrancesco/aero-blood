@@ -67,6 +67,15 @@ pub fn AlmState.entry(s: AlmState, chain: u64, pool: Address, wallet: Address) -
     s.entries.lookup(alm_key(chain, pool, wallet)) ?? s.entries.lookup("$chain:${pool.lower()}") ?? AlmEntry {}
 }
 
+/// Whether a cycle, finished or not, sent the execution named `id`.
+pub fn AlmState.has_execution(s: AlmState, id: str) -> bool {
+    for key in s.entries.keys_view() {
+        let entry = s.entries.lookup(key) ?? AlmEntry {}
+        if entry.cycle is .Some(c) { for p in c.phases { if std.text.lower(p.text) == std.text.lower(id) { return true } } }
+    }
+    false
+}
+
 /// Unfinished cycles of a wallet.
 pub fn AlmState.pending(s: AlmState, chain: u64, wallet: Address) -> Vec<AlmCycle> {
     let out: Vec<AlmCycle> = []
@@ -91,7 +100,12 @@ priv fn need(v: std.json.Value, key: str) -> std.json.Value fails { Error } {
 
 priv fn need_text(v: std.json.Value, key: str) -> str fails { Error } { need(v, key)?.as_str() ?? fail bad("$key must be text") }
 priv fn need_int(v: std.json.Value, key: str) -> i64 fails { Error } { need(v, key)?.as_i64() ?? fail bad("$key must be a whole number") }
-priv fn as_time(v: std.json.Value) -> u64 fails { Error } { v.as_u64() ?? fail bad("a time must be a whole number") }
+/// Milliseconds since 1970, within the whole numbers JavaScript keeps exact.
+priv fn as_time(v: std.json.Value) -> u64 fails { Error } {
+    let at = v.as_u64() ?? fail bad("a time must be a whole number")
+    if at > 9_007_199_254_740_991 { fail bad("a time is out of range") }
+    at
+}
 
 priv fn quantity_of(text: str) -> uint.U256 fails { Error } {
     if !is_digits(text) { fail bad("invalid quantity") }
@@ -226,14 +240,13 @@ pub fn load_alm_state() -> AlmState needs { std.sys.Env, std.sys.Fs } fails { Er
     try { parse_alm_state(read_file(path)?)? } catch { Error { .. } => fail bad("Invalid ALM safety state at $path; restore and review it before execution") }
 }
 
-pub fn save_alm_state(s: AlmState) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } { save_private(alm_state_path(), "${s.json()}\n")? }
+pub fn save_alm_state(s: AlmState) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } { save_wallet_file("alm-state.json", "${s.json()}\n")? }
 
 /// Takes the lock that keeps two ALMs from acting at once. Release it with `unlock_wallet`.
-pub fn lock_alm_state() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } fails { Error } {
-    private_dir(wallet_dir())?
+pub fn lock_alm_state() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    own_dir(wallet_dir())?
     let path = "${alm_state_path()}.lock"
-    let done: Option<()> = try { write_private(path, "{\"pid\":${std.sys.Process.pid()},\"createdAt\":${now_ms()}}", false)? }
-    if done.is_none() { fail bad("ALM state is locked at $path; stop other daemons and inspect stale locks before recovery") }
+    take_lock(path, "ALM state is locked at $path; stop other daemons and inspect stale locks before recovery")?
     path
 }
 

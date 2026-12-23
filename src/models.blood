@@ -29,7 +29,7 @@ pub fn decode_tokens(data: [u8], s: ChainSettings, mut out: Vec<Token>) fails { 
             chain_id: s.chain_id, chain_name: s.chain_name.clone(),
             address: address_at(data, at)?,
             symbol: text_at(data, offset_at(data, at, at + 32)?)?,
-            decimals: u64_at(data, at + 64)?,
+            decimals: decimals_at(data, at + 64)?,
             listed: bool_at(data, at + 128)? || vetted.contains(address_at(data, at)?),
             emerging: bool_at(data, at + 160)?,
         })
@@ -134,10 +134,10 @@ pub fn decode_raw_pools(data: [u8], mut out: Vec<RawPool>) fails { Error } {
         // Word positions follow the struct in src/abis/sugar.json of the TypeScript package.
         out.push(RawPool {
             lp: address_at(data, at)?,
-            decimals: u64_at(data, at + 2 * 32)?,
+            decimals: decimals_at(data, at + 2 * 32)?,
             liquidity: word_at(data, at + 3 * 32)?,
-            kind: i64_at(data, at + 4 * 32)?,
-            tick: i64_at(data, at + 5 * 32)?,
+            kind: int_at(data, at + 4 * 32, 24)?,
+            tick: int_at(data, at + 5 * 32, 24)?,
             sqrt_ratio: word_at(data, at + 6 * 32)?,
             token0: address_at(data, at + 7 * 32)?,
             reserve0: word_at(data, at + 8 * 32)?,
@@ -163,7 +163,7 @@ pub fn decode_swap_pools(data: [u8], s: ChainSettings, mut out: Vec<SwapPool>) f
         out.push(SwapPool {
             chain_id: s.chain_id, chain_name: s.chain_name.clone(),
             lp: address_at(data, at)?,
-            kind: i64_at(data, at + 32)?,
+            kind: int_at(data, at + 32, 24)?,
             token0: address_at(data, at + 64)?,
             token1: address_at(data, at + 96)?,
             factory: address_at(data, at + 128)?,
@@ -304,7 +304,7 @@ pub fn decode_positions(data: [u8], mut out: Vec<RawPosition>) fails { Error } {
         for i in 0..9 { values[i] = word_at(data, at + (2 + i) * 32)? }
         out.push(RawPosition {
             id: word_at(data, at)?, lp: address_at(data, at + 32)?, values,
-            tick_lower: i64_at(data, at + 11 * 32)?, tick_upper: i64_at(data, at + 12 * 32)?,
+            tick_lower: int_at(data, at + 11 * 32, 24)?, tick_upper: int_at(data, at + 12 * 32, 24)?,
             sqrt_lower: word_at(data, at + 13 * 32)?, sqrt_upper: word_at(data, at + 14 * 32)?,
             alm: address_at(data, at + 17 * 32)?,
         })
@@ -329,7 +329,7 @@ pub fn ve_nft_at(data: [u8], at: u64, state: u64, s: ChainSettings) -> VeNft fai
     }
     VeNft {
         chain_id: s.chain_id, chain_name: s.chain_name.clone(),
-        id: word_at(data, at)?, owner: address_at(data, at + 32)?, decimals: u64_at(data, at + 64)?,
+        id: word_at(data, at)?, owner: address_at(data, at + 32)?, decimals: decimals_at(data, at + 64)?,
         locked_amount: word_at(data, at + 96)?, voting_power: word_at(data, at + 128)?,
         governance_power: word_at(data, at + 160)?, claimable_rebase: word_at(data, at + 192)?,
         expires_at: u64_at(data, at + 224)?, voted_at: u64_at(data, at + 256)?, votes,

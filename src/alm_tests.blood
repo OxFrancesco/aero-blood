@@ -160,7 +160,7 @@ priv fn test_execution(states: [StepState]) -> str needs { std.sys.Env, std.sys.
 }
 
 test "recovery records receipts and only cancels what was never sent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Stop.Never } {
         let dir = std.r#test.TempDir.with_prefix("aero-alm")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let env = std.sys.EnvPatch.new().set("SUGAR_WALLET_DIR", dir.join("wallet")?)?
@@ -205,6 +205,7 @@ test "the state file is private and its lock is exclusive" {
         let env = std.sys.EnvPatch.new().set("SUGAR_WALLET_DIR", dir.join("wallet")?)?
         provide { std.sys.Env.Overlay(move env) } {
             assert load_alm_state()?.entries.len() == 0
+            std.sys.Fs.create_dir_mode(wallet_dir(), 0o755)?
             let state = AlmState {}
             let entry = AlmEntry { cycle: .Some(test_cycle([])) }
             entry.record_rebalance(5)
@@ -215,11 +216,47 @@ test "the state file is private and its lock is exclusive" {
             assert std.sys.Fs.stat(wallet_dir())?.mode & 0o777 == 0o700
             let lock = lock_alm_state()?
             assert (try lock_alm_state()).is_err()
+            assert std.sys.Fs.exists(lock)?
             unlock_wallet(lock)
             unlock_wallet(lock_alm_state()?)
             write_private(alm_state_path(), "{broken", true)?
             assert (try load_alm_state()).is_err()
         }
+    }
+}
+
+/// Answers every call with these words.
+priv layer Rpc.Words(move words: Vec<uint.U256>): Rpc {
+    fn send(_url: str, bodies: [str], _max_in_flight: u64, _timeout_ms: u64) -> Vec<Reply> {
+        let data = std.bytes.Bytes.new()
+        for w in words { data.push_bytes(w.to_be_bytes()) }
+        let out: Vec<Reply> = []
+        for _ in 0..bodies.len() { out.push(parse_reply(std.bytes.of_str("{\"result\":\"${hex(data)}\"}"), true)) }
+        out
+    }
+}
+
+/// What `observe` returns for these two tick totals.
+priv fn observed(older: uint.U256, latest: uint.U256) -> Vec<uint.U256> { [u(64), u(160), u(2), older, latest, u(0)] }
+
+test "ticks from the RPC that can't be right are errors, not traps" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+        let c = Client.new(8453, .None)?
+        let pool = Address { b: [2u8; 20] }
+        let most = signed_word(std.i64.MAX)
+        let least = signed_word(std.i64.MIN)
+        let huge = max_uint(256).wrapping_sub(u(1).checked_shl(200)?)
+        for x in [most, least, huge, signed_word(MAX_ABS_TICK + 1), signed_word(-8_388_608)] {
+            provide { Rpc.Words([u(1), x]) } { assert (try read_pool_tick(c, pool)).is_err() }
+        }
+        provide { Rpc.Words([u(1), signed_word(-887_272)]) } { assert read_pool_tick(c, pool)? == -887_272 }
+        for p in [(least, most), (most, least), (u(0), huge)] {
+            provide { Rpc.Words(observed(p.0, p.1)) } { assert (try read_twap_tick(c, pool, 1)).is_err() }
+        }
+        provide { Rpc.Words(observed(signed_word(-600), signed_word(-1500))) } { assert read_twap_tick(c, pool, 300)? == Option<i64>.Some(-3) }
+        // A history that is too short still leaves the choice to our own samples.
+        provide { Rpc.Words([]) } { assert read_twap_tick(c, pool, 300)?.is_none() }
+        assert config_summary("{\"version\":1,\"positions\":[{\"pool\":\"${pool.text()}\",\"twapSeconds\":9007199254740991}]}").contains("must be <= 4294967295")
     }
 }
 

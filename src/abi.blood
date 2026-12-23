@@ -128,8 +128,21 @@ pub fn u64_at(data: [u8], at: u64) -> u64 fails { Error } {
     try { w.to_u64_checked()? } catch { std.Overflow {} => fail bad("ABI number is out of range") }
 }
 
-/// A signed integer of at most 64 bits.
-pub fn i64_at(data: [u8], at: u64) -> i64 fails { Error } { word_at(data, at)?.low_u64().to_i64() }
+/// A signed integer of `bits` bits, fewer than 64. A word outside them is an error.
+pub fn int_at(data: [u8], at: u64, bits: i64) -> i64 fails { Error } {
+    let w = word_at(data, at)?
+    let x = w.low_u64().to_i64()
+    let limit: i64 = 1 << (bits - 1)
+    if signed_word(x) != w || x >= limit || x < 0 - limit { fail bad("ABI number is out of range") }
+    x
+}
+
+/// A token's decimals, a `uint8`.
+pub fn decimals_at(data: [u8], at: u64) -> u64 fails { Error } {
+    let x = u64_at(data, at)?
+    if x > 255 { fail bad("ABI number is out of range") }
+    x
+}
 
 pub fn bool_at(data: [u8], at: u64) -> bool fails { Error } { !word_at(data, at)?.is_zero() }
 

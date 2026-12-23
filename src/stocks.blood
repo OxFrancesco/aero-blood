@@ -270,6 +270,8 @@ pub fn private_dir(dir: str) needs { std.sys.Fs } fails { Error } {
     }
 }
 
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { let _done: Option<()> = try { std.sys.Fs.remove(path)? } }
+
 /// Writes a file only its owner can read. `replace` swaps it in atomically; otherwise an existing
 /// file is an error.
 pub fn write_private(path: str, text: str, replace: bool) needs { std.sys.Fs, std.sys.Random } fails { Error } {
@@ -277,14 +279,22 @@ pub fn write_private(path: str, text: str, replace: bool) needs { std.sys.Fs, st
         let id = std.Uuid.v4() ?? std.Uuid.nil()
         "$path.${id.text()}.tmp"
     } else { path.clone() }
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), std.sys.OpenHow.CreateNew, 0o600)? } catch {
+        std.sys.IoError { kind, path: at } => fail file_error(std.sys.IoError { kind, path: at }, "open", target)
+    }
+    // A half-written file, which can hold keys, doesn't stay behind.
+    errdefer remove_quiet(target)
     try {
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), std.sys.OpenHow.CreateNew, 0o600)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, text)?
         std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-    } catch { std.sys.IoError { kind, path: at } => fail file_error(std.sys.IoError { kind, path: at }, "open", target) }
+    } catch { std.sys.IoError { kind, path: at } => fail file_error(std.sys.IoError { kind, path: at }, "write", target) }
     if replace {
-        try { std.sys.Fs.rename(target, path)? } catch { std.sys.IoError { kind, path: at } => fail file_error(std.sys.IoError { kind, path: at }, "rename", path) }
+        try {
+            std.sys.Fs.rename(target, path)?
+            // Without this a power cut can bring the old file back.
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? ""))?
+        } catch { std.sys.IoError { kind, path: at } => fail file_error(std.sys.IoError { kind, path: at }, "rename", path) }
     }
 }
 

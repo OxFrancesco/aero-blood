@@ -216,6 +216,7 @@ priv fn play_page(port: u16, token: str, account: str, script: [str]) -> Vec<str
         } else if step == "reject" { page_say(mut c, "{\"kind\":\"error\",\"id\":\"$id\",\"message\":\"User rejected\\u001b[2J\",\"notSubmitted\":true}") }
         else if step == "fail" { page_say(mut c, "{\"kind\":\"error\",\"id\":\"$id\",\"message\":\"Lost\"}") }
         else if step == "leave" { break }
+        else if step == "huge" { page_say(mut c, std.enc.hex_str([0u8; 5000])) }
         else if step == "switch" { page_say(mut c, "{\"kind\":\"disconnect\"}"); break }
     }
     out.push(page_read(mut c))
@@ -271,6 +272,10 @@ test "a page that leaves or stays silent ends the connection without another req
             assert (if run.0[0] is .Unknown(why) { why.contains("may have been submitted") } else { false })
             assert (if run.0[1] is .Refused(why) { why.contains("disconnected") } else { false })
         }
+        // A message the bridge can't take ends the connection too, at once.
+        let broken = answers(["huge", "send"], 3000, PAGE_ACCOUNT)?
+        assert (if broken.0[0] is .Unknown(why) { why.contains("lost its connection") } else { false })
+        assert broken.0[1] is .Refused(_)
     }
 }
 
