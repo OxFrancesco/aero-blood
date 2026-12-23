@@ -78,7 +78,7 @@ pub const T_WALLET: u64 = 6
 pub const CHARTS: [str; 5] = ["Health", "Votes", "Pools", "Token", "Rivals"]
 pub const LENSES: [str; 5] = ["tvl", "volume", "fees", "turnover", "rpv"]
 pub const POOL_TYPES: [str; 4] = ["All", "Concentrated", "Volatile", "Stable"]
-pub const POOL_SORTS: [str; 3] = ["TVL", "Fee", "Name"]
+pub const POOL_SORTS: [str; 4] = ["TVL", "Rewards", "Fee", "Name"]
 
 /// One page. Every tab has a stack of them; the last one with a tab's number is on top.
 pub struct Screen {
@@ -552,8 +552,9 @@ pub fn App.refilter_at(mut a: App, at: u64) {
                 if row_score(query, "${p.t0} ${p.t1} ${p.t0}/${p.t1} ${p.lp}") is .Some(s) { hits.push((s, i)) }
             }
             let sort = a.screens[at].sort
-            if sort == 1 { hits.sort_by { x, y => descending(a.pools.items[x.1].fee, a.pools.items[y.1].fee) } }
-            if sort == 2 { hits.sort_by { x, y => std.text.lower(a.pools.items[x.1].pair()).cmp(std.text.lower(a.pools.items[y.1].pair())) } }
+            if sort == 1 { hits.sort_by { x, y => descending(a.pools.items[x.1].apr, a.pools.items[y.1].apr) } }
+            if sort == 2 { hits.sort_by { x, y => descending(a.pools.items[x.1].fee, a.pools.items[y.1].fee) } }
+            if sort == 3 { hits.sort_by { x, y => std.text.lower(a.pools.items[x.1].pair()).cmp(std.text.lower(a.pools.items[y.1].pair())) } }
         }
         .Positions => { for i in 0..a.positions.items.len() { if row_score(query, "${a.positions.items[i].pool.t0} ${a.positions.items[i].pool.t1} ${a.positions.items[i].id}") is .Some(s) { hits.push((s, i)) } } }
         .Votes => { for i in 0..a.epochs.items.len() { if row_score(query, "${a.epochs.items[i].symbol} ${a.epochs.items[i].lp}") is .Some(s) { hits.push((s, i)) } } }
