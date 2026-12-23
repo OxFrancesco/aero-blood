@@ -392,14 +392,14 @@ pub fn App.reset_data(mut a: App) {
 
 pub fn chain_title(id: u64) -> str {
     match id {
-        10 => "OP Mainnet", 130 => "Unichain", 252 => "Fraxtal", 1135 => "Lisk", 1868 => "Soneium", 5330 => "Superseed"
-        8453 => "Base", 34443 => "Mode", 42220 => "Celo", 57073 => "Ink", _ => "Chain $id"
+        1 => "Ethereum", 10 => "OP Mainnet", 4663 => "Robinhood Chain", 5042 => "Arc", 8453 => "Base", 42161 => "Arbitrum", 57073 => "Ink"
+        _ => "Chain $id"
     }
 }
 
 /// The block explorer page of a transaction, where one is known.
 pub fn explorer_link(chain: u64, hash: str) -> str {
-    match chain { 8453 => "https://basescan.org/tx/$hash", 10 => "https://optimistic.etherscan.io/tx/$hash", 42220 => "https://celoscan.io/tx/$hash", _ => hash.clone() }
+    "${tx_page(chain)}$hash"
 }
 
 pub fn App.set_chain(mut a: App, id: u64) {
@@ -481,11 +481,10 @@ pub fn App.symbol_of(a: App, id: str) -> str {
     for t in a.tokens { if t.id_text() == id { return t.symbol.clone() } }
     for h in a.holdings.items { if h.id == id { return h.symbol.clone() } }
     if is_usual_stable(a.chain, id) { return "USDC" }
-    if id == CELO_TOKEN { return "CELO" }
     if id.len() == 42 { "${cut(id, 0, 6)}…${cut(id, 38, 42)}" } else { id.clone() }
 }
 
-priv fn is_usual_stable(chain: u64, id: str) -> bool { (chain == 8453 || chain == 10) && id == usual_stable(chain) }
+priv fn is_usual_stable(chain: u64, id: str) -> bool { id == usual_stable(chain) }
 
 pub fn App.decimals_of(a: App, id: str) -> Option<u64> {
     for t in a.tokens { if t.id_text() == id { return .Some(t.decimals) } }

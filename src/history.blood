@@ -1,0 +1,51 @@
+namespace aero
+
+/// One day of a pool, counted back from now. Amounts are what traders paid and moved.
+pub struct PoolDay { pub from: u64, pub to: u64, pub fee0: Amount, pub fee1: Amount, pub volume0: Amount, pub volume1: Amount, pub swaps: u64 }
+
+pub fn PoolDay.fees(d: PoolDay) -> f64 { d.fee0.in_stable + d.fee1.in_stable }
+pub fn PoolDay.volume(d: PoolDay) -> f64 { d.volume0.in_stable + d.volume1.in_stable }
+
+/// The last `days` days of a pool, newest first, at today's prices. The tape keeps no more than it
+/// has room for, so a busy pool can go back less far.
+pub fn Client.get_pool_history(mut c: Client, lp: Address, days: u64) -> Vec<PoolDay> needs { Rpc, std.sys.Clock } fails { Error } {
+    if days == 0 || days > 90 { fail bad("Ask for 1 to 90 days") }
+    let .Some(pool) = c.get_pool_by_address(lp)? else { fail bad("${lp.text()} isn't an Aero pool on ${c.settings.chain_name}") }
+    let cl = pool.is_cl()
+    let ago: Vec<Val> = [n(i * DAY) for i in 0..=days]
+    let data = c.read("observe", if cl { c.settings.cl_pool_tape } else { c.settings.pool_tape }, "observe(address,uint48[])", [.A(lp), .Array(move ago)])?
+    let size: u64 = if cl { 14 } else { 10 }
+    let at = if cl { [8u64, 9u64, 6u64, 7u64] } else { [0u64, 1u64, 2u64, 3u64] }
+    let swaps_at: u64 = if cl { 2 } else { 9 }
+    let time_at: u64 = if cl { 1 } else { 8 }
+    let rows = array_at(data, offset_at(data, 0, 0)?, size * 32)?
+    let prices: Map<Address, f64> = Map.new()
+    for a in [pool.reserve0.clone(), pool.reserve1.clone()] { if a is .Some(x) { prices.insert(x.token.address, x.price) } }
+    let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+    let out: Vec<PoolDay> = []
+    for i in 0..(rows.len() - 1) {
+        let v = [U256_ZERO; 4]
+        for k in 0..4u64 {
+            let new = word_at(data, rows[i] + at[k] * 32)?
+            let old = word_at(data, rows[i + 1] + at[k] * 32)?
+            v[k] = if new.gt(old) { new.wrapping_sub(old) } else { U256_ZERO }
+        }
+        let s1 = u64_at(data, rows[i] + swaps_at * 32)?
+        let s0 = u64_at(data, rows[i + 1] + swaps_at * 32)?
+        // A pool younger than the window answers with nothing before its first trade.
+        if s1 == 0 || (s1 == s0 && u64_at(data, rows[i + 1] + time_at * 32)? == 0) { break }
+        out.push(PoolDay {
+            from: now - (i + 1) * DAY, to: now - i * DAY, swaps: if s1 > s0 { s1 - s0 } else { 0 },
+            fee0: amount_of(pool.token0, v[0], prices), fee1: amount_of(pool.token1, v[1], prices),
+            volume0: amount_of(pool.token0, v[2], prices), volume1: amount_of(pool.token1, v[3], prices),
+        })
+    }
+    out
+}
+
+/// Pools that pay AERO now, the best paid first.
+pub fn Client.get_paid_pools(mut c: Client) -> Vec<Pool> needs { Rpc, std.sys.Clock } fails { Error } {
+    let out = [p.clone() for p in c.get_pools()? if p.gauge_alive]
+    out.sort_by { a, b => descending(if a.weekly_emissions is .Some(x) { x.decimal } else { 0.0 }, if b.weekly_emissions is .Some(y) { y.decimal } else { 0.0 }) }
+    out
+}

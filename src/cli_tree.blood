@@ -4,7 +4,7 @@ pub const VERSION: str = "0.1.0"
 pub const DEFAULT_CHAIN: u64 = 8453
 
 const ALM_STRATEGIES: [str; 5] = ["original", "lazy-syncing", "lazy-ascending", "lazy-descending", "expand"]
-pub const GUIDE_TOPICS: [str; 11] = ["getting-started", "wallet", "swap", "liquidity", "staking", "rewards", "venft", "alm", "analytics", "chains", "completions"]
+pub const GUIDE_TOPICS: [str; 11] = ["getting-started", "wallet", "swap", "liquidity", "staking", "rewards", "saero", "alm", "analytics", "chains", "completions"]
 
 pub fn kebab(name: str) -> str { name.replace("_", "-") }
 
@@ -42,9 +42,9 @@ priv fn flag_about(p: Param) -> str {
         "initial_price" => "First price of a pool nobody has used yet"
         "position" => "Position number, from aero positions", "fraction" => "How much to take out, such as 50% (default everything)"
         "burn" => "Also burn the emptied position's NFT", "unwrap_native" => "Receive ETH instead of WETH"
-        "lock_duration_seconds" => "Lock time in seconds, rounded down to whole weeks"
-        "lp" => "The pool's address", "full" => "Include tokens, reserves, liquidity and rewards", "limit" => if p.placeholder == "20" { "Show at most this many, up to 100" } else { "How many weeks (default 10)" }
-        "offset" => "Skip this many weeks", "owner" => "Another wallet's address"
+        "lp" => "The pool's address", "full" => "Include tokens, reserves, liquidity and rewards", "limit" => if p.placeholder == "20" { "Show at most this many, up to 100" } else { "How many days (default 7, up to 90)" }
+        "stake" => if p.kind is .Boolean { "Earn AERO right away instead of trading fees" } else { "Stake number, from aero stakes" }
+        "owner" => "Another wallet's address"
         "stock" => "The stock: ${join(p.choices, ", ")}"
         _ => p.description.clone()
     }
@@ -68,7 +68,7 @@ priv fn flag_of(p: Param) -> Flag {
     }
 }
 
-priv fn chain_flag() -> Flag { Flag { name: "chain", kind: .Int, alias: "c", choices: network_names(), description: "Network: base (default), op, celo and others, or a chain id" } }
+priv fn chain_flag() -> Flag { Flag { name: "chain", kind: .Int, alias: "c", choices: network_names(), description: "Network: base (default), op, ethereum, arbitrum and others, or a chain id" } }
 priv fn wallet_flag() -> Flag { Flag { name: "wallet", kind: .Text, metavar: "<0x address>", description: "Another wallet's address, to preview without signing" } }
 priv fn text_flag(name: str, metavar: str, description: str, required: bool) -> Flag {
     Flag { name: name.clone(), kind: .Text, metavar: metavar.clone(), description: description.clone(), required }
@@ -108,13 +108,20 @@ priv fn action_words(a: Action) -> ActionWords {
             ("aero withdraw 12345", "Take out everything"), ("aero withdraw 12345 50%", "Take out half"), ("aero withdraw 0xPOOL 50%", "The same for a basic pool, which has no position number")] }
         .Positions => ActionWords { about: "Your liquidity positions", short: .Names(["owner"]), usage: "[address]", section: "Liquidity", examples: [
             ("aero positions", "Positions of the connected wallet"), ("aero positions 0xADDRESS --chain op", "Another wallet's, on OP Mainnet")] }
-        .Stake => ActionWords { about: "Stake a position to earn emissions", short: .Position, usage: "<position>", section: "Rewards and votes", examples: [("aero stake 12345", "Stake position 12345")] }
-        .Unstake => ActionWords { about: "Take a position out of staking", short: .Position, usage: "<position>", section: "Rewards and votes", examples: [("aero unstake 12345", "Unstake position 12345")] }
-        .ClaimEmissions => ActionWords { about: "Claim what a staked position earned", short: .Position, usage: "<position>", section: "Rewards and votes", examples: [("aero claim-emissions 12345", "Claim for position 12345")] }
-        .ClaimFees => ActionWords { about: "Claim the trading fees of an unstaked position", short: .Position, usage: "<position>", section: "Rewards and votes", examples: [("aero claim-fees 12345", "Claim for position 12345")] }
-        .CreateVenft => ActionWords { about: "Lock AERO or VELO for voting power", short: .Lock, usage: "<amount> <time>", section: "Rewards and votes", examples: [("aero lock 100 1y", "Lock 100 AERO for a year"), ("aero lock 100 6m --chain op", "Lock 100 VELO for six months")] }
-        .EpochsLatest => ActionWords { about: "Votes, fees and incentives of every pool this week", section: "Rewards and votes", examples: [("aero epochs-latest --pool-type cl", "Only concentrated pools")] }
-        .Epochs => ActionWords { about: "Past voting weeks of one pool", short: .Names(["lp"]), usage: "<pool>", section: "Rewards and votes", examples: [("aero epochs 0xPOOL --limit 5", "The last five weeks")] }
+        .Stake => ActionWords { about: "Stake a position to earn emissions", short: .Position, usage: "<position>", section: "Rewards", examples: [("aero stake 12345", "Stake position 12345")] }
+        .Unstake => ActionWords { about: "Take a position out of staking", short: .Position, usage: "<position>", section: "Rewards", examples: [("aero unstake 12345", "Unstake position 12345")] }
+        .ClaimEmissions => ActionWords { about: "Claim what a staked position earned", short: .Position, usage: "<position>", section: "Rewards", examples: [("aero claim-emissions 12345", "Claim for position 12345")] }
+        .ClaimFees => ActionWords { about: "Claim the trading fees of an unstaked position", short: .Position, usage: "<position>", section: "Rewards", examples: [("aero claim-fees 12345", "Claim for position 12345")] }
+        .Rewards => ActionWords { about: "Pools that pay AERO now, and how much", section: "Rewards", examples: [("aero rewards", "The best paid pools"), ("aero rewards --pool-type cl", "Only concentrated pools")] }
+        .History => ActionWords { about: "Volume and fees of a pool, day by day", short: .Names(["lp"]), usage: "<pool>", section: "Liquidity", examples: [("aero history 0xPOOL", "The last week"), ("aero history 0xPOOL --limit 30", "The last 30 days")] }
+        .Stakes => ActionWords { about: "Your staked AERO, where it points and what it earned", short: .Names(["owner"]), usage: "[address]", section: "Staked AERO", examples: [("aero stakes", "Stakes of the connected wallet")] }
+        .Lock => ActionWords { about: "Stake AERO, to direct rewards and earn pool fees", short: .Lock, usage: "<amount> <time>", section: "Staked AERO", examples: [("aero lock 100 1y", "Stake 100 AERO for a year"), ("aero lock 100 permanent", "Stake it for good, with the most power")] }
+        .Allocate => ActionWords { about: "Point a stake at pools. It earns their fees.", short: .Allocate, usage: "<stake> <pool>[=share] ...", section: "Staked AERO", examples: [("aero allocate 12 0xPOOL", "Everything to one pool"), ("aero allocate 12 0xPOOL=60 0xPOOL=40", "Split between two")] }
+        .ClaimRewards => ActionWords { about: "Claim the fees a stake earned", short: .Names(["stake"]), usage: "<stake>", section: "Staked AERO", examples: [("aero claim-rewards 12", "Claim for stake 12")] }
+        .AddToStake => ActionWords { about: "Add AERO to a stake", short: .AddStake, usage: "<stake> <amount>", section: "Staked AERO", examples: [("aero add-to-stake 12 50", "Add 50 AERO to stake 12")] }
+        .ExtendStake => ActionWords { about: "Make a stake end later, or never", short: .Extend, usage: "<stake> <time>", section: "Staked AERO", examples: [("aero extend-stake 12 4y", "End four years from now"), ("aero extend-stake 12 permanent", "Never end")] }
+        .Unlock => ActionWords { about: "Withdraw a stake that has ended", short: .Names(["stake"]), usage: "<stake>", section: "Staked AERO", examples: [("aero unlock 12", "Take the AERO out of stake 12")] }
+        .Upgrade => ActionWords { about: "Turn old AERO, from before October 2026, into the current one", short: .Amount, usage: "<amount>", section: "Staked AERO", examples: [("aero upgrade 100", "Upgrade 100 old AERO, one for one")] }
         .Stocks => ActionWords { about: "Prices, and what you hold", examples: [("aero stocks list", "Every stock with its price")] }
         .StockBuy => ActionWords { about: "Buy a stock with USDC", short: .Stock, usage: "<USDC> <stock>", examples: [("aero stocks buy 100 NVDAc", "Spend 100 USDC on NVIDIA")] }
         .StockSell => ActionWords { about: "Sell a stock for USDC", short: .Stock, usage: "<units> <stock>", examples: [("aero stocks sell 1.5 NVDAc", "Sell 1.5 NVIDIA tokens")] }
@@ -181,11 +188,7 @@ pub fn command_tree(alm_config: str) -> Command {
     commands.push(action_command(.Quote, "quote"))
     commands.push(in_section(group("stocks", "Trade tokenized stocks on Base", [action_command(.Stocks, "list"), action_command(.StockBuy, "buy"), action_command(.StockSell, "sell")]), "Trade"))
     commands.push(in_section(index_command(), "Trade"))
-    for a in [Action.Pools, Action.Positions, Action.Deposit, Action.Withdraw, Action.Stake, Action.Unstake, Action.ClaimEmissions, Action.ClaimFees] { commands.push(action_command(a, kebab(a.name()))) }
-    let lock = action_command(.CreateVenft, "lock")
-    commands.push(move lock)
-    commands.push(action_command(.EpochsLatest, "epochs-latest"))
-    commands.push(action_command(.Epochs, "epochs"))
+    for a in [Action.Pools, Action.Positions, Action.Deposit, Action.Withdraw, Action.Stake, Action.Unstake, Action.ClaimEmissions, Action.ClaimFees, Action.History, Action.Rewards, Action.Stakes, Action.Lock, Action.Allocate, Action.ClaimRewards, Action.AddToStake, Action.ExtendStake, Action.Unlock, Action.Upgrade] { commands.push(action_command(a, kebab(a.name()))) }
     commands.push(in_section(with_words(leaf("balances", "What a wallet holds", [chain_flag(), text_flag("owner", "<0x address>", "Another wallet's address", false)]), ["owner"], "[address]", [("aero balances", "The connected wallet"), ("aero balances 0xADDRESS --chain op", "Another wallet, on OP Mainnet")]), "Wallet"))
     commands.push(in_section(group("wallet", "Connect, create or remove a wallet", [
         Command { name: "connect", description: "Connect a phone wallet with a QR code, or a browser wallet with --browser", flags: [switch("browser", "Use Rabby or another browser extension"), chain_flag()],
@@ -208,8 +211,6 @@ pub fn command_tree(alm_config: str) -> Command {
     for t in GUIDE_TOPICS { topics.push(t.clone()) }
     commands.push(Command { name: "guide", description: "Short guides to swaps, liquidity, staking and more", section: "More",
         arg: .Some(Flag { name: "topic", kind: .Choice, choices: topics, description: "Guide to read (omit to list all topics)" }) })
-    // The earlier name of `lock`. It works, but isn't listed.
-    commands.push(in_section(action_command(.CreateVenft, "create-venft"), "-"))
     Command { name: "aero", description: "Trade and provide liquidity on Aerodrome and Velodrome. Unofficial, early beta.", commands, examples: [
         example("aero", "Open the full-screen app"), example("aero swap 0.1 ETH USDC", "Review a swap, then confirm"),
         example("aero pools ETH USDC", "Find a pool"), example("aero guide getting-started", "A five-minute tour")] }

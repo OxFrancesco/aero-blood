@@ -6,33 +6,7 @@ namespace aero
 pub fn native_token(s: ChainSettings) -> Token {
     Token {
         chain_id: s.chain_id, chain_name: s.chain_name.clone(), symbol: s.native_symbol.clone(),
-        address: s.wrapped_native, native: true, decimals: s.native_decimals.to_u64(), listed: true, emerging: false,
-    }
-}
-
-/// Tokens this package vets itself: connectors, the stable token and the built-in list.
-priv fn vetted_tokens(s: ChainSettings) -> Set<Address> {
-    let out: Set<Address> = Set.new()
-    out.insert(s.stable_token)
-    for a in s.connector_tokens { out.insert(a) }
-    for k in known_tokens(s.chain_id) { if !k.native { out.insert(k.address) } }
-    out
-}
-
-/// Reads the `(address, string, uint8, uint256, bool, bool)[]` that `tokens()` returns. The voter
-/// whitelist behind its `listed` flag was emptied when the protocol became Aero, so vetted tokens
-/// count as listed too.
-pub fn decode_tokens(data: [u8], s: ChainSettings, mut out: Vec<Token>) fails { Error } {
-    let vetted = vetted_tokens(s)
-    for at in array_at(data, offset_at(data, 0, 0)?, 0)? {
-        out.push(Token {
-            chain_id: s.chain_id, chain_name: s.chain_name.clone(),
-            address: address_at(data, at)?,
-            symbol: text_at(data, offset_at(data, at, at + 32)?)?,
-            decimals: decimals_at(data, at + 64)?,
-            listed: bool_at(data, at + 128)? || vetted.contains(address_at(data, at)?),
-            emerging: bool_at(data, at + 160)?,
-        })
+        address: s.wrapped_native, native: true, decimals: 18, listed: true, emerging: false, connector: true,
     }
 }
 
@@ -50,127 +24,6 @@ priv fn big_u(x: uint.U256) -> std.bigint.BigInt { std.bigint.BigInt.parse(dec(x
 
 priv fn pow10(e: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(10).pow(e.to_u32()) }
 
-/// Turns oracle rates (native units per token) into prices in the chain's stable token.
-pub fn prepare_prices(tokens: [Token], rates: [uint.U256], s: ChainSettings) -> Vec<Price> fails { Error } {
-    if tokens.len() != rates.len() { fail bad("price response length does not match token request") }
-    let native_decimals = s.native_decimals.to_u64()
-    let normalized: Map<TokenKey, std.bigint.BigInt> = Map.new()
-    for i in 0..tokens.len() {
-        let rate = big_u(rates[i])
-        let d = tokens[i].decimals
-        let value = if d == native_decimals { rate }
-            else if d < native_decimals { rate.div(pow10(native_decimals - d)) ?? std.bigint.BigInt.zero() }
-            else { rate.mul(pow10(d - native_decimals)) }
-        normalized.insert(tokens[i].key(), value)
-    }
-    // Rates are in ETH. Where the native currency is not ETH there is nothing to convert.
-    let native_rate = if s.wrapped_native.is_zero() { pow10(native_decimals) } else { normalized.lookup(native_token(s).key()) ?? std.bigint.BigInt.zero() }
-    let stable_key = TokenKey { native: false, address: s.stable_token }
-    let .Some(stable_rate) = normalized.lookup(stable_key) else {
-        fail bad("Stable token ${s.stable_token.text()} is missing from the price request")
-    }
-    if stable_rate.is_zero() { fail bad("Stable token oracle rate is zero") }
-    let scale = pow10(native_decimals)
-    let native_stable = native_rate.mul(scale).div(stable_rate) ?? std.bigint.BigInt.zero()
-    let out: Vec<Price> = []
-    for t in tokens {
-        let value = normalized.lookup(t.key()) ?? std.bigint.BigInt.zero()
-        let scaled = value.mul(native_stable).div(scale) ?? std.bigint.BigInt.zero()
-        out.push(Price { token: t.clone(), price: scaled.to_f64() / scale.to_f64() })
-    }
-    out
-}
-
-/// Token and price lookups by contract address.
-pub struct Book {
-    pub tokens: Map<Address, Token>
-    pub prices: Map<Address, f64>
-}
-
-pub fn Book.new(tokens: [Token], prices: [Price]) -> Book {
-    let book = Book { tokens: Map.new(), prices: Map.new() }
-    for t in tokens { if !t.native { book.tokens.insert(t.address, t.clone()) } }
-    for p in prices { if !p.token.native { book.prices.insert(p.token.address, p.price) } }
-    book
-}
-
-pub fn Book.amount(b: Book, address: Address, amount: uint.U256) -> Option<Amount> {
-    let .Some(token) = b.tokens.get_view(address) else { return .None }
-    let .Some(price) = b.prices.lookup(address) else { return .None }
-    let decimal = units_to_f64(amount, token.decimals)
-    .Some(Amount { token: token.to_owned(), amount, price, decimal, in_stable: decimal * price })
-}
-
-priv fn stable_of(a: Option<Amount>) -> f64 { if a is .Some(x) { x.in_stable } else { 0.0 } }
-
-/// One `Sugar.all` record.
-@derive(Copy)
-pub struct RawPool {
-    pub lp: Address
-    pub decimals: u64
-    pub liquidity: uint.U256
-    pub kind: i64
-    pub tick: i64
-    pub sqrt_ratio: uint.U256
-    pub token0: Address
-    pub reserve0: uint.U256
-    pub token1: Address
-    pub reserve1: uint.U256
-    pub gauge: Address
-    pub gauge_liquidity: uint.U256
-    pub gauge_alive: bool
-    pub factory: Address
-    pub emissions: uint.U256
-    pub emissions_token: Address
-    pub pool_fee: uint.U256
-    pub token0_fees: uint.U256
-    pub token1_fees: uint.U256
-    pub nfpm: Address
-    pub alm: Address
-}
-
-pub fn decode_raw_pools(data: [u8], mut out: Vec<RawPool>) fails { Error } {
-    for at in array_at(data, offset_at(data, 0, 0)?, 0)? {
-        // Word positions follow the struct in src/abis/sugar.json of the TypeScript package.
-        out.push(RawPool {
-            lp: address_at(data, at)?,
-            decimals: decimals_at(data, at + 2 * 32)?,
-            liquidity: word_at(data, at + 3 * 32)?,
-            kind: int_at(data, at + 4 * 32, 24)?,
-            tick: int_at(data, at + 5 * 32, 24)?,
-            sqrt_ratio: word_at(data, at + 6 * 32)?,
-            token0: address_at(data, at + 7 * 32)?,
-            reserve0: word_at(data, at + 8 * 32)?,
-            token1: address_at(data, at + 10 * 32)?,
-            reserve1: word_at(data, at + 11 * 32)?,
-            gauge: address_at(data, at + 13 * 32)?,
-            gauge_liquidity: word_at(data, at + 14 * 32)?,
-            gauge_alive: bool_at(data, at + 15 * 32)?,
-            factory: address_at(data, at + 18 * 32)?,
-            emissions: word_at(data, at + 19 * 32)?,
-            emissions_token: address_at(data, at + 20 * 32)?,
-            pool_fee: word_at(data, at + 22 * 32)?,
-            token0_fees: word_at(data, at + 24 * 32)?,
-            token1_fees: word_at(data, at + 25 * 32)?,
-            nfpm: address_at(data, at + 29 * 32)?,
-            alm: address_at(data, at + 30 * 32)?,
-        })
-    }
-}
-
-pub fn decode_swap_pools(data: [u8], s: ChainSettings, mut out: Vec<SwapPool>) fails { Error } {
-    for at in array_at(data, offset_at(data, 0, 0)?, 192)? {
-        out.push(SwapPool {
-            chain_id: s.chain_id, chain_name: s.chain_name.clone(),
-            lp: address_at(data, at)?,
-            kind: int_at(data, at + 32, 24)?,
-            token0: address_at(data, at + 64)?,
-            token1: address_at(data, at + 96)?,
-            factory: address_at(data, at + 128)?,
-        })
-    }
-}
-
 pub fn pool_type_label(kind: i64) -> str {
     if kind > 0 { return "cl-$kind" }
     if kind == 0 { "stable" } else { "volatile" }
@@ -180,88 +33,6 @@ pub fn pool_symbol(token0: Token, token1: Token, kind: i64) -> str {
     if kind > 0 { return "CL${kind}-${token0.symbol}/${token1.symbol}" }
     let prefix = if kind == 0 { "s" } else { "v" }
     "${prefix}AMM-${token0.symbol}/${token1.symbol}"
-}
-
-/// A full pool, or `None` when either token is unknown.
-pub fn pool_from_raw(t: RawPool, b: Book, s: ChainSettings) -> Option<Pool> {
-    let .Some(token0) = b.tokens.lookup(t.token0) else { return .None }
-    let .Some(token1) = b.tokens.lookup(t.token1) else { return .None }
-    let reserve0 = b.amount(t.token0, t.reserve0)
-    let reserve1 = b.amount(t.token1, t.reserve1)
-    let token0_fees = b.amount(t.token0, t.token0_fees)
-    let token1_fees = b.amount(t.token1, t.token1_fees)
-    let emissions = b.amount(t.emissions_token, t.emissions)
-    let weekly_emissions = b.amount(t.emissions_token, t.emissions.wrapping_mul(u(604_800)))
-    let tvl = stable_of(reserve0) + stable_of(reserve1)
-    let total_fees = stable_of(token0_fees) + stable_of(token1_fees)
-    let multiplier = if t.pool_fee.is_zero() { 0.0 } else { 10_000.0 / u256_to_f64(t.pool_fee) }
-    let staked_percent = if t.liquidity.is_zero() { 0.0 } else { 100.0 * u256_to_f64(t.gauge_liquidity) / u256_to_f64(t.liquidity) }
-    let staked_tvl = tvl * staked_percent / 100.0
-    let reward = stable_of(emissions)
-    let token0_volume = if token0_fees is .Some(f) { u256_to_f64(f.amount) * multiplier } else { 0.0 }
-    let token1_volume = if token1_fees is .Some(f) { u256_to_f64(f.amount) * multiplier } else { 0.0 }
-    let symbol = pool_symbol(token0, token1, t.kind)
-    .Some(Pool {
-        chain_id: s.chain_id, chain_name: s.chain_name.clone(), lp: t.lp, factory: t.factory, symbol,
-        kind: t.kind, tick: t.tick, sqrt_ratio: t.sqrt_ratio, total_supply: t.liquidity, decimals: t.decimals,
-        token0, reserve0, token1, reserve1, token0_fees, token1_fees, pool_fee: t.pool_fee,
-        gauge: t.gauge, gauge_alive: t.gauge_alive, gauge_total_supply: t.gauge_liquidity,
-        emissions, emissions_token: b.tokens.lookup(t.emissions_token), weekly_emissions,
-        nfpm: t.nfpm, alm: t.alm, tvl, total_fees, volume: total_fees * multiplier, token0_volume, token1_volume,
-        apr: if staked_tvl == 0.0 { 0.0 } else { reward * 86_400.0 / staked_tvl * 36_500.0 },
-    })
-}
-
-pub struct RawReward { pub token: Address, pub amount: uint.U256 }
-
-pub struct RawEpoch {
-    pub ts: u64
-    pub lp: Address
-    pub votes: uint.U256
-    pub emissions: uint.U256
-    pub incentives: Vec<RawReward>
-    pub fees: Vec<RawReward>
-}
-
-priv fn decode_rewards(data: [u8], at: u64) -> Vec<RawReward> fails { Error } {
-    let out: Vec<RawReward> = []
-    for i in array_at(data, at, 64)? {
-        out.push(RawReward { token: address_at(data, i)?, amount: word_at(data, i + 32)? })
-    }
-    out
-}
-
-pub fn decode_epochs(data: [u8], mut out: Vec<RawEpoch>) fails { Error } {
-    for at in array_at(data, offset_at(data, 0, 0)?, 0)? {
-        out.push(RawEpoch {
-            ts: u64_at(data, at)?,
-            lp: address_at(data, at + 32)?,
-            votes: word_at(data, at + 64)?,
-            emissions: word_at(data, at + 96)?,
-            incentives: decode_rewards(data, offset_at(data, at, at + 128)?)?,
-            fees: decode_rewards(data, offset_at(data, at, at + 160)?)?,
-        })
-    }
-}
-
-priv fn reward_amounts(list: [RawReward], b: Book) -> Vec<Amount> {
-    let out: Vec<Amount> = []
-    for r in list { if b.amount(r.token, r.amount) is .Some(a) { out.push(a) } }
-    out
-}
-
-priv fn sum_stable(list: [Amount]) -> f64 {
-    let total = 0.0
-    for a in list { total += a.in_stable }
-    total
-}
-
-pub fn epoch_from_raw(t: RawEpoch, pools: Map<Address, Pool>, b: Book) -> Epoch {
-    let incentives = reward_amounts(t.incentives, b)
-    let fees = reward_amounts(t.fees, b)
-    let total_fees = sum_stable(fees)
-    let total_incentives = sum_stable(incentives)
-    Epoch { ts: t.ts, lp: t.lp, pool: pools.lookup(t.lp), votes: t.votes, emissions: t.emissions, incentives, fees, total_fees, total_incentives }
 }
 
 /// `new Date(seconds * 1000).toISOString()`.
@@ -285,70 +56,6 @@ priv fn push2(mut out: str, v: u64) {
     out.push_u64(v)
 }
 
-@derive(Copy)
-pub struct RawPosition {
-    pub id: uint.U256
-    pub lp: Address
-    /// liquidity, staked, amount0, amount1, staked0, staked1, unstaked0, unstaked1, emissions.
-    pub values: [uint.U256; 9]
-    pub tick_lower: i64
-    pub tick_upper: i64
-    pub sqrt_lower: uint.U256
-    pub sqrt_upper: uint.U256
-    pub alm: Address
-}
-
-pub fn decode_positions(data: [u8], mut out: Vec<RawPosition>) fails { Error } {
-    for at in array_at(data, offset_at(data, 0, 0)?, 18 * 32)? {
-        let values = [U256_ZERO; 9]
-        for i in 0..9 { values[i] = word_at(data, at + (2 + i) * 32)? }
-        out.push(RawPosition {
-            id: word_at(data, at)?, lp: address_at(data, at + 32)?, values,
-            tick_lower: int_at(data, at + 11 * 32, 24)?, tick_upper: int_at(data, at + 12 * 32, 24)?,
-            sqrt_lower: word_at(data, at + 13 * 32)?, sqrt_upper: word_at(data, at + 14 * 32)?,
-            alm: address_at(data, at + 17 * 32)?,
-        })
-    }
-}
-
-pub fn position_from_raw(t: RawPosition, pool: Pool, s: ChainSettings) -> Position {
-    Position {
-        chain_id: s.chain_id, chain_name: s.chain_name.clone(), id: t.id, pool: pool.clone(),
-        liquidity: t.values[0], staked: t.values[1], amount0: t.values[2], amount1: t.values[3],
-        staked0: t.values[4], staked1: t.values[5], unstaked_earned0: t.values[6], unstaked_earned1: t.values[7],
-        emissions_earned: t.values[8], tick_lower: t.tick_lower, tick_upper: t.tick_upper,
-        sqrt_ratio_lower: t.sqrt_lower, sqrt_ratio_upper: t.sqrt_upper, alm: t.alm,
-    }
-}
-
-/// Reads one veNFT record at `at`. `state` is the escrow type.
-pub fn ve_nft_at(data: [u8], at: u64, state: u64, s: ChainSettings) -> VeNft fails { Error } {
-    let votes: Vec<VeNftVote> = []
-    for i in array_at(data, offset_at(data, at, at + 9 * 32)?, 64)? {
-        votes.push(VeNftVote { pool: address_at(data, i)?, weight: word_at(data, i + 32)? })
-    }
-    VeNft {
-        chain_id: s.chain_id, chain_name: s.chain_name.clone(),
-        id: word_at(data, at)?, owner: address_at(data, at + 32)?, decimals: decimals_at(data, at + 64)?,
-        locked_amount: word_at(data, at + 96)?, voting_power: word_at(data, at + 128)?,
-        governance_power: word_at(data, at + 160)?, claimable_rebase: word_at(data, at + 192)?,
-        expires_at: u64_at(data, at + 224)?, voted_at: u64_at(data, at + 256)?, votes,
-        governance_token: address_at(data, at + 10 * 32)?, permanent: bool_at(data, at + 11 * 32)?,
-        delegate_id: word_at(data, at + 12 * 32)?, managed_id: word_at(data, at + 13 * 32)?,
-        state: match state { 0 => .Normal, 1 => .Locked, 2 => .Managed, _ => fail bad("Unknown veNFT escrow type: $state") },
-    }
-}
-
-pub fn decode_ve_rewards(data: [u8], mut out: Vec<VeNftReward>) fails { Error } {
-    for at in array_at(data, offset_at(data, 0, 0)?, 192)? {
-        out.push(VeNftReward {
-            ve_nft_id: word_at(data, at)?, pool: address_at(data, at + 32)?, amount: word_at(data, at + 64)?,
-            token: address_at(data, at + 96)?, fee_voting_reward: address_at(data, at + 128)?,
-            incentive_voting_reward: address_at(data, at + 160)?,
-        })
-    }
-}
-
 /// Finds a token by address or symbol. A symbol prefers the native currency and must otherwise be
 /// unique.
 pub fn find_token(tokens: [Token], reference: str) -> Option<Token> fails { Error } {
@@ -370,11 +77,6 @@ pub fn find_token(tokens: [Token], reference: str) -> Option<Token> fails { Erro
     // Anyone can deploy a token called USDC, so a shared symbol is refused even if one is listed.
     if matches.len() > 1 { fail bad("Ambiguous token symbol $reference; use a contract address") }
     matches.get_cloned(0)
-}
-
-pub fn bridge_token(tokens: [Token], s: ChainSettings) -> Token fails { Error } {
-    for t in tokens { if !t.native && t.address == s.bridge_token { return t.clone() } }
-    fail bad("Superswap bridge token not found on ${s.chain_name} chain")
 }
 
 /// The kind of pool to create: a tick spacing, or a stable or volatile basic pool.

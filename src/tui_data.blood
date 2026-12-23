@@ -2,7 +2,8 @@ namespace aero
 
 // Votes, stocks, saved answers and analytics.
 
-pub struct EpochRow { pub lp: str, pub symbol: str, pub is_cl: bool, pub votes: f64, pub emissions: f64, pub fees: f64, pub incentives: f64 }
+/// A pool that pays AERO. `votes` is the staked AERO pointed at it, `emissions` its AERO a week.
+pub struct EpochRow { pub lp: str, pub symbol: str, pub is_cl: bool, pub votes: f64, pub emissions: f64, pub fees: f64, pub incentives: f64, pub apr: f64 = 0.0 }
 pub struct StockRow { pub symbol: str, pub price: Option<f64>, pub balance: Option<f64>, pub error: str }
 
 pub fn descending(a: f64, b: f64) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
@@ -18,15 +19,9 @@ pub fn epoch_rows(json: str) -> Vec<EpochRow> fails { std.json.Bad } {
     let out: Vec<EpochRow> = []
     let list = std.json.Cursor.new(std.bytes.of_str(json))
     while list.next_elem()? is .Some(x) {
-        let lp = x.str_or("lp", "")?
-        let symbol = lp.clone()
-        let is_cl = false
-        if x.get_field("pool")? is .Some(pool) {
-            if pool.kind()? is .Object { symbol = pool.str_or("symbol", "?")?; is_cl = pool.bool_or("is_cl", false)? }
-        }
         out.push(EpochRow {
-            lp, symbol, is_cl, votes: scaled(x.str_or("votes", "0")?, 18), emissions: scaled(x.str_or("emissions", "0")?, 18),
-            fees: x.f64_or("total_fees", 0.0)?, incentives: x.f64_or("total_incentives", 0.0)?,
+            lp: x.str_or("lp", "")?, symbol: x.str_or("symbol", "?")?, is_cl: x.bool_or("is_cl", false)?, votes: x.f64_or("allocated", 0.0)?,
+            emissions: x.opt_f64("weekly_emissions")? ?? 0.0, fees: x.f64_or("fees_24h", 0.0)?, incentives: 0.0, apr: x.f64_or("apr", 0.0)?,
         })
     }
     out
@@ -128,7 +123,7 @@ pub struct Voter { pub name: str, pub rpv: f64, pub votes: f64 }
 @derive(std.Json)
 pub struct Dune { pub weeks: Vec<Week> = [], pub rivals: Vec<Rival> = [], pub voters: Vec<Voter> = [] }
 
-/// A pool's latest epoch in dollars. `rpv` is voter income per 10,000 votes.
+/// A pool's week in dollars. `rpv` is what 10,000 staked AERO pointed at it earn.
 @derive(std.Json)
 pub struct Score {
     pub lp: str
@@ -206,13 +201,11 @@ pub fn lane_of(symbol0: str, symbol1: str) -> u64 {
 /// Volume is worked out from fees, which gives nonsense for tiny or badly priced pools.
 pub fn sane_turnover(tvl: f64, volume: f64) -> bool { tvl >= 1_000_000.0 && volume >= tvl * 0.01 && volume <= tvl * 40.0 }
 
-/// `ve.price` stands in when no pool has a priced emission.
-pub fn build_onchain(pools: [Pool], epochs: [Epoch], ve: Option<VeStats>) -> Onchain {
+/// The state of the exchange on one chain. Fees and volume are the last day's, times seven for a week.
+pub fn build_onchain(pools: [Pool], ve: Option<VeStats>) -> Onchain {
     let o = Onchain { by_type: [0.0, 0.0, 0.0], by_lane: [0.0, 0.0, 0.0, 0.0, 0.0] }
-    for p in pools { if p.emissions is .Some(e) { if e.price > 0.0 { o.price = e.price; break } } }
+    for p in pools { if p.weekly_emissions is .Some(e) { if e.price > 0.0 { o.price = e.price; break } } }
     if o.price == 0.0 { if ve is .Some(v) { o.price = v.price } }
-    let latest: Map<Address, u64> = Map.new()
-    for i in 0..epochs.len() { latest.insert(epochs[i].lp, i) }
     let scores: Vec<Score> = []
     let tvl: Vec<f64> = [0.0, 0.0, 0.0]
     let volume: Vec<f64> = [0.0, 0.0, 0.0]
@@ -221,16 +214,11 @@ pub fn build_onchain(pools: [Pool], epochs: [Epoch], ve: Option<VeStats>) -> Onc
     let any_pool = ""
     for p in pools {
         // A token nobody can sell would otherwise lead every ranking.
-        if mispriced(p) && latest.lookup(p.lp).is_none() { continue }
+        if mispriced(p) && !p.gauge_alive { continue }
         let s = Score {
             lp: p.lp.text(), symbol: p.symbol.clone(), kind: if p.is_cl() { "CL" } else if p.is_stable() { "sAMM" } else { "vAMM" }, is_cl: p.is_cl(),
-            lane: lane_of(p.token0.symbol, p.token1.symbol), tvl: p.tvl, volume: p.volume, fees: 0.0, incentives: 0.0, votes: 0.0, emissions: 0.0, sound: believable(p),
-        }
-        if latest.lookup(p.lp) is .Some(i) {
-            s.fees = epochs[i].total_fees
-            s.incentives = epochs[i].total_incentives
-            s.votes = units_to_f64(epochs[i].votes, 18)
-            s.emissions = units_to_f64(epochs[i].emissions, 18) * o.price
+            lane: lane_of(p.token0.symbol, p.token1.symbol), tvl: p.tvl, volume: p.volume * 7.0, fees: p.total_fees * 7.0, incentives: 0.0, votes: p.allocated,
+            emissions: if p.weekly_emissions is .Some(e) { e.in_stable } else { 0.0 }, sound: believable(p),
         }
         o.tvl += s.tvl
         o.fees += s.fees

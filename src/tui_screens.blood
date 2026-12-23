@@ -645,7 +645,7 @@ pub fn App.fields_page(a: App, s: Screen, mut p: Page, width: u64) {
     let cursor = std.num.min(s.cursor, rows.len() - 1)
     let stale = s.quote_task > 0 || s.due_ms > 0 || s.answered != s.asked
     let help = ""
-    if s.action is .CreateVenft { for l in wrap("$VOTING_MOVED A lock made here gives no votes there.", width) { p.head.push(row(l, C_WARNING)) }; p.head.push(Line.new()) }
+    if s.action is .Lock { for l in wrap("$VOTING_MOVED A lock made here gives no votes there.", width) { p.head.push(row(l, C_WARNING)) }; p.head.push(Line.new()) }
     if s.action is .Deposit { if s.pool is .Some(x) { if !x.lp.is_empty() {
         let l = Line.new()
         l.add("${x.type_name()}, ${x.fee_text()} fee", C_MUTED)

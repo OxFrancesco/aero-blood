@@ -7,7 +7,7 @@ namespace aero
 pub enum List { Pools, Positions, Epochs, Stocks, Holdings }
 
 pub fn List.action(l: List) -> Action {
-    match l { .Pools => .Pools, .Positions | .Holdings => .Positions, .Epochs => .EpochsLatest, .Stocks => .Stocks }
+    match l { .Pools => .Pools, .Positions | .Holdings => .Positions, .Epochs => .Rewards, .Stocks => .Stocks }
 }
 
 pub enum Job {
@@ -145,7 +145,7 @@ layer std.sys.Tty.Refused: std.sys.Tty {
 pub fn list_key(list: List, chain: u64, wallet: str) -> str {
     match list {
         .Pools => "pool_infos:$chain"
-        .Epochs => "epochs_latest:{\"chain\":$chain}"
+        .Epochs => "rewards:{\"chain\":$chain}"
         .Positions => "position_infos:$chain:$wallet"
         .Holdings => "holdings:$chain:$wallet"
         .Stocks => "stocks:{\"chain\":$chain}"
@@ -238,7 +238,7 @@ priv fn plan_new_pool(mut c: Client, n: NewPool) -> ActionView needs { Rpc, std.
     let price = if turn && n.price > 0.0 { 1.0 / n.price } else { n.price }
     let lead = if turn { 1 - n.lead } else { n.lead }
     for p in c.get_pools_for_swaps()? {
-        if p.token0 == token0.address && p.token1 == token1.address && p.kind == n.kind && (n.kind <= 0 || p.factory == c.settings.slipstream_factory) { fail bad("This pool exists already. Open it in Pools to add liquidity.") }
+        if p.token0 == token0.address && p.token1 == token1.address && p.kind == n.kind && (n.kind <= 0 || p.factory == c.settings.cl_factory) { fail bad("This pool exists already. Open it in Pools to add liquidity.") }
     }
     let pool = if n.kind > 0 { c.pool_spec(token0, token1, .Some(n.kind), .None)? } else { c.pool_spec(token0, token1, .None, .Some(n.kind == 0))? }
     let info = PoolInfo { price, ..pool_info(pool, c.settings) }
@@ -268,7 +268,7 @@ priv fn finish_deposit(c: Client, quote: DepositQuote, info: PoolInfo, more: [Fa
         let have = c.get_token_balance(side.0, .Some(owner))?
         if have.lt(side.1) { fail bad("This needs ${plain(units_to_f64(side.1, side.0.decimals))} ${terminal_text(side.0.symbol)} and the wallet has ${plain(units_to_f64(have, side.0.decimals))}") }
     }
-    let txs = c.deposit(quote, 30.0, slippage)?
+    let txs = c.deposit(quote, 30.0, slippage, false)?
     let d0 = units_to_f64(quote.amount0, pool.token0.decimals)
     let d1 = units_to_f64(quote.amount1, pool.token1.decimals)
     let facts: Vec<Fact> = [fact("You deposit", "${plain(d0)} ${pool.token0.symbol}", worth(d0 * info.usd0), true), fact("", "${plain(d1)} ${pool.token1.symbol}", worth(d1 * info.usd1), true)]
@@ -345,15 +345,14 @@ priv fn tuned_client(chain: u64) -> Client needs { std.sys.Env } fails { Error }
 }
 
 priv fn load_ve(mut c: Client) -> Option<VeStats> needs { Rpc, std.sys.Clock } fails { Error } {
-    let .Some(address) = c.settings.token else { return .None }
-    if !(c.settings.chain_id == 8453 || c.settings.chain_id == 10) { return .None }
-    let ve = c.read_address("ve", c.settings.voter, "ve()", [])?
-    let price = if c.get_token(address.text())? is .Some(t) { price_of(c.get_prices([t.clone()])?, t) ?? 0.0 } else { 0.0 }
+    let .Some(escrow) = c.settings.escrow else { return .None }
+    let token = c.settings.token
+    let price = if c.get_token(token.text())? is .Some(t) { price_of(c.get_prices([t.clone()])?, t) ?? 0.0 } else { 0.0 }
     .Some(VeStats {
-        locked: units_to_f64(c.read_word("supply", ve, "supply()", [])?, 18),
-        votes: units_to_f64(c.read_word("totalSupply", ve, "totalSupply()", [])?, 18),
-        nfts: units_to_f64(c.read_word("tokenId", ve, "tokenId()", [])?, 0),
-        supply: units_to_f64(c.read_word("totalSupply", address, "totalSupply()", [])?, 18),
+        locked: units_to_f64(c.read_word("supply", escrow, "supply()", [])?, 18),
+        votes: units_to_f64(c.read_word("totalVotingPower", escrow, "totalVotingPower()", [])?, 18),
+        nfts: units_to_f64(c.read_word("totalSupply", escrow, "totalSupply()", [])?, 0),
+        supply: units_to_f64(c.read_word("totalSupply", token, "totalSupply()", [])?, 18),
         price,
     })
 }
@@ -519,13 +518,14 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
             p.set("chain", .Num(t.chain.to_f64()))
             p.set("lp", .Text(lp.clone()))
             p.set("limit", .Num(20.0))
-            let json = execute_action(mut c, .Epochs, p)?.json
+            let json = execute_action(mut c, .History, p)?.json
             let read: Option<Vec<EpochPoint>> = try {
                 let out: Vec<EpochPoint> = []
-                for r in epoch_rows(json)? { out.push(EpochPoint { date: "", row: r.clone() }) }
                 let list = std.json.Cursor.new(std.bytes.of_str(json))
-                let i: u64 = 0
-                while list.next_elem()? is .Some(x) { let d = x.str_or("epoch_date", "")?; out[i].date = cut(d, 0, std.num.min(d.len(), 10)); i += 1 }
+                while list.next_elem()? is .Some(x) {
+                    let d = x.str_or("to", "")?
+                    out.push(EpochPoint { date: cut(d, 0, std.num.min(d.len(), 10)), row: EpochRow { lp: lp.clone(), symbol: "", is_cl: true, votes: x.f64_or("swaps", 0.0)?, emissions: x.f64_or("volume_usd", 0.0)?, fees: x.f64_or("fees_usd", 0.0)?, incentives: 0.0 } })
+                }
                 out
             }
             .History(read ?? fail bad("The answer could not be read"))
@@ -565,10 +565,9 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
             }
             if fresh { c.invalidate() }
             let pools = c.get_pools()?
-            let epochs = c.get_latest_pool_epochs()?
             // Lock figures are extra. The rest still shows when they can't be read.
             let ve: Result<Option<VeStats>, Error> = try load_ve(mut c)
-            let o = build_onchain(pools, epochs, ve.ok() ?? .None)
+            let o = build_onchain(pools, ve.ok() ?? .None)
             write_snapshot(key, std.json.encode<Onchain>(o))
             .Onchain(o)
         }

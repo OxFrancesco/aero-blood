@@ -1,0 +1,212 @@
+namespace aero
+
+// Staked AERO (sAERO). It lives on Base. A stake directs rewards to pools and earns their fees.
+
+pub const MAX_STAKE_WEEKS: u64 = 208
+/// Checkpoints one claim walks through. A claim that needs more takes the rest the next time.
+const CLAIM_CHECKPOINTS: u64 = 500
+
+/// The part of a stake that directs rewards to one pool.
+pub struct Direction { pub gauge: Address, pub pool: Address, pub amount: uint.U256, pub manager: Address, pub earned0: uint.U256, pub earned1: uint.U256 }
+
+pub struct Stake {
+    pub id: uint.U256
+    pub amount: uint.U256
+    /// Unix seconds, or 0 for a permanent stake.
+    pub ends_at: u64
+    pub permanent: bool
+    /// Allocation power now. It falls to zero at the end, except for a permanent stake.
+    pub power: uint.U256
+    pub last_allocated: u64
+    /// When the allocation can change again.
+    pub free_at: u64
+    pub allocations: Vec<Direction>
+}
+
+priv fn root_only(a: Option<Address>) -> Address fails { Error } {
+    if a is .Some(x) { return x }
+    fail bad("AERO is staked on Base. Use --chain base.")
+}
+
+/// The stakes `owner` holds, with where they point and what they earned there.
+pub fn Client.get_stakes(mut c: Client, owner: Address) -> Vec<Stake> needs { Rpc, std.sys.Clock } fails { Error } {
+    let escrow = root_only(c.settings.escrow)?
+    let s = c.settings.clone()
+    let count = c.read_word("balanceOf", escrow, "balanceOf(address)", [.A(owner)])?.low_u64()
+    if count == 0 { return [] }
+    let ids: Vec<uint.U256> = []
+    let listed: Vec<Call> = [call_of(escrow, "tokenOfOwnerByIndex(address,uint256)", [.A(owner), n(i)]) for i in 0..count]
+    for d in c.live("stakes", listed)? { ids.push(word_at(d, 0)?) }
+    let calls: Vec<Call> = [call_of(s.leaf_voter, "allocationCooldown()", [])]
+    for id in ids {
+        calls.push(call_of(escrow, "staked(uint256)", [.U(id)]))
+        calls.push(call_of(escrow, "balanceOfNFT(uint256)", [.U(id)]))
+        calls.push(call_of(s.leaf_voter, "tokenStates(uint256)", [.U(id)]))
+        calls.push(call_of(s.leaf_voter, "allocatedGauges(uint256)", [.U(id)]))
+    }
+    let data = c.live("stakes", calls)?
+    let cooldown = u64_at(data[0], 0)?
+    let gauges: Vec<(u64, Address)> = []
+    for i in 0..ids.len() {
+        let d = data[4 + i * 4].view_of()
+        if d.is_empty() { continue }
+        for at in array_at(d, offset_at(d, 0, 0)?, 32)? { let g = address_at(d, at)?; if !g.is_zero() { gauges.push((i, g)) } }
+    }
+    let more: Vec<Call> = []
+    for g in gauges {
+        more.push(call_of(s.leaf_voter, "allocations(uint256,address)", [.U(ids[g.0]), .A(g.1)]))
+        more.push(call_of(s.registry, "gaugeToTarget(address)", [.A(g.1)]))
+        more.push(call_of(s.registry, "gaugeToRewards(address)", [.A(g.1)]))
+    }
+    let facts = c.live("allocations", more)?
+    let asked: Vec<Call> = [call_of(address_or_zero(facts[k * 3 + 2], 0), "earnedFees(uint256,uint256)", [.U(ids[gauges[k].0]), n(CLAIM_CHECKPOINTS)]) for k in 0..gauges.len()]
+    let fees = c.many("stake rewards", asked, 20, false)?
+    let out: Vec<Stake> = []
+    for i in 0..ids.len() {
+        let st = data[1 + i * 4].view_of()
+        let last = u64_at(data[3 + i * 4], 32)?
+        let list: Vec<Direction> = []
+        for k in 0..gauges.len() {
+            if gauges[k].0 != i { continue }
+            list.push(Direction {
+                gauge: gauges[k].1, amount: word_or(facts[k * 3], 0, U256_ZERO), pool: address_or_zero(facts[k * 3 + 1], 0), manager: address_or_zero(facts[k * 3 + 2], 0),
+                earned0: word_or(fees[k], 0, U256_ZERO), earned1: word_or(fees[k], 32, U256_ZERO),
+            })
+        }
+        out.push(Stake {
+            id: ids[i], amount: word_at(st, 0)?, ends_at: u64_at(st, 32)?, permanent: bool_at(st, 64)?, power: word_or(data[2 + i * 4], 0, U256_ZERO),
+            last_allocated: last, free_at: if last == 0 { 0 } else { last + cooldown }, allocations: move list,
+        })
+    }
+    out
+}
+
+pub fn Client.get_stake(mut c: Client, id: uint.U256) -> Stake needs { Rpc, std.sys.Clock } fails { Error } {
+    let owner = c.signer()?
+    for s in c.get_stakes(owner)? { if s.id == id { return s.clone() } }
+    fail bad("This wallet has no stake #${dec(id)}")
+}
+
+/// Stakes `amount` of AERO for `weeks`, or forever.
+pub fn Client.create_stake(c: Client, amount: uint.U256, weeks: u64, permanent: bool) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    let escrow = root_only(c.settings.escrow)?
+    if amount.lt(u(1_000_000_000_000_000_000)) { fail bad("The smallest stake is 1 AERO") }
+    if permanent && weeks != 0 { fail bad("A permanent stake has no end") }
+    if !permanent && (weeks == 0 || weeks > MAX_STAKE_WEEKS) { fail bad("A stake lasts 1 to $MAX_STAKE_WEEKS weeks (4 years), or is permanent") }
+    if amount.gt(max_uint(128)) { fail bad("The amount is too large") }
+    let out: Vec<Tx> = []
+    approve_if_needed(c, c.settings.token, escrow, amount, mut out)?
+    out.push(call_tx(c, escrow, "createStake(uint128,uint48,bool)", [.U(amount), n(weeks), .B(permanent)])?)
+    out
+}
+
+pub fn Client.increase_stake(c: Client, id: uint.U256, amount: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    let escrow = root_only(c.settings.escrow)?
+    if amount.is_zero() || amount.gt(max_uint(128)) { fail bad("Give an amount of AERO to add") }
+    let out: Vec<Tx> = []
+    approve_if_needed(c, c.settings.token, escrow, amount, mut out)?
+    out.push(call_tx(c, escrow, "increaseStakeAmount(uint256,uint128)", [.U(id), .U(amount)])?)
+    out
+}
+
+/// Makes a stake end `weeks` from now, which must be later than it does.
+pub fn Client.extend_stake(c: Client, id: uint.U256, weeks: u64) -> Vec<Tx> fails { Error } {
+    if weeks == 0 || weeks > MAX_STAKE_WEEKS { fail bad("A stake lasts 1 to $MAX_STAKE_WEEKS weeks (4 years)") }
+    [call_tx(c, root_only(c.settings.escrow)?, "increaseStakingPeriod(uint256,uint48)", [.U(id), n(weeks)])?]
+}
+
+pub fn Client.make_stake_permanent(c: Client, id: uint.U256) -> Vec<Tx> fails { Error } {
+    [call_tx(c, root_only(c.settings.escrow)?, "upgradeToPermanentStake(uint256)", [.U(id)])?]
+}
+
+/// Takes the AERO out of a stake that has ended.
+pub fn Client.withdraw_stake(c: Client, id: uint.U256) -> Vec<Tx> fails { Error } {
+    [call_tx(c, root_only(c.settings.escrow)?, "withdraw(uint256,address)", [.U(id), .A(c.signer()?)])?]
+}
+
+/// Splits `total` by `weights` (in hundredths of a percent, adding up to 10,000). The rounding goes
+/// to the last part, because the voter wants the exact total.
+pub fn split_stake(total: uint.U256, weights: [u64]) -> Vec<uint.U256> {
+    let out: Vec<uint.U256> = []
+    let used = U256_ZERO
+    for i in 0..weights.len() {
+        let part = if i + 1 == weights.len() { total.wrapping_sub(used) } else { mul_div(total, u(weights[i]), u(10_000)) }
+        used = used.wrapping_add(part)
+        out.push(part)
+    }
+    out
+}
+
+/// Gas the local message to Base's own voter may use.
+const LOCAL_GAS: u64 = 5_000_000
+
+/// Points the whole of a stake at `pools` on Base. `weights` are in hundredths of a percent.
+pub fn Client.allocate(mut c: Client, id: uint.U256, pools: [Address], weights: [u64]) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    let voter = root_only(c.settings.voter)?
+    if pools.is_empty() || pools.len() != weights.len() { fail bad("Name at least one pool and its share") }
+    let sum: u64 = 0
+    for w in weights { if w == 0 { fail bad("Each pool needs a share above 0%") }; sum += w }
+    if sum != 10_000 { fail bad("The shares must add up to 100%") }
+    let stake = c.get_stake(id)?
+    let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+    if stake.free_at > now { fail bad("Stake #${dec(id)} can change its pools again in ${wait_text(stake.free_at - now)}") }
+    let reads: Vec<Read> = [read_of("allocationChainAmounts", voter, "allocationChainAmounts(uint256,uint256)", [.U(id), n(ROOT_CHAIN)]), read_of("chains", voter, "tokenStates(uint256)", [.U(id)])]
+    for p in pools { reads.push(read_of("targetToGauge", c.settings.registry, "targetToGauge(address)", [.A(p)])) }
+    let data = c.read_all(reads)?
+    let budget = word_at(data[0], 0)?
+    let elsewhere = word_at(data[1], 0)?
+    if elsewhere.gt(budget) { fail bad("Part of stake #${dec(id)} directs rewards on another network. Move it back at app.aero.xyz first.") }
+    let parts = split_stake(stake.amount, weights)
+    let rows: Vec<(Address, uint.U256)> = []
+    for i in 0..pools.len() {
+        let gauge = address_at(data[2 + i], 0)?
+        if gauge.is_zero() || c.read_word("isActivated", c.settings.leaf_voter, "isActivated(address)", [.A(gauge)])?.is_zero() { fail bad("Pool ${pools[i].text()} can't receive AERO rewards") }
+        for r in rows { if r.0 == gauge { fail bad("A pool can appear only once") } }
+        rows.push((gauge, parts[i]))
+    }
+    rows.sort_by { x, y => if x.0 < y.0 { .Less } else { .Greater } }
+    let gauges: Vec<Val> = [.Tuple([.A(r.0), .U(r.1), .Bytes([])]) for r in rows]
+    // A new stake first gives its whole power to Base.
+    let chains: Vec<Val> = if stake.amount.gt(budget) { [.Tuple([n(ROOT_CHAIN), .U(stake.amount.wrapping_sub(budget)), n(LOCAL_GAS), n(0)])] } else { [] }
+    [call_tx(c, voter, "allocate(uint256,(uint256,uint128,uint256,uint256)[],(uint256,uint256,uint256,(address,uint128,bytes)[])[],address)", [
+        .U(id), .Array(move chains), .Array([.Tuple([n(ROOT_CHAIN), n(LOCAL_GAS), n(0), .Array(move gauges)])]), .A(c.signer()?),
+    ])?]
+}
+
+/// Claims the fees a stake earned from its pools on this chain.
+pub fn Client.claim_stake_rewards(mut c: Client, id: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    let stake = c.get_stake(id)?
+    let claims: Vec<Val> = []
+    for a in stake.allocations { if !(a.earned0.is_zero() && a.earned1.is_zero()) { claims.push(.Tuple([.A(a.manager), n(CLAIM_CHECKPOINTS)])) } }
+    if claims.is_empty() { fail bad("Stake #${dec(id)} has nothing to claim") }
+    [call_tx(c, c.settings.leaf_voter, "claimRewards(uint256,address,(address,uint256)[],(address,uint256,uint256)[])", [.U(id), .A(c.signer()?), .Array(move claims), .Array([])])?]
+}
+
+priv fn counted(count: u64, unit: str) -> str { "$count $unit${if count == 1 { "" } else { "s" }}" }
+
+/// "1 day 3 hours" and the like.
+pub fn wait_text(seconds: u64) -> str {
+    let days = seconds / 86_400
+    let hours = seconds % 86_400 / 3600
+    let minutes = seconds % 3600 / 60
+    if days > 0 { return if hours > 0 { "${counted(days, "day")} ${counted(hours, "hour")}" } else { counted(days, "day") } }
+    if hours > 0 { return if minutes > 0 { "${counted(hours, "hour")} ${counted(minutes, "minute")}" } else { counted(hours, "hour") } }
+    counted(std.num.max(minutes, 1), "minute")
+}
+
+// The AERO from before October 2026
+
+pub const OLD_AERO: str = "0x940181a94A35A4569E4529A3CDfB74e38FD98631"
+const AERODROME_MIGRATION: str = "0x22a2F7340a3fB4C7C389D91eE954766B12476721"
+
+/// Turns old AERO into the current token, one for one. It can't be turned back.
+pub fn Client.upgrade_aero(c: Client, amount: uint.U256) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    if !c.settings.is_root() { fail bad("Old AERO is upgraded on Base. Use --chain base.") }
+    if amount.is_zero() { fail bad("Give an amount of old AERO") }
+    let old = Address.parse(OLD_AERO)?
+    let migration = Address.parse(AERODROME_MIGRATION)?
+    let out: Vec<Tx> = []
+    approve_if_needed(c, old, migration, amount, mut out)?
+    out.push(call_tx(c, migration, "depositLiquid(uint256,address)", [.U(amount), .A(c.signer()?)])?)
+    out
+}

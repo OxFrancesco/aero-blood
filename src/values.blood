@@ -1,0 +1,34 @@
+namespace aero
+
+// Prices and amounts of concentrated pools as decimals, for display and for choosing pools.
+// Everything that is signed uses exact on-chain quotes instead.
+
+const Q96: f64 = 79228162514264337593543950336.0
+
+/// Token0's price in token1, from a pool's square-root price.
+pub fn price_from_sqrt(sqrt_ratio: uint.U256, decimals0: u64, decimals1: u64) -> f64 {
+    let root = u256_to_f64(sqrt_ratio) / Q96
+    root * root * js_pow(10.0, decimals0.to_f64()) / js_pow(10.0, decimals1.to_f64())
+}
+
+/// `amount * share / 2^128`, rounded down.
+pub fn mul_shift_128(amount: uint.U256, share: uint.U256) -> uint.U256 { mul_div(amount, share, uint.U256.ONE.shl(128)) }
+
+/// What `liquidity` would be worth if it sat `band` ticks to each side of the price.
+pub fn band_value(liquidity: uint.U256, sqrt_ratio: uint.U256, tick: i64, band: i64, d0: u64, d1: u64, price0: f64, price1: f64) -> f64 {
+    let l = u256_to_f64(liquidity)
+    let here = u256_to_f64(sqrt_ratio) / Q96
+    if l <= 0.0 || here <= 0.0 { return 0.0 }
+    let low = std.f64.pow(1.0001, (tick - band).to_f64() / 2.0)
+    let high = std.f64.pow(1.0001, (tick + band).to_f64() / 2.0)
+    let amount0 = std.num.max(0.0, l * (1.0 / here - 1.0 / high)) / js_pow(10.0, d0.to_f64())
+    let amount1 = std.num.max(0.0, l * (here - low)) / js_pow(10.0, d1.to_f64())
+    amount0 * price0 + amount1 * price1
+}
+
+/// A raw amount with its dollar value. Without a price the value is zero.
+pub fn amount_of(token: Token, raw: uint.U256, prices: Map<Address, f64>) -> Amount {
+    let price = prices.lookup(token.address) ?? 0.0
+    let decimal = units_to_f64(raw, token.decimals)
+    Amount { token: token.clone(), amount: raw, price, decimal, in_stable: decimal * price }
+}

@@ -20,17 +20,25 @@ pub enum Short {
     Withdraw
     /// `12345`, or a pool address
     Position
-    /// `100 1y`
+    /// `100 1y`, or `100 permanent`
     Lock
+    /// `12 2y`, or `12 permanent`
+    Extend
+    /// `12 100`
+    AddStake
+    /// `100`
+    Amount
+    /// `12 0xPOOL=60 0xPOOL=40`, or one pool alone
+    Allocate
 }
 
-const NETWORKS: [(str, u64); 17] = [
-    ("base", 8453), ("op", 10), ("celo", 42220), ("unichain", 130), ("lisk", 1135), ("mode", 34443), ("ink", 57073), ("soneium", 1868), ("fraxtal", 252), ("superseed", 5330),
-    ("optimism", 10), ("op-mainnet", 10), ("uni", 130), ("aerodrome", 8453), ("velodrome", 10), ("frax", 252), ("base-mainnet", 8453),
+const NETWORKS: [(str, u64); 16] = [
+    ("base", 8453), ("op", 10), ("ethereum", 1), ("arbitrum", 42161), ("robinhood", 4663), ("ink", 57073), ("arc", 5042),
+    ("optimism", 10), ("op-mainnet", 10), ("eth", 1), ("mainnet", 1), ("arb", 42161), ("arbitrum-one", 42161), ("robinhood-chain", 4663), ("hood", 4663), ("base-mainnet", 8453),
 ]
 
 /// The names people can pass to `--chain`, the most used first.
-pub fn network_names() -> Vec<str> { [NETWORKS[i].0.clone() for i in 0..10] }
+pub fn network_names() -> Vec<str> { [NETWORKS[i].0.clone() for i in 0..7] }
 
 pub fn network_name(id: u64) -> str {
     for x in NETWORKS { if x.1 == id { return x.0.clone() } }
@@ -123,6 +131,19 @@ priv fn Words.put_amount(mut w: Words, value: str) {
     w.put("amount", human_amount(value) ?? value.clone(), "the amount")
 }
 
+/// Reads a length of time as whole weeks, or as permanent. Returns whether it was one.
+priv fn Words.put_length(mut w: Words, text: str) -> bool {
+    let t = std.text.lower(text)
+    if t == "permanent" || t == "forever" { w.put("permanent", "true", "the length"); return true }
+    let .Some(s) = duration_seconds(text) else { return false }
+    if s < 604_800 { w.errors.push("The shortest stake is one week, such as 1w") } else {
+        // A year is 52 weeks and four are 208, the longest there is.
+        let years = s / 31_536_000
+        w.put("weeks", "${if s % 31_536_000 == 0 { years * 52 } else { s / 604_800 }}", "the length")
+    }
+    true
+}
+
 priv fn joins_words(s: str) -> bool { let l = std.text.lower(s); l == "to" || l == "for" || l == "into" || l == "of" || l == "and" || l == "with" || l == "->" || l == "→" }
 
 /// Words with `ETH/USDC` split. A joining word is left out only between two others, at `slot`:
@@ -211,12 +232,32 @@ priv fn read_words(c: Command, args: [str], move seen: Map<str, str>, usage: str
         .Lock => {
             if args.len() > 2 { w.errors.push("\"${args[2]}\" is one word too many. $shape") }
             for i in 0..std.num.min(args.len(), 2) {
-                if duration_seconds(args[i]) is .Some(s) {
-                    if s < 604_800 { w.errors.push("The shortest lock is one week: aero lock 100 1w"); continue }
-                    w.put("lock-duration-seconds", "$s", "the lock time")
-                }
-                else if is_human_amount(args[i]) && !w.seen.contains("amount") { w.put_amount(args[i]) }
-                else { w.errors.push("\"${args[i]}\" isn't ${if i == 0 { "an amount" } else { "a lock time" }}. Write: aero lock 100 1y (or 6m, 2w, up to 4y)") }
+                if w.put_length(args[i]) { continue }
+                if is_human_amount(args[i]) && !w.seen.contains("amount") { w.put_amount(args[i]) }
+                else { w.errors.push("\"${args[i]}\" isn't ${if i == 0 { "an amount" } else { "a length of time" }}. Write: aero lock 100 1y (or 6m, 2w, up to 4y, or permanent)") }
+            }
+        }
+        .Extend => {
+            if args.len() > 2 { w.errors.push("\"${args[2]}\" is one word too many. $shape") }
+            if args.len() > 0 { w.put("stake", args[0], "the stake") }
+            if args.len() > 1 { if !w.put_length(args[1]) { w.errors.push("\"${args[1]}\" isn't a length of time. Write: aero extend-stake ${args[0]} 2y (up to 4y, or permanent)") } }
+        }
+        .AddStake => {
+            if args.len() > 2 { w.errors.push("\"${args[2]}\" is one word too many. $shape") }
+            if args.len() > 0 { w.put("stake", args[0], "the stake") }
+            if args.len() > 1 { if is_human_amount(args[1]) { w.put_amount(args[1]) } else { w.errors.push("\"${args[1]}\" isn't an amount. $shape") } }
+        }
+        .Amount => {
+            if args.len() > 1 { w.errors.push("\"${args[1]}\" is one word too many. $shape") }
+            if args.len() > 0 { if is_human_amount(args[0]) { w.put_amount(args[0]) } else { w.errors.push("\"${args[0]}\" isn't an amount. $shape") } }
+        }
+        .Allocate => {
+            if args.len() > 0 { w.put("stake", args[0], "the stake") }
+            if args.len() == 2 && !args[1].contains("=") { w.put("pools", "${args[1]}=100", "the pools") }
+            else if args.len() > 1 {
+                let list: Vec<str> = []
+                for i in 1..args.len() { if args[i].contains("=") { list.push(args[i].clone()) } else { w.errors.push("\"${args[i]}\" needs its share. Write: aero allocate ${args[0]} 0xPOOL=60 0xPOOL=40") } }
+                w.put("pools", join(list, ","), "the pools")
             }
         }
     }
@@ -232,7 +273,9 @@ pub fn value_words(path: [str], name: str) -> str {
         "position" => "a position number"
         "stock" => "a stock"
         "lp" | "pool" => "a pool address"
-        "lock-duration-seconds" => "a lock time"
+        "weeks" => "a length of time"
+        "stake" => "a stake number, from aero stakes"
+        "pools" => "the pools and their shares, such as 0xPOOL=60,0xPOOL=40"
         "allocations" => "the weights"
         "name" => "a name"
         "id" => "an id"
@@ -241,14 +284,14 @@ pub fn value_words(path: [str], name: str) -> str {
 }
 
 /// Words people type for something that has another name here.
-const INTENTS: [(str, str); 40] = [
+const INTENTS: [(str, str); 46] = [
     ("balance", "balances"), ("portfolio", "balances"), ("holdings", "balances"), ("buy", "swap 100 USDC AERO,stocks buy 100 NVDAc"), ("sell", "swap 25 AERO USDC,stocks sell 1.5 NVDAc"),
     ("price", "quote 1 ETH USDC"), ("prices", "quote 1 ETH USDC"), ("trade", "swap 0.1 ETH USDC"), ("exchange", "swap 0.1 ETH USDC"), ("convert", "swap 0.1 ETH USDC"),
     ("lp", "pools ETH USDC,deposit,positions"), ("liquidity", "pools ETH USDC,deposit"), ("add", "deposit"), ("provide", "deposit"), ("pool", "pools ETH USDC"), ("position", "positions"),
-    ("remove", "withdraw"), ("exit", "withdraw"), ("claim", "claim-fees,claim-emissions"), ("rewards", "claim-emissions,claim-fees"), ("harvest", "claim-emissions"), ("fees", "claim-fees"),
-    ("vote", "epochs-latest"), ("votes", "epochs-latest"), ("epoch", "epochs-latest"), ("ve", "lock 100 1y"), ("venft", "lock 100 1y"),
+    ("remove", "withdraw"), ("exit", "withdraw"), ("claim", "claim-fees,claim-emissions"), ("harvest", "claim-emissions"), ("fees", "claim-fees"),
+    ("vote", "allocate"), ("votes", "stakes,rewards"), ("epoch", "rewards"), ("epochs", "history"), ("epochs-latest", "rewards"), ("ve", "stakes"), ("venft", "stakes"), ("create-venft", "lock 100 1y"), ("saero", "stakes"), ("veaero", "stakes"), ("migrate", "upgrade 100"), ("apr", "rewards"), ("gauges", "rewards"),
     ("connect", "wallet connect --browser"), ("login", "wallet connect --browser"), ("account", "wallet status"), ("address", "wallet status"), ("whoami", "wallet status"),
-    ("stock", "stocks list"), ("history", "executions list"), ("pending", "executions list"), ("app", "tui"), ("ui", "tui"), ("rebalance", "index rebalance"), ("docs", "guide"), ("tutorial", "guide getting-started"),
+    ("stock", "stocks list"), ("pending", "executions list"), ("app", "tui"), ("ui", "tui"), ("rebalance", "index rebalance"), ("docs", "guide"), ("tutorial", "guide getting-started"),
 ]
 
 /// Whole commands to offer for a first word that isn't one.

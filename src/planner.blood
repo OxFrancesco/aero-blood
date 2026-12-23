@@ -3,20 +3,16 @@
 // Upstream portions are licensed under Apache-2.0. See ../LICENSE.Apache-2.0 and ../NOTICE.
 namespace aero
 
-pub const CMD_V3_SWAP_EXACT_IN: u8 = 0x00
+// Commands of the Metarouter. docs/contracts.md lists their inputs.
+pub const CMD_CL_SWAP_EXACT_IN: u8 = 0x00
 pub const CMD_SWEEP: u8 = 0x04
-pub const CMD_TRANSFER_FROM: u8 = 0x07
 pub const CMD_V2_SWAP_EXACT_IN: u8 = 0x08
 pub const CMD_WRAP_ETH: u8 = 0x0b
 pub const CMD_UNWRAP_WETH: u8 = 0x0c
-pub const CMD_BRIDGE_TOKEN: u8 = 0x12
-pub const CMD_EXECUTE_CROSS_CHAIN: u8 = 0x13
-pub const CMD_EXECUTE_SUB_PLAN: u8 = 0x21
-pub const BRIDGE_HYP_XERC20: u64 = 1
-pub const FLAG_ALLOW_REVERT: u8 = 0x80
-
-/// Tells the router to spend its whole balance.
-pub fn contract_balance() -> uint.U256 { uint.U256.ONE.shl(255) }
+pub const CMD_ADD_LIQUIDITY: u8 = 0x22
+pub const CMD_REMOVE_LIQUIDITY: u8 = 0x23
+pub const CMD_MINT_CL_POSITION: u8 = 0x24
+pub const CMD_STAKE_GAUGE: u8 = 0x29
 
 /// Router commands and their ABI-encoded inputs.
 pub struct RoutePlan {
@@ -24,6 +20,7 @@ pub struct RoutePlan {
     pub inputs: Vec<Vec<u8>> = []
 }
 
+/// Adds a command whose input is one ABI value or several.
 pub fn RoutePlan.add(mut p: RoutePlan, command: u8, args: [Val]) {
     p.commands.push(command)
     p.inputs.push(encode(args))
@@ -34,9 +31,15 @@ pub fn RoutePlan.append(mut p: RoutePlan, more: RoutePlan) {
     for i in more.inputs { p.inputs.push(i.clone()) }
 }
 
-pub fn RoutePlan.execute(p: RoutePlan) -> Vec<u8> {
-    calldata("execute(bytes,bytes[])", [.Bytes(p.commands.clone()), bytes_array(p.inputs)])
+pub fn RoutePlan.execute(p: RoutePlan, deadline: u64) -> Vec<u8> {
+    calldata("execute(bytes,bytes[],uint256)", [.Bytes(p.commands.clone()), bytes_array(p.inputs), n(deadline)])
 }
+
+/// Spends exactly `amount`.
+pub fn exactly(amount: uint.U256) -> Val { .Tuple([n(0), .U(amount)]) }
+
+/// Spends all the router holds of the token, as millionths.
+pub fn all_of_it() -> Val { .Tuple([n(1), n(1_000_000)]) }
 
 /// Splits a route where it changes between basic and concentrated pools.
 priv fn group_path(path: [Hop]) -> Vec<Vec<Hop>> {
@@ -54,127 +57,26 @@ priv fn group_path(path: [Hop]) -> Vec<Vec<Hop>> {
     groups
 }
 
-/// Router commands for `q`. Output goes to `account`, or stays in the router to be unwrapped.
-pub fn setup_planner(q: Quote, slippage: f64, account: Address, router: Address, new_factory: Address, old_factory: Address) -> RoutePlan fails { Error } {
+/// Router commands for `q`. Output goes to `account`, or stays in the router to be unwrapped. The
+/// router returns what's left to the caller at the end.
+pub fn setup_planner(q: Quote, slippage: f64, account: Address, router: Address) -> RoutePlan fails { Error } {
     let plan = RoutePlan {}
     let min_out = apply_slippage(q.amount_out, slippage)?
-    let everything = contract_balance()
-    let payer_is_user = q.amount_in != everything
-    if q.from_token.native {
-        plan.add(CMD_WRAP_ETH, [.A(router), .U(q.amount_in)])
-        payer_is_user = false
-    }
+    if min_out.is_zero() { fail bad("The amount is too small to protect with a minimum") }
+    if q.from_token.native { plan.add(CMD_WRAP_ETH, [exactly(q.amount_in)]) }
     let groups = group_path(q.path)
     if groups.is_empty() { fail bad("quote path cannot be empty") }
     let last = groups.len() - 1
     for i in 0..=last {
-        let basic = groups[i][0].pool.is_basic()
-        let recipient = if i == last { if q.to_token.native { router } else { account } }
-            else if basic { router } else { groups[i + 1][0].pool.lp }
-        let amount_in = if i == 0 { q.amount_in } else if basic { U256_ZERO } else { everything }
-        plan.add(if basic { CMD_V2_SWAP_EXACT_IN } else { CMD_V3_SWAP_EXACT_IN }, [
-            .A(recipient), .U(amount_in), .U(if i == last { min_out } else { U256_ZERO }),
-            .Bytes(pack_path(groups[i], true, new_factory, old_factory)?), .B(i == 0 && payer_is_user), .B(false),
-        ])
+        let from_wallet = i == 0 && !q.from_token.native
+        let pools: Vec<Address> = [h.pool.lp for h in groups[i]]
+        let recipient = if i == last && !q.to_token.native { account } else { router }
+        plan.add(if groups[i][0].pool.is_cl() { CMD_CL_SWAP_EXACT_IN } else { CMD_V2_SWAP_EXACT_IN }, [.Tuple([
+            addresses(pools), .A(groups[i][0].token_in()),
+            if i == 0 { exactly(q.amount_in) } else { all_of_it() },
+            .B(from_wallet), .U(if i == last { min_out } else { U256_ZERO }), .A(recipient),
+        ])])
     }
-    if q.to_token.native { plan.add(CMD_UNWRAP_WETH, [.A(account), .U(min_out)]) }
+    if q.to_token.native { plan.add(CMD_UNWRAP_WETH, [.A(account), all_of_it()]) }
     plan
-}
-
-/// A call an interchain account makes on the destination chain.
-pub struct IcaCall { pub to: [u8; 32], pub value: uint.U256, pub data: Vec<u8> }
-
-pub struct SuperSwapData {
-    pub plan: RoutePlan
-    pub calls: Vec<IcaCall>
-    pub origin_domain: u64
-    pub salt: [u8; 32]
-    pub needs_relay: bool
-    pub commitment: Option<[u8; 32]>
-}
-
-pub struct SuperSwapInput {
-    pub origin_amount: uint.U256
-    pub from_token: Token
-    pub to_token: Token
-    pub from_bridge_token: Token
-    pub to_bridge_token: Token
-    pub account: Address
-    pub user_ica: Address
-    pub origin_domain: u64
-    pub origin_bridge: Address
-    pub origin_hook: Address
-    pub origin_ica_router: Address
-    pub destination_ica_router: Address
-    pub destination_router: Address
-    pub destination_domain: u64
-    pub slippage: f64
-    pub swapper: Address
-    pub new_factory: Address
-    pub old_factory: Address
-    pub salt: [u8; 32]
-    pub bridge_fee: uint.U256
-    pub xchain_fee: uint.U256
-    pub destination_quote: Option<Quote>
-}
-
-pub fn hash_ica_calls(calls: [IcaCall], salt: [u8; 32]) -> [u8; 32] {
-    let items: Vec<Val> = []
-    for c in calls { items.push(.Tuple([.W(c.to), .U(c.value), .Bytes(c.data.clone())])) }
-    let data = std.bytes.Bytes.new()
-    data.push_bytes(salt)
-    data.push_bytes(encode([.Array(move items)]))
-    std.crypto.keccak256(data)
-}
-
-/// The origin commands that bridge the funds, and the calls the destination account then makes.
-pub fn build_super_swap_data(input: SuperSwapInput) -> SuperSwapData fails { Error } {
-    let everything = contract_balance()
-    let bridge_out = input.to_bridge_token.address
-    let calls: Vec<IcaCall> = []
-    if input.destination_quote is .Some(quote) {
-        let q = quote.clone()
-        q.amount_in = everything
-        let swap = setup_planner(q, input.slippage, input.account, input.swapper, input.new_factory, input.old_factory)?
-        let first: RoutePlan = RoutePlan {}
-        first.add(CMD_TRANSFER_FROM, [.A(bridge_out), .A(input.destination_router), .U(everything)])
-        first.append(swap)
-        let fallback: RoutePlan = RoutePlan {}
-        fallback.add(CMD_TRANSFER_FROM, [.A(bridge_out), .A(input.account), .U(everything)])
-        // Both sub-plans may revert: if the swap fails, the second returns the bridged tokens.
-        let outer = RoutePlan {}
-        for sub in [first, fallback] {
-            outer.add(CMD_EXECUTE_SUB_PLAN | FLAG_ALLOW_REVERT, [.Bytes(sub.commands.clone()), bytes_array(sub.inputs)])
-        }
-        let router = input.destination_router
-        calls.push(IcaCall { to: bridge_out.word(), value: U256_ZERO, data: calldata("approve(address,uint256)", [.A(router), .U(uint.U256.MAX)]) })
-        calls.push(IcaCall { to: router.word(), value: U256_ZERO, data: outer.execute() })
-        calls.push(IcaCall { to: bridge_out.word(), value: U256_ZERO, data: calldata("approve(address,uint256)", [.A(router), n(0)]) })
-    }
-    let commitment = hash_ica_calls(calls, input.salt)
-    let needs_relay = !token_equals(input.to_token, input.to_bridge_token)
-    let starts_bridged = token_equals(input.from_token, input.from_bridge_token) && input.destination_quote.is_some()
-    let plan = RoutePlan {}
-    plan.add(CMD_BRIDGE_TOKEN, [
-        n(BRIDGE_HYP_XERC20), .A(if needs_relay { input.user_ica } else { input.account }), .A(input.from_bridge_token.address),
-        .A(input.origin_bridge), .U(if starts_bridged { input.origin_amount } else { everything }), .U(input.bridge_fee),
-        n(input.destination_domain), .B(starts_bridged),
-    ])
-    if needs_relay {
-        let metadata = std.bytes.Bytes.new()
-        metadata.push_bytes([0u8, 1u8])
-        let fee = input.xchain_fee.to_be_bytes()
-        metadata.push_bytes(fee)
-        let gas = u(XCHAIN_GAS_LIMIT_UPPERBOUND).to_be_bytes()
-        metadata.push_bytes(gas)
-        metadata.push_bytes(input.account.b)
-        plan.add(CMD_EXECUTE_CROSS_CHAIN, [
-            n(input.destination_domain), .A(input.origin_ica_router), .W(input.destination_ica_router.word()), .W([0u8; 32]),
-            .W(commitment), .U(input.xchain_fee), .A(input.origin_hook), .Bytes(std.bytes.Bytes.into_vec(move metadata)),
-        ])
-    }
-    SuperSwapData {
-        plan, calls, origin_domain: input.origin_domain, salt: input.salt, needs_relay,
-        commitment: if needs_relay { .Some(commitment) } else { .None },
-    }
 }

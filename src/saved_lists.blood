@@ -6,8 +6,8 @@ namespace aero
 /// How long saved lists are used. A pool made since then is missing from routes until it ends.
 const SCAN_MAX_AGE_MS: u64 = 21_600_000
 /// Sugar's `forSwaps(uint256,uint256)` and `tokens(uint256,uint256,address,address[])`.
-const SWAP_SCAN: str = "b224fcb5"
-const TOKEN_SCAN: str = "295212be"
+/// `tryAggregate(bool,(address,bytes)[])`, which `Client.many` uses only for facts that don't change.
+const FACTS: str = "bce38bd7"
 
 /// Which saved list a request belongs to. A read of a few named tokens has a longer argument list
 /// than a page of the full scan, and always goes to the chain.
@@ -15,10 +15,7 @@ priv fn scan_of(body: str) -> Option<str> {
     let start = "\"data\":\"0x"
     let .Some(at) = (try body.find(start)).ok() else { return .None }
     let data = cut(body, at + start.len(), body.len())
-    let end = (try data.find("\"")).ok() ?? 0
-    // A selector and two numbers, or a selector, four words and an empty list.
-    if end == 136 && data.starts_with(SWAP_SCAN) { return .Some(SWAP_SCAN.clone()) }
-    if end == 328 && data.starts_with(TOKEN_SCAN) { return .Some(TOKEN_SCAN.clone()) }
+    if data.starts_with(FACTS) { return .Some(FACTS.clone()) }
     .None
 }
 
@@ -112,30 +109,16 @@ pub fn write_scan(path: str, scan: Scan) needs { std.sys.Fs, std.sys.Random } {
     let _ = try { write_private(path, "${scan.saved_ms} ${checksum(body)}\n$body", true)? }
 }
 
-/// Whether a page is worth keeping: it can be read, and it isn't empty. A node that lags behind can
-/// answer with an empty page where there are pools.
-pub fn keeps_page(selector: str, result: str) -> bool {
-    let rows: Option<u64> = try {
+/// Whether a group of facts is worth keeping: it can be read, and at least one contract answered. A
+/// node that lags behind can answer with nothing where there are pools.
+pub fn keeps_page(_selector: str, result: str) -> bool {
+    let good: Option<bool> = try {
         let data = unhex(std.bytes.of_str(result))?
-        let n: u64 = 0
-        if selector == SWAP_SCAN {
-            for at in array_at(data, offset_at(data, 0, 0)?, 192)? {
-                let _ = int_at(data, at + 32, 24)?
-                for k in [0u64, 64u64, 96u64, 128u64] { let _ = address_at(data, at + k)? }
-                n += 1
-            }
-        } else {
-            for at in array_at(data, offset_at(data, 0, 0)?, 0)? {
-                let _ = address_at(data, at)?
-                let _ = text_at(data, offset_at(data, at, at + 32)?)?
-                let _ = decimals_at(data, at + 64)?
-                for k in [128u64, 160u64] { let _ = bool_at(data, at + k)? }
-                n += 1
-            }
-        }
-        n
+        let answered = false
+        for at in array_at(data, offset_at(data, 0, 0)?, 0)? { if bool_at(data, at)? { if !bytes_at(data, offset_at(data, at, at + 32)?)?.is_empty() { answered = true } } }
+        answered
     }
-    (rows ?? 0) > 0
+    good ?? false
 }
 
 /// Answers list scans from files in `dir` and saves the ones it had to fetch. An empty `dir` turns it off.

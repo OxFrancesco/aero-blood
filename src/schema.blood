@@ -3,21 +3,23 @@ namespace aero
 /// Every request the CLI, the TUI and `execute_action` understand.
 @derive(Copy, Eq)
 pub enum Action {
-    Stocks, Deposit, Positions, Pools, EpochsLatest, Epochs, Withdraw, Stake, Unstake,
-    ClaimEmissions, ClaimFees, CreateVenft, Quote, Swap, StockBuy, StockSell, IndexRebalance,
+    Stocks, Deposit, Positions, Pools, Rewards, History, Withdraw, Stake, Unstake,
+    ClaimEmissions, ClaimFees, Quote, Swap, StockBuy, StockSell, IndexRebalance,
+    Stakes, Lock, AddToStake, ExtendStake, Unlock, Allocate, ClaimRewards, Upgrade,
 }
 
-pub const ACTIONS: [Action; 17] = [
-    Action.Stocks, Action.Deposit, Action.Positions, Action.Pools, Action.EpochsLatest, Action.Epochs, Action.Withdraw,
-    Action.Stake, Action.Unstake, Action.ClaimEmissions, Action.ClaimFees, Action.CreateVenft, Action.Quote, Action.Swap,
+pub const ACTIONS: [Action; 24] = [
+    Action.Stocks, Action.Deposit, Action.Positions, Action.Pools, Action.Rewards, Action.History, Action.Withdraw,
+    Action.Stake, Action.Unstake, Action.ClaimEmissions, Action.ClaimFees, Action.Lock, Action.Quote, Action.Swap,
     Action.StockBuy, Action.StockSell, Action.IndexRebalance,
+    Action.Stakes, Action.AddToStake, Action.ExtendStake, Action.Unlock, Action.Allocate, Action.ClaimRewards, Action.Upgrade,
 ]
 
 pub fn Action.name(a: Action) -> str {
     match a {
-        .Stocks => "stocks", .Deposit => "deposit", .Positions => "positions", .Pools => "pools", .EpochsLatest => "epochs_latest",
-        .Epochs => "epochs", .Withdraw => "withdraw", .Stake => "stake", .Unstake => "unstake", .ClaimEmissions => "claim_emissions",
-        .ClaimFees => "claim_fees", .CreateVenft => "create_venft", .Quote => "quote", .Swap => "swap", .StockBuy => "stock_buy",
+        .Stocks => "stocks", .Deposit => "deposit", .Positions => "positions", .Pools => "pools", .Rewards => "rewards",
+        .History => "history", .Withdraw => "withdraw", .Stake => "stake", .Unstake => "unstake", .ClaimEmissions => "claim_emissions",
+        .ClaimFees => "claim_fees", .Lock => "lock", .Stakes => "stakes", .AddToStake => "add_to_stake", .ExtendStake => "extend_stake", .Unlock => "unlock", .Allocate => "allocate", .ClaimRewards => "claim_rewards", .Upgrade => "upgrade", .Quote => "quote", .Swap => "swap", .StockBuy => "stock_buy",
         .StockSell => "stock_sell", .IndexRebalance => "index_rebalance",
     }
 }
@@ -29,11 +31,11 @@ pub fn Action.parse(name: str) -> Option<Action> {
 
 /// Whether the action builds transactions.
 pub fn Action.is_tx(a: Action) -> bool {
-    !(a is .Stocks | .Positions | .Pools | .EpochsLatest | .Epochs | .Quote)
+    !(a is .Stocks | .Positions | .Pools | .Rewards | .History | .Quote | .Stakes)
 }
 
 /// Whether the action uses the connected wallet when `wallet` is left out.
-pub fn Action.accepts_wallet(a: Action) -> bool { a.is_tx() || a is .Positions | .Stocks }
+pub fn Action.accepts_wallet(a: Action) -> bool { a.is_tx() || a is .Positions | .Stocks | .Stakes }
 
 @derive(Copy, Eq)
 pub enum ParamKind { Address, Boolean, Choice, DecimalString, Integer, IntegerString, Number, Text, Token }
@@ -99,6 +101,7 @@ priv fn p_slippage() -> Param { p_num("slippage", .Number, "Slippage", "0.01", "
 priv fn p_deadline() -> Param { p_num("deadline_minutes", .Integer, "Deadline (min)", "30", "Transaction deadline in minutes (default 30)", .Advanced) }
 priv fn p_burn() -> Param { p_flag("burn", "Burn NFT", "Burn the emptied CL position NFT") }
 priv fn p_unwrap() -> Param { p_flag("unwrap_native", "Unwrap native", "Unwrap the wrapped native leg back to the native token") }
+priv fn p_stake() -> Param { Param { name: "stake", kind: .IntegerString, label: "Stake id", required: true, placeholder: "id", description: "Stake id (list yours with: aero stakes)" } }
 priv fn p_stock() -> Param {
     let symbols = [s.symbol.clone() for s in stock_catalog()]
     let list = std.text.join(symbols, ", ")
@@ -121,12 +124,13 @@ pub fn Action.spec(a: Action) -> ActionSpec {
         .Pools => ActionSpec { title: "Pools", description: "Browse liquidity pools, optionally filtered by tokens", params: [
             p_token("token0", "Token 0", "First pool token", false), p_token("token1", "Token 1", "Second pool token", false), p_pool_type(),
             Param { form_on: true, ..p_flag("full", "Full details", "Include tokens, reserves, TVL, and emissions") },
+            Param { name: "sort", kind: .Choice, label: "Sort", choices: ["tvl", "volume", "fees", "apr"], description: "Order of the pools (default tvl)" },
             p_num("limit", .Integer, "Limit", "20", "Return at most this many pools (1-100)", .Always)],
             examples: [Example { command: "aero pools --token0 ETH --token1 USDC --full --limit 5", description: "Top ETH/USDC pools with reserves and TVL" }] }
-        .EpochsLatest => ActionSpec { title: "Latest epochs", description: "Latest voting epoch (votes, emissions, fees, incentives) per pool", params: [p_pool_type()] }
-        .Epochs => ActionSpec { title: "Epoch history", description: "Voting epoch history for one pool", params: [
-            Param { name: "lp", kind: .Address, label: "Pool", required: true, picker: .Pool, placeholder: "0x address", description: "Pool address to inspect" }, p_pool_type(),
-            p_num("limit", .Integer, "Limit", "10", "Epochs to return (default 10)", .Always), p_num("offset", .Integer, "Offset", "0", "Skip this many epochs", .Always)] }
+        .Rewards => ActionSpec { title: "Rewards", description: "Pools that pay AERO now, the best paid first", params: [p_pool_type(), p_num("limit", .Integer, "Limit", "20", "Return at most this many pools (1-100)", .Always)] }
+        .History => ActionSpec { title: "Pool history", description: "Volume and fees of one pool, day by day", params: [
+            Param { name: "lp", kind: .Address, label: "Pool", required: true, picker: .Pool, placeholder: "0x address", description: "Pool address to inspect" },
+            p_num("limit", .Integer, "Days", "7", "Days to return (default 7, at most 90)", .Always)] }
         .Quote => ActionSpec { title: "Quote", description: "Quote a swap (best route, price impact) without building transactions", params: [
             p_token("from_token", "From token", "Token you pay with", true), p_token("to_token", "To token", "Token you receive", true),
             p_text("amount", "Amount", "0.1", "Amount to swap (raw units, or human units with --use-decimals)", true), p_use_decimals()],
@@ -146,7 +150,7 @@ pub fn Action.spec(a: Action) -> ActionSpec {
             p_num("tick_spacing", .Integer, "Tick spacing", "100", "Tick spacing for a new CL pool", .NewClPool),
             p_num("price_lower", .Number, "Price lower", "2200", "CL range lower bound as a price", .Cl), p_num("price_upper", .Number, "Price upper", "2800", "CL range upper bound as a price", .Cl),
             p_num("tick_lower", .Integer, "Tick lower", "", "CL range lower bound as a tick (instead of a price)", .Cl), p_num("tick_upper", .Integer, "Tick upper", "", "CL range upper bound as a tick (instead of a price)", .Cl),
-            p_num("initial_price", .Number, "Initial price", "", "Starting price for an uninitialized CL pool", .Cl), p_slippage(), p_deadline(), p_use_decimals()],
+            p_num("initial_price", .Number, "Initial price", "", "Starting price for an uninitialized CL pool", .Cl), p_flag("stake", "Earn AERO", "Stake the new position right away, so it earns AERO instead of fees"), p_slippage(), p_deadline(), p_use_decimals()],
             examples: [Example { command: "aero deposit --pool 0x... --amount0 100 --use-decimals", description: "Quote the matching amount1 and deposit into a basic pool" }] }
         .Withdraw => ActionSpec { title: "Withdraw", description: "Remove liquidity from a position (fully or a fraction)", params: [p_pool(), p_position(),
             Param { name: "fraction", kind: .DecimalString, label: "Fraction", placeholder: "0.5", description: "Fraction to withdraw (0.5 = half); empty withdraws everything" }, p_burn(),
@@ -156,15 +160,27 @@ pub fn Action.spec(a: Action) -> ActionSpec {
             p_text("amount", "Amount", "all", "LP amount to unstake (basic pools); empty unstakes everything", false)] }
         .ClaimEmissions => ActionSpec { title: "Claim emissions", description: "Claim gauge emissions earned by a staked position", params: [p_pool(), p_position()] }
         .ClaimFees => ActionSpec { title: "Claim fees", description: "Claim trading fees earned by an unstaked position", params: [p_pool(), p_position(), p_burn(), p_unwrap()] }
-        .CreateVenft => ActionSpec { title: "Lock veNFT", description: "Lock AERO/VELO into a veNFT for voting power", params: [
-            p_text("amount", "Amount", "100", "AERO/VELO to lock", true),
-            Param { required: true, ..p_num("lock_duration_seconds", .Integer, "Lock (seconds)", "31536000", "Lock duration in seconds, rounded down to whole weeks, max 4 years (1 year = 31536000)", .Always) }, p_use_decimals()],
-            examples: [Example { command: "aero create-venft --amount 100 --use-decimals --lock-duration-seconds 31536000", description: "Lock 100 AERO for one year" }] }
+        .Lock => ActionSpec { title: "Stake AERO", description: "Stake AERO as sAERO, to direct rewards and earn pool fees", params: [
+            p_text("amount", "Amount", "100", "AERO to stake", true),
+            p_num("weeks", .Integer, "Weeks", "52", "How many weeks to stake for, up to 208 (4 years)", .Always),
+            p_flag("permanent", "Permanent", "Never ends and keeps its full power"), p_use_decimals()],
+            examples: [Example { command: "aero lock --amount 100 --use-decimals --weeks 52", description: "Stake 100 AERO for a year" }] }
+        .Stakes => ActionSpec { title: "Stakes", description: "Staked AERO, where it points and what it earned", params: [
+            Param { name: "owner", kind: .Address, label: "Owner", placeholder: "0x address", description: "Show another address (defaults to the connected wallet)" }] }
+        .AddToStake => ActionSpec { title: "Add to a stake", description: "Add AERO to a stake", params: [p_stake(), p_text("amount", "Amount", "100", "AERO to add", true), p_use_decimals()] }
+        .ExtendStake => ActionSpec { title: "Extend a stake", description: "Make a stake end later, or never", params: [p_stake(),
+            p_num("weeks", .Integer, "Weeks", "208", "Weeks from now until it ends, up to 208", .Always), p_flag("permanent", "Permanent", "Never ends and keeps its full power")] }
+        .Unlock => ActionSpec { title: "Withdraw a stake", description: "Take the AERO out of a stake that has ended", params: [p_stake()] }
+        .Allocate => ActionSpec { title: "Direct rewards", description: "Point a stake at pools. It earns their fees", params: [p_stake(),
+            p_text("pools", "Pools", "0xPOOL=60,0xPOOL=40", "Pools and their shares in percent, adding up to 100", true)] }
+        .ClaimRewards => ActionSpec { title: "Claim a stake's fees", description: "Claim the fees a stake earned from its pools", params: [p_stake()] }
+        .Upgrade => ActionSpec { title: "Upgrade old AERO", description: "Turn AERO from before October 2026 into the current token, one for one", params: [
+            p_text("amount", "Amount", "100", "Old AERO to upgrade", true), p_use_decimals()] }
     }
 }
 
 pub fn chain_param() -> Param {
-    Param { required: true, ..p_num("chain", .Integer, "Chain", "8453", "Chain id (defaults to 8453, Base, home of Aerodrome)", .Always) }
+    Param { required: true, ..p_num("chain", .Integer, "Chain", "8453", "Chain id (defaults to 8453, Base, where AERO is staked)", .Always) }
 }
 pub fn wallet_param() -> Param {
     Param { name: "wallet", kind: .Address, label: "Wallet", placeholder: "0x address", description: "Wallet address (defaults to the connected wallet)" }
@@ -293,18 +309,19 @@ pub fn validate_request(action: Action, p: Params) fails { Error } {
         if p.entries.get_view(name) is .Some(v) { validate_param(known, v)? }
     }
     for x in params { if x.required && !p.has(x.name) { fail bad("$a requires ${x.name}") } }
-    if action is .CreateVenft {
-        let seconds = p.num("lock_duration_seconds") ?? 0.0
-        if seconds <= 0.0 || seconds > 9007199254740991.0 { fail bad("lock_duration_seconds must be a positive integer") }
+    if action is .Lock | .ExtendStake {
+        let weeks = p.num("weeks") ?? 0.0
+        let forever = p.flag("permanent", false)
+        if forever == (weeks > 0.0) { fail bad("give weeks, or permanent") }
+        if weeks < 0.0 || weeks > MAX_STAKE_WEEKS.to_f64() { fail bad("weeks must be between 1 and $MAX_STAKE_WEEKS") }
     }
     let chain = p.num("chain") ?? -1.0
-    if chain < 0.0 || !is_supported_chain(chain.to_u64()) { fail bad("chain must be one of 10, 130, 252, 1135, 1868, 5330, 8453, 34443, 42220, or 57073") }
+    if chain < 0.0 || !is_supported_chain(chain.to_u64()) { fail bad("chain must be one of 1, 10, 4663, 5042, 8453, 42161, or 57073") }
     if p.num("limit") is .Some(x) { if x < 1.0 || x > 100.0 { fail bad("limit must be between 1 and 100") } }
-    if p.num("offset") is .Some(x) { if x < 0.0 { fail bad("offset must not be negative") } }
     if p.num("slippage") is .Some(x) { if x < 0.0 || x >= 1.0 { fail bad("slippage must be at least 0 and less than 1 (0.01 = 1%)") } }
     if p.num("fraction") is .Some(x) { if x <= 0.0 || x > 1.0 { fail bad("fraction must be greater than 0 and at most 1") } }
     if p.num("deadline_minutes") is .Some(x) { if x <= 0.0 { fail bad("deadline_minutes must be positive") } }
-    if action is .Positions && !p.has("wallet") && !p.has("owner") { fail bad("positions requires wallet or owner") }
+    if action is .Positions | .Stakes && !p.has("wallet") && !p.has("owner") { fail bad("$a requires wallet or owner") }
     if action is .Withdraw | .Stake | .Unstake | .ClaimEmissions | .ClaimFees && !p.has("pool") && !p.has("position") { fail bad("$a requires pool or position") }
     if !(action is .StockBuy | .StockSell) {
         for name in ["amount", "amount0", "amount1"] {

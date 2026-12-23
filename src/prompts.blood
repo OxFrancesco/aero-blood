@@ -2,10 +2,8 @@ namespace aero
 
 // Questions for what a command line left out, and the short command that would have said it all.
 
-priv fn duration_words(seconds: u64) -> str {
-    for u in [(31_536_000u64, "y"), (2_592_000u64, "m"), (604_800u64, "w"), (86_400u64, "d")] { if seconds > 0 && seconds % u.0 == 0 { return "${seconds / u.0}${u.1}" } }
-    "${seconds}s"
-}
+/// Weeks as people type them: 52 is a year.
+priv fn duration_words(weeks: u64) -> str { if weeks > 0 && weeks % 52 == 0 { "${weeks / 52}y" } else { "${weeks}w" } }
 
 priv fn fraction_words(text: str) -> str { "${trim_zeros(fixed(js_number(text) * 100.0, 4))}%" }
 
@@ -14,7 +12,7 @@ pub fn short_command(c: Command, m: Matches) -> str {
     let words: Vec<str> = []
     let used: Vec<str> = ["json", "use-decimals", "pair-0", "pair-1", "side-amount", "side-token"]
     let human = m.flag("use-decimals")
-    let take = if human || !(c.short is .Trade | .Lock) { ["amount"] } else { [""] }
+    let take = if human || !(c.short is .Trade | .Lock | .AddStake | .Amount) { ["amount"] } else { [""] }
     let names: Vec<str> = match c.short {
         .None => []
         .Names(list) => [n.clone() for n in list]
@@ -24,13 +22,17 @@ pub fn short_command(c: Command, m: Matches) -> str {
         .Deposit => ["pool", "side-amount", "side-token"]
         .Withdraw => [if m.values.contains("position") { "position" } else { "pool" }, "fraction"]
         .Position => [if m.values.contains("position") { "position" } else { "pool" }]
-        .Lock => [take[0].clone(), "lock-duration-seconds"]
+        .Lock => [take[0].clone(), "weeks"]
+        .Extend => ["stake", "weeks"]
+        .AddStake => ["stake", take[0].clone()]
+        .Amount => [take[0].clone()]
+        .Allocate => ["stake", "pools"]
     }
     // A position number says which pool it's in.
     if c.short is .Withdraw | .Position { used.push("pool") }
     for n in names {
         used.push(n.clone())
-        if m.text(n) is .Some(v) { words.push(if n == "fraction" { fraction_words(v) } else if n == "lock-duration-seconds" { duration_words(js_number(v).to_u64()) } else { v.clone() }) }
+        if m.text(n) is .Some(v) { words.push(if n == "fraction" { fraction_words(v) } else if n == "weeks" { duration_words(js_number(v).to_u64()) } else if n == "pools" { v.replace(",", " ") } else { v.clone() }) }
     }
     for f in c.flags {
         if used.contains(f.name) { continue }
@@ -80,12 +82,13 @@ pub fn ask_missing(c: Command, mut m: Matches, names: [str]) needs { std.sys.Std
                 } else { m.values.insert("amount", ask_amount(if m.path[2] == "buy" { "How much USDC do you want to spend?" } else { "How many tokens do you want to sell?" })?) }
                 continue
             }
-            .Lock => {
-                if name == "amount" { refuse_raw(m)?; m.values.insert("amount", ask_amount("How much ${if (m.num("chain") ?? 8453.0) == 8453.0 { "AERO" } else { "VELO" }} do you want to lock?")?); m.values.insert("use-decimals", "true") }
+            .Lock | .AddStake | .Amount | .Extend if name == "amount" || name == "weeks" => {
+                if name == "amount" { refuse_raw(m)?; m.values.insert("amount", ask_amount(if c.short is .Amount { "How much old AERO do you want to upgrade?" } else { "How much AERO do you want to stake?" })?); m.values.insert("use-decimals", "true") }
                 else {
-                    let times: [(str, u64); 5] = [("1 week", 604_800u64), ("1 month", 2_592_000u64), ("6 months", 15_552_000u64), ("1 year", 31_536_000u64), ("4 years, the most votes", 126_144_000u64)]
+                    let times: [(str, u64); 5] = [("6 months", 26u64), ("1 year", 52u64), ("2 years", 104u64), ("4 years, the most power", 208u64), ("Permanent, never ends", 0u64)]
                     let titles = [t.0.clone() for t in times]
-                    m.values.insert("lock-duration-seconds", "${times[pick_from("For how long?", titles)?].1}")
+                    let chosen = times[pick_from("For how long?", titles)?].1
+                    if chosen == 0 { m.values.insert("permanent", "true") } else { m.values.insert("weeks", "$chosen") }
                 }
                 continue
             }
@@ -260,13 +263,7 @@ priv fn complete_deposit(mut c: Client, mut p: Params, mut m: Matches, mut ask: 
         let a = find_listed(mut c, first, "First token of the pool", mut ask)?
         let b = find_listed(mut c, second, "Second token of the pool", mut ask)?
         let names = "${terminal_text(a.symbol)}/${terminal_text(b.symbol)}"
-        let found: Option<Vec<Pool>> = waiting_for("Finding $names pools", { => try { few_pools(mut c, [a.address, b.address], .None)? } })?
-        let pools = found ?? []
-        if found.is_none() {
-            for x in waiting_for("Finding $names pools", { => try { c.get_pools()? } })?.view_of() {
-                if (x.token0.address == a.address && x.token1.address == b.address) || (x.token0.address == b.address && x.token1.address == a.address) { pools.push(x.clone()) }
-            }
-        }
+        let pools = waiting_for("Finding $names pools", { => try { c.get_pools_of([a.address, b.address], .None)? } })?
         if pools.is_empty() { fail bad("There is no $names pool yet. To create one, see: aero deposit --help") }
         pools.sort_by { x, y => descending(x.tvl, y.tvl) }
         let titles: Vec<str> = []
@@ -280,7 +277,7 @@ priv fn complete_deposit(mut c: Client, mut p: Params, mut m: Matches, mut ask: 
     if given { return }
     refuse_raw(m)?
     let address = Address.parse(p.text("pool") ?? "")?
-    let .Some(pool) = waiting_for("Reading the pool", { => aim_request(mut c, p); try { c.get_pool_by_address(address)? } })? else { fail bad("There is no pool at ${address.text()} on ${chain_title(c.settings.chain_id)}. Find one with: aero pools ETH USDC") }
+    let .Some(pool) = waiting_for("Reading the pool", { => try { c.get_pool_by_address(address)? } })? else { fail bad("There is no pool at ${address.text()} on ${chain_title(c.settings.chain_id)}. Find one with: aero pools ETH USDC") }
     let s0 = terminal_text(pool.token0.symbol)
     let s1 = terminal_text(pool.token1.symbol)
     if m.text("side-amount").is_none() {
@@ -338,7 +335,7 @@ priv fn explain_raw(mut c: Client, action: Action, p: Params, c_name: str) needs
         return
     }
     for name in ["amount", "amount0", "amount1"] {
-        if !(action is .CreateVenft | .Deposit) { break }
+        if !(action is .Lock | .Deposit) { break }
         let .Some(text) = p.text(name) else { continue }
         if text.contains(".") { fail bad("--$name $text counts the token's smallest units, so it has to be a whole number. For whole tokens add --use-decimals.") }
         if std.sys.Stdio.is_tty(2) { say_err("--$name $text counts the token's smallest units. For whole tokens add --use-decimals.") }

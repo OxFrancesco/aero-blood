@@ -79,37 +79,6 @@ pub fn sqrt_ratio_from_price(price: f64, decimals0: u64, decimals1: u64) -> uint
     f64_to_u256(ratio)
 }
 
-/// Packs a route for the quoter, or for the router when `for_swap` is set. Basic pools use a
-/// stable flag in router paths and a filler tick spacing in quoter paths.
-pub fn pack_path(path: [Hop], for_swap: bool, new_factory: Address, old_factory: Address) -> Vec<u8> fails { Error } {
-    if path.is_empty() { fail bad("route path cannot be empty") }
-    let basic = false
-    for h in path { if h.pool.is_basic() { basic = true } }
-    let flags = for_swap && basic
-    let out = std.bytes.Bytes.new()
-    let first = path[0].token_in()
-    out.push_bytes(first.b)
-    for h in path {
-        let kind = h.pool.kind
-        let filler = if kind == 0 { QUOTER_STABLE_POOL_FILLER } else if kind == -1 { QUOTER_VOLATILE_POOL_FILLER } else { kind }
-        if kind > 0 && !h.pool.factory.is_zero() {
-            if h.pool.factory == new_factory { filler = filler | NEW_SLIPSTREAM_FACTORY_BITMASK }
-            else if h.pool.factory == old_factory { filler = filler | OLD_SLIPSTREAM_FACTORY_BITMASK }
-        }
-        if flags {
-            out.push_byte(if filler == QUOTER_STABLE_POOL_FILLER { 1 } else { 0 })
-        } else {
-            let word = filler.to_u64()
-            out.push_byte((word >> 16).to_u8())
-            out.push_byte((word >> 8).to_u8())
-            out.push_byte(word.to_u8())
-        }
-        let next = h.token_out()
-        out.push_bytes(next.b)
-    }
-    std.bytes.Bytes.into_vec(move out)
-}
-
 @derive(Copy)
 priv struct Step { pool: u64, reversed: bool }
 
@@ -169,14 +138,13 @@ pub fn find_all_paths(pools: [SwapPool], start: Address, end: Address, cutoff: u
     out
 }
 
-/// Pools whose tokens are both route ends or vetted connectors.
-pub fn filter_pools_for_swap(s: ChainSettings, pools: [SwapPool], from: Token, to: Token) -> Vec<SwapPool> {
-    let allowed: Set<Address> = Set.new()
-    for a in s.connector_tokens { allowed.insert(a) }
-    allowed.insert(from.address)
-    allowed.insert(to.address)
+/// Pools whose tokens are both route ends or connectors.
+pub fn filter_pools_for_swap(through: Set<Address>, pools: [SwapPool], from: Token, to: Token) -> Vec<SwapPool> {
     let out: Vec<SwapPool> = []
-    for p in pools { if allowed.contains(p.token0) && allowed.contains(p.token1) { out.push(p.clone()) } }
+    let ends: Set<Address> = through.clone()
+    ends.insert(from.address)
+    ends.insert(to.address)
+    for p in pools { if ends.contains(p.token0) && ends.contains(p.token1) { out.push(p.clone()) } }
     out
 }
 
@@ -186,24 +154,30 @@ priv fn path_limit(s: ChainSettings) -> u64 fails { Error } {
     limit
 }
 
-/// Candidate routes through vetted connectors only: an unvetted token in the middle can quote well
+/// Candidate routes through connector tokens only: an unvetted token in the middle can quote well
 /// and then fail to transfer.
-pub fn get_paths_for_quote(s: ChainSettings, from: Token, to: Token, pools: [SwapPool]) -> Vec<Vec<Hop>> fails { Error } {
-    let eligible: Vec<SwapPool> = []
-    for p in filter_pools_for_swap(s, pools, from, to) {
-        let blocked = false
-        for a in [p.token0, p.token1] {
-            if a != from.address && a != to.address && s.excluded_tokens.contains(a) { blocked = true }
-        }
-        if !blocked { eligible.push(p.clone()) }
-    }
-    find_all_paths(eligible, from.address, to.address, 3, path_limit(s)?)?
+pub fn get_paths_for_quote(s: ChainSettings, through: Set<Address>, from: Token, to: Token, pools: [SwapPool]) -> Vec<Vec<Hop>> fails { Error } {
+    find_all_paths(filter_pools_for_swap(through, pools, from, to), from.address, to.address, 3, path_limit(s)?)?
 }
 
-priv fn quote_calldata(encoded: [u8], amount: uint.U256) -> Vec<u8> {
-    let path = Vec.with_capacity<u8>(encoded.len())
-    for b in encoded { path.push(b) }
-    calldata("quoteExactInput(bytes,uint256)", [.Bytes(move path), .U(amount)])
+/// Square-root prices at the ends of a pool's range. A quote that reaches one ran out of liquidity
+/// and sold only part of the input, which the quoter doesn't say.
+const LOWEST_SQRT: u64 = 4_295_128_740
+const HIGHEST_SQRT: str = "1461446703485210103287273052203988822378723970341"
+
+priv fn quote_calldata(path: [Hop], amount: uint.U256) -> Vec<u8> {
+    let pools: Vec<Address> = [h.pool.lp for h in path]
+    calldata("quoteExactInput(address[],address,uint256)", [addresses(pools), .A(path[0].token_in()), .U(amount)])
+}
+
+/// The output in a quoter's answer, or `None` when the route can't sell the whole input.
+priv fn quoted(answer: [u8]) -> Option<uint.U256> {
+    let found: Option<uint.U256> = try {
+        let highest = big_to_u256(js_bigint(HIGHEST_SQRT)?)?
+        for at in array_at(answer, offset_at(answer, 0, 32)?, 32)? { let x = word_at(answer, at)?; if x == u(LOWEST_SQRT) || x == highest { return .None } }
+        word_at(answer, 0)?
+    }
+    found
 }
 
 /// Ranges of `which` whose calldata fits in `limit` bytes and `most` calls.
@@ -246,7 +220,7 @@ priv fn quote_grouped(c: Client, calls: [Vec<u8>], which: [u64], most: u64, limi
             let answer = bytes_at(data, offset_at(data, at, at + 32)?)?
             if !(bool_at(data, at)?) { if answer.is_empty() { silent += 1 } else { silent = 0 }; continue }
             silent = 0
-            if (try word_at(answer, 0)).ok() is .Some(amount_out) { outputs[which[i]] = .Some(amount_out) } else { missing.push(which[i]) }
+            if answer.len() < 32 { missing.push(which[i]) } else { outputs[which[i]] = quoted(answer) }
         }
         // A call that uses up the group's gas makes every later one fail silently. A silent end of a
         // large group is therefore asked again in small groups.
@@ -265,7 +239,7 @@ priv fn quote_paths(c: Client, paths: [Vec<Hop>], amount: uint.U256) -> Vec<Opti
     for i in 0..paths.len {
         outputs.push(.None)
         which.push(i)
-        calls.push(quote_calldata(pack_path(paths[i], false, c.settings.slipstream_factory, c.settings.old_slipstream_factory)?, amount))
+        calls.push(quote_calldata(paths[i], amount))
     }
     if paths.is_empty() { return outputs }
     let most = std.num.max(1, c.settings.quote_batch_size.to_u64())
@@ -279,7 +253,7 @@ priv fn quote_paths(c: Client, paths: [Vec<Hop>], amount: uint.U256) -> Vec<Opti
         let answers = read_batch(c.policy, c.settings.rpc_url, ["quoteExactInput.direct"], singles, parallel, mut deadline, true)?
         for k in 0..left.len() {
             let data: Vec<u8> = match answers[k] { .Value(reply) => reply.data() ?? [], .Refused { .. } => [] }
-            if (try word_at(data, 0)).ok() is .Some(amount_out) { outputs[left[k]] = .Some(amount_out) }
+            if data.len() >= 32 { outputs[left[k]] = quoted(data) }
         }
     }
     outputs
@@ -294,8 +268,8 @@ pub fn Client.get_quote(mut c: Client, from: Token, to: Token, amount: uint.U256
 pub fn Client.get_quote_below(mut c: Client, from: Token, to: Token, amount: uint.U256, ceiling: Option<f64>) -> Option<Quote> needs { Rpc, std.sys.Clock } fails { Error } {
     if from.chain_id != c.settings.chain_id || to.chain_id != c.settings.chain_id { fail bad("Quote tokens must belong to the client chain") }
     if amount.is_zero() { fail bad("Swap amount must be positive") }
-    load_swap_pools(mut c)?
-    let paths: Vec<Vec<Hop>> = if c.swap_pools is .Some(pools) { get_paths_for_quote(c.settings, from, to, pools)? } else { [] }
+    let through = connectors(mut c)?
+    let paths: Vec<Vec<Hop>> = if c.swap_pools is .Some(pools) { get_paths_for_quote(c.settings, through, from, to, pools)? } else { [] }
     let outputs = quote_paths(c, paths, amount)?
     let oracle_ceiling: Option<f64> = .None
     if from.listed && to.listed {
@@ -319,8 +293,8 @@ pub fn Client.get_quote_below(mut c: Client, from: Token, to: Token, amount: uin
         if best is .Some(b) { if out.gt(b) { best = .Some(out) } } else { best = .Some(out) }
     }
     let .Some(top) = best else { return .None }
-    let floor = apply_slippage(top, c.settings.swap_slippage)?
-    // Among routes within the slippage tolerance of the best, take the shortest.
+    let floor = apply_slippage(top, 0.0001)?
+    // The best output wins. A shorter route costs less gas, so it wins a difference under 0.01%.
     let chosen: Option<u64> = .None
     for i in valid {
         let out = outputs[i] ?? U256_ZERO

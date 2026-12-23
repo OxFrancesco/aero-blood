@@ -1,10 +1,4 @@
-// Portions derived from the Python Sugar SDK, Copyright 2025 Velodrome Finance.
-// Modified by Francesco Oddo and BeeGreat contributors: TypeScript port, Blood port and subsequent changes.
-// Upstream portions are licensed under Apache-2.0. See ../LICENSE.Apache-2.0 and ../NOTICE.
 namespace aero
-
-const PERMIT2_APPROVAL_MINUTES: f64 = 30.0
-const PERMIT2_BUFFER_MINUTES: f64 = 10.0
 
 pub fn Client.tx(c: Client, to: Address, move data: Vec<u8>, value: uint.U256) -> Tx fails { Error } {
     Tx { from: c.signer()?, to, data, value }
@@ -18,22 +12,8 @@ priv fn approve_tx(c: Client, token: Address, spender: Address, amount: uint.U25
     call_tx(c, token, "approve(address,uint256)", [.A(spender), .U(amount)])?
 }
 
-pub fn Client.get_bridge_fee(c: Client, domain: u64) -> uint.U256 needs { Rpc, std.sys.Clock } fails { Error } {
-    c.read_word("quoteGasPayment", c.settings.bridge, "quoteGasPayment(uint32)", [n(domain)])?
-}
-
-pub fn Client.get_xchain_fee(c: Client, domain: u64) -> uint.U256 needs { Rpc, std.sys.Clock } fails { Error } {
-    c.read_word("quoteGasForCommitReveal", c.settings.interchain_router, "quoteGasForCommitReveal(uint32,uint256)", [n(domain), n(XCHAIN_GAS_LIMIT_UPPERBOUND)])?
-}
-
-pub fn Client.get_remote_interchain_account(c: Client, domain: u64) -> Address needs { Rpc, std.sys.Clock } fails { Error } {
-    c.read_address("getRemoteInterchainAccount", c.settings.interchain_router, "getRemoteInterchainAccount(uint32,address,bytes32)",
-        [n(domain), .A(c.settings.swapper), .W(c.signer()?.word())])?
-}
-
-pub fn Client.get_ica_hook(c: Client) -> Address needs { Rpc, std.sys.Clock } fails { Error } {
-    c.read_address("hook", c.settings.interchain_router, "hook()", [])?
-}
+/// Whether a transaction only allows a contract to use a token or a position.
+pub fn Tx.is_approval(t: Tx) -> bool { t.data.len() >= 4 && t.data[0] == 0x09 && t.data[1] == 0x5e && t.data[2] == 0xa7 && t.data[3] == 0xb3 }
 
 priv fn allowance(c: Client, token: Address, spender: Address) -> uint.U256 needs { Rpc, std.sys.Clock } fails { Error } {
     c.read_word("allowance", token, "allowance(address,address)", [.A(c.signer()?), .A(spender)])?
@@ -60,82 +40,27 @@ pub fn Client.revoke_token_allowance(c: Client, token: Token, spender: Address) 
     [approve_tx(c, token.address, spender, U256_ZERO)?]
 }
 
-/// The router's Permit2 contract. It never changes, so it's read once.
-pub fn Client.get_permit2(mut c: Client) -> Address needs { Rpc, std.sys.Clock } fails { Error } {
-    if c.permit2 is .Some(known) { return known }
-    let a = c.read_address("PERMIT2", c.settings.swapper, "PERMIT2()", [])?
-    c.permit2 = .Some(a)
-    a
-}
+// Swaps
 
-priv struct Allowances { permit2: Address, token: uint.U256, amount: uint.U256, expires: uint.U256 }
-
-priv fn read_allowances(mut c: Client, token: Address) -> Allowances needs { Rpc, std.sys.Clock } fails { Error } {
-    let permit2 = c.get_permit2()?
-    let owner = c.signer()?
-    let results = c.read_all([
-        read_of("allowance", token, "allowance(address,address)", [.A(owner), .A(permit2)]),
-        read_of("allowance", permit2, "allowance(address,address,address)", [.A(owner), .A(token), .A(c.settings.swapper)]),
-    ])?
-    Allowances { permit2, token: word_at(results[0], 0)?, amount: word_at(results[1], 0)?, expires: word_at(results[1], 32)? }
-}
-
-priv fn permit2_approve(c: Client, permit2: Address, token: Address, amount: uint.U256, expires: u64) -> Tx fails { Error } {
-    call_tx(c, permit2, "approve(address,address,uint160,uint48)", [.A(token), .A(c.settings.swapper), .U(amount), n(expires)])?
-}
-
-pub fn Client.revoke_permit2_allowance(mut c: Client, token: Token) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
-    if token.native { return [] }
-    let a = read_allowances(mut c, token.address)?
-    let out: Vec<Tx> = []
-    if !a.token.is_zero() { out.push(approve_tx(c, token.address, a.permit2, U256_ZERO)?) }
-    // Permit2 keeps an expiry after its amount is cleared, so only the amount matters.
-    if !a.amount.is_zero() { out.push(permit2_approve(c, a.permit2, token.address, U256_ZERO, 0)?) }
-    out
-}
-
-/// The approvals a swap of `amount` needs: the token for Permit2, then Permit2 for the router.
-priv fn permit2_approvals(mut c: Client, token: Address, amount: uint.U256, mut out: Vec<Tx>) needs { Rpc, std.sys.Clock } fails { Error } {
-    if amount.gt(max_uint(160)) { fail bad("Permit2 swap amount exceeds uint160") }
-    let a = read_allowances(mut c, token)?
-    if a.token.lt(amount) { out.push(approve_tx(c, token, a.permit2, amount)?) }
-    let fresh = a.expires.gt(u(future_timestamp(PERMIT2_BUFFER_MINUTES)?))
-    if a.amount.lt(amount) || !fresh {
-        out.push(permit2_approve(c, a.permit2, token, amount, future_timestamp(PERMIT2_APPROVAL_MINUTES)?)?)
-    }
-}
-
-/// Bridges `amount` of the bridge token to another chain's `domain`.
-pub fn Client.bridge(c: Client, token: Token, amount: uint.U256, domain: u64) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
-    let out: Vec<Tx> = []
-    approve_if_needed(c, token.address, c.settings.bridge, amount, mut out)?
-    let fee = c.get_bridge_fee(domain)?
-    let data = calldata("transferRemote(uint32,bytes32,uint256)", [n(domain), .W(c.signer()?.word()), .U(amount)])
-    out.push(c.tx(c.settings.bridge, move data, fee)?)
-    out
-}
+/// Minutes a swap stays valid once built.
+const SWAP_MINUTES: f64 = 20.0
 
 pub fn Client.swap(mut c: Client, from: Token, to: Token, amount: uint.U256, slippage: Option<f64>) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
     let .Some(quote) = c.get_quote(from, to, amount)? else { fail bad("No quotes found") }
     c.swap_from_quote(quote, slippage ?? c.settings.swap_slippage)?
 }
 
-priv fn plan_of(c: Client, quote: Quote, slippage: f64) -> RoutePlan fails { Error } {
-    setup_planner(quote, slippage, c.signer()?, c.settings.swapper, c.settings.slipstream_factory, c.settings.old_slipstream_factory)?
-}
-
-/// The approvals and the swap for a quote.
-pub fn Client.swap_from_quote(mut c: Client, quote: Quote, slippage: f64) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
-    let plan = plan_of(c, quote, slippage)?
-    let main = c.tx(c.settings.swapper, plan.execute(), if quote.from_token.native { quote.amount_in } else { U256_ZERO })?
+/// The approval and the swap for a quote.
+pub fn Client.swap_from_quote(c: Client, quote: Quote, slippage: f64) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    let plan = setup_planner(quote, slippage, c.signer()?, c.settings.router)?
     let out: Vec<Tx> = []
-    if !quote.from_token.native { permit2_approvals(mut c, quote.from_token.address, quote.amount_in, mut out)? }
-    out.push(move main)
+    if !quote.from_token.native { approve_if_needed(c, quote.from_token.address, c.settings.router, quote.amount_in, mut out)? }
+    out.push(c.tx(c.settings.router, plan.execute(future_timestamp(SWAP_MINUTES)?), if quote.from_token.native { quote.amount_in } else { U256_ZERO })?)
     out
 }
 
 /// One transaction that makes every swap or none, after approvals for the total of each input.
-pub fn Client.swap_basket_from_quotes(mut c: Client, quotes: [Quote], slippage: f64) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+pub fn Client.swap_basket_from_quotes(c: Client, quotes: [Quote], slippage: f64) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
     if quotes.is_empty() { return [] }
     if !slippage.is_finite() || slippage < 0.0 || slippage >= 1.0 { fail bad("Invalid basket slippage") }
     let totals: Map<Address, uint.U256> = Map.new()
@@ -145,39 +70,38 @@ pub fn Client.swap_basket_from_quotes(mut c: Client, quotes: [Quote], slippage: 
         let key = q.from_token.address
         let before = totals.lookup(key) ?? U256_ZERO
         totals.insert(key, before.checked_add(q.amount_in) ?? uint.U256.MAX)
-        plan.append(plan_of(c, q, slippage)?)
+        plan.append(setup_planner(q, slippage, c.signer()?, c.settings.router)?)
     }
     let out: Vec<Tx> = []
-    for token in totals.keys() { permit2_approvals(mut c, token, totals.lookup(token) ?? U256_ZERO, mut out)? }
-    out.push(c.tx(c.settings.swapper, plan.execute(), U256_ZERO)?)
+    for token in totals.keys() { approve_if_needed(c, token, c.settings.router, totals.lookup(token) ?? U256_ZERO, mut out)? }
+    out.push(c.tx(c.settings.router, plan.execute(future_timestamp(SWAP_MINUTES)?), U256_ZERO)?)
     out
 }
 
 // Liquidity
 
 /// Describes a new pool. Give a tick spacing, or whether a basic pool is stable.
-pub fn Client.pool_spec(c: Client, token0: Token, token1: Token, tick_spacing: Option<i64>, stable: Option<bool>) -> Pool needs { Rpc, std.sys.Clock } fails { Error } {
+pub fn Client.pool_spec(c: Client, token0: Token, token1: Token, tick_spacing: Option<i64>, stable: Option<bool>) -> Pool fails { Error } {
     if tick_spacing.is_some() == stable.is_some() { fail bad("supply exactly one of tickSpacing / stable") }
     if stable is .Some(s) {
-        let factory = c.read_address("defaultFactory", c.settings.router, "defaultFactory()", [])?
-        return create_pool_spec(c.settings, token0, token1, .Basic { stable: s, factory })?
+        return create_pool_spec(c.settings, token0, token1, .Basic { stable: s, factory: if s { c.settings.stable_factory } else { c.settings.volatile_factory } })?
     }
     create_pool_spec(c.settings, token0, token1, .Cl(tick_spacing ?? 0))?
 }
 
+/// Large enough to never limit a one-sided quote, small enough not to overflow the quoter.
+priv fn plenty() -> uint.U256 { max_uint(120) }
+
 /// Quotes the other side of a deposit into a basic pool.
 pub fn Client.quote_basic_deposit(c: Client, pool: Pool, amount0: Option<uint.U256>, amount1: Option<uint.U256>) -> DepositQuote needs { Rpc, std.sys.Clock } fails { Error } {
     if pool.is_cl() { fail bad("quoteBasicDeposit requires a basic pool") }
-    if pool.lp.is_zero() {
+    if pool.lp.is_zero() || pool.total_supply.is_zero() {
         let .Some(a0) = amount0 else { fail bad("new basic pool requires both amounts") }
         let .Some(a1) = amount1 else { fail bad("new basic pool requires both amounts") }
         return DepositQuote { pool: pool.clone(), amount0: a0, amount1: a1 }
     }
     if amount0.is_some() == amount1.is_some() { fail bad("supply exactly one amount") }
-    let most = max_uint(128)
-    let data = c.read("quoteAddLiquidity", c.settings.router, "quoteAddLiquidity(address,address,bool,address,uint256,uint256)", [
-        .A(pool.token0.address), .A(pool.token1.address), .B(pool.is_stable()), .A(pool.factory), .U(amount0 ?? most), .U(amount1 ?? most),
-    ])?
+    let data = c.read("quoteAddLiquidity", c.settings.quoter, "quoteAddLiquidityV2(address,uint256,uint256)", [.A(pool.lp), .U(amount0 ?? plenty()), .U(amount1 ?? plenty())])?
     DepositQuote { pool: pool.clone(), amount0: word_at(data, 0)?, amount1: word_at(data, 32)? }
 }
 
@@ -213,64 +137,87 @@ pub fn Client.quote_concentrated_deposit(c: Client, pool: Pool, o: ClDeposit) ->
         lower = nearest_tick(price_to_tick(a, d0, d1)?, pool.kind)?
         upper = nearest_tick(price_to_tick(b, d0, d1)?, pool.kind)?
     }
-    let ratio = pool.sqrt_ratio
     let sqrt_price = U256_ZERO
-    if ratio.is_zero() {
-        let .Some(price) = o.initial_price else { fail bad("uninitialized pool requires initialPrice") }
-        ratio = sqrt_ratio_from_price(price, d0, d1)?
-        sqrt_price = ratio
-    } else if o.initial_price.is_some() {
-        fail bad("initialPrice only applies to uninitialized pools")
-    }
     let a0 = o.amount0 ?? U256_ZERO
     let a1 = o.amount1 ?? U256_ZERO
-    if o.amount0.is_some() {
-        a1 = c.read_word("estimateAmount1", c.settings.slipstream, "estimateAmount1(uint256,address,uint160,int24,int24)", [.U(a0), .A(pool.lp), .U(ratio), int(lower), int(upper)])?
+    if pool.sqrt_ratio.is_zero() {
+        let .Some(price) = o.initial_price else { fail bad("uninitialized pool requires initialPrice") }
+        sqrt_price = sqrt_ratio_from_price(price, d0, d1)?
+        let other = other_amount(sqrt_price, lower, upper, o.amount0, o.amount1)?
+        if o.amount0.is_some() { a1 = other } else { a0 = other }
     } else {
-        a0 = c.read_word("estimateAmount0", c.settings.slipstream, "estimateAmount0(uint256,address,uint160,int24,int24)", [.U(a1), .A(pool.lp), .U(ratio), int(lower), int(upper)])?
+        if o.initial_price.is_some() { fail bad("initialPrice only applies to uninitialized pools") }
+        let data = c.read("quoteAddClLiquidity", c.settings.quoter, "quoteAddClLiquidityV3(address,int24,int24,uint256,uint256)",
+            [.A(pool.lp), int(lower), int(upper), .U(o.amount0 ?? plenty()), .U(o.amount1 ?? plenty())])?
+        // The typed side stays as typed; the pool takes at most that.
+        if o.amount0.is_some() { a1 = word_at(data, 32)? } else { a0 = word_at(data, 0)? }
     }
     let quote = DepositQuote { pool: pool.clone(), amount0: a0, amount1: a1, tick_lower: .Some(lower), tick_upper: .Some(upper), sqrt_price }
     validate_deposit_quote(quote)?
     quote
 }
 
+/// The other side of a first deposit, where no pool can be asked yet. Rounded up, because the pool
+/// takes the smaller of the two sides.
+priv fn other_amount(sqrt_price: uint.U256, lower: i64, upper: i64, amount0: Option<uint.U256>, amount1: Option<uint.U256>) -> uint.U256 fails { Error } {
+    let here = u256_to_f64(sqrt_price) / Q96
+    let low = std.f64.pow(1.0001, lower.to_f64() / 2.0)
+    let high = std.f64.pow(1.0001, upper.to_f64() / 2.0)
+    if amount0 is .Some(a) {
+        if here >= high { fail bad("this range takes only the second token") }
+        if here <= low { return U256_ZERO }
+        let liquidity = u256_to_f64(a) / (1.0 / here - 1.0 / high)
+        return f64_to_u256(std.f64.ceil(liquidity * (here - low)))
+    }
+    if here <= low { fail bad("this range takes only the first token") }
+    if here >= high { return U256_ZERO }
+    let liquidity = u256_to_f64(amount1 ?? U256_ZERO) / (here - low)
+    f64_to_u256(std.f64.ceil(liquidity * (1.0 / here - 1.0 / high)))
+}
+
 priv fn is_native_leg(c: Client, t: Token) -> bool { t.native && t.address == c.settings.wrapped_native }
 
-/// The approvals and the deposit for a quote. A native leg is sent as value.
-pub fn Client.deposit(c: Client, quote: DepositQuote, deadline_minutes: f64, slippage: f64) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+/// The approvals and the deposit for a quote. A native leg is sent as value. With `stake` the
+/// position goes straight into the pool's gauge and earns AERO instead of fees.
+pub fn Client.deposit(c: Client, quote: DepositQuote, deadline_minutes: f64, slippage: f64, stake: bool) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
     validate_deposit_quote(quote)?
     let pool: view Pool = quote.pool
+    if stake && !pool.gauge_alive { fail bad("${pool.symbol} pays no AERO, so there is nothing to stake for") }
     let a0 = quote.amount0
     let a1 = quote.amount1
-    let target = if pool.is_cl() { pool.nfpm } else { c.settings.router }
-    if target.is_zero() { fail bad("pool ${pool.symbol} has no transaction target") }
     let native0 = is_native_leg(c, pool.token0)
     let native1 = is_native_leg(c, pool.token1)
+    let router = c.settings.router
     let out: Vec<Tx> = []
-    if !native0 { approve_if_needed(c, pool.token0.address, target, a0, mut out)? }
-    if !native1 { approve_if_needed(c, pool.token1.address, target, a1, mut out)? }
+    if !native0 && !a0.is_zero() { approve_if_needed(c, pool.token0.address, router, a0, mut out)? }
+    if !native1 && !a1.is_zero() { approve_if_needed(c, pool.token1.address, router, a1, mut out)? }
     let deadline = future_timestamp(deadline_minutes)?
     let min0 = apply_slippage(a0, slippage)?
     let min1 = apply_slippage(a1, slippage)?
     let me = c.signer()?
+    let recipient = if stake { router } else { me }
     let value = if native0 { a0 } else if native1 { a1 } else { U256_ZERO }
-    let data: Vec<u8> = if pool.is_cl() {
-        let mint = calldata("mint((address,address,int24,int24,int24,uint256,uint256,uint256,uint256,address,uint256,uint160))", [.Tuple([
-            .A(pool.token0.address), .A(pool.token1.address), int(pool.kind), int(quote.tick_lower ?? 0), int(quote.tick_upper ?? 0),
-            .U(a0), .U(a1), .U(min0), .U(min1), .A(me), n(deadline), .U(quote.sqrt_price),
+    let plan = RoutePlan {}
+    if !value.is_zero() { plan.add(CMD_WRAP_ETH, [exactly(value)]) }
+    // A side the range doesn't use has nothing to pull.
+    if pool.is_cl() {
+        plan.add(CMD_MINT_CL_POSITION, [.Tuple([
+            .A(c.settings.cl_factory), .A(pool.token0.address), .A(pool.token1.address), int(pool.kind), int(quote.tick_lower ?? 0), int(quote.tick_upper ?? 0),
+            exactly(a0), exactly(a1), .B(!native0 && !a0.is_zero()), .B(!native1 && !a1.is_zero()), .U(min0), .U(min1), .A(recipient), .U(quote.sqrt_price), n(deadline),
         ])])
-        if native0 || native1 { calldata("multicall(bytes[])", [.Array([.Bytes(move mint), .Bytes(calldata("refundETH()", []))])]) } else { mint }
-    } else if native0 || native1 {
-        calldata("addLiquidityETH(address,bool,uint256,uint256,uint256,address,uint256)", [
-            .A(if native0 { pool.token1.address } else { pool.token0.address }), .B(pool.is_stable()),
-            .U(if native0 { a1 } else { a0 }), .U(if native0 { min1 } else { min0 }), .U(if native0 { min0 } else { min1 }), .A(me), n(deadline),
-        ])
     } else {
-        calldata("addLiquidity(address,address,bool,uint256,uint256,uint256,uint256,address,uint256)", [
-            .A(pool.token0.address), .A(pool.token1.address), .B(pool.is_stable()), .U(a0), .U(a1), .U(min0), .U(min1), .A(me), n(deadline),
-        ])
+        plan.add(CMD_ADD_LIQUIDITY, [.Tuple([
+            .A(pool.factory), .A(pool.token0.address), .A(pool.token1.address), .B(pool.lp.is_zero()), exactly(a0), exactly(a1), .B(!native0), .B(!native1),
+            .U(min0), .U(min1), .A(recipient), n(0),
+        ])])
     }
-    out.push(c.tx(target, move data, value)?)
+    if stake {
+        // Position 0 is the one this batch just made.
+        plan.add(CMD_STAKE_GAUGE, [.A(pool.gauge), .Bytes(if pool.is_cl() { encode([n(0)]) } else { encode([all_of_it(), .B(false)]) })])
+    }
+    // Leftover wrapped currency goes back as native.
+    if !value.is_zero() { plan.add(CMD_UNWRAP_WETH, [.A(me), all_of_it()]) }
+    out.push(c.tx(router, plan.execute(deadline), value)?)
     out
 }
 
@@ -305,20 +252,14 @@ pub fn Client.withdraw(c: Client, w: Withdrawal, deadline_minutes: f64, slippage
     let out: Vec<Tx> = []
     if !pool.is_cl() {
         let me = c.signer()?
+        let has_native = pool.token0.address == c.settings.wrapped_native || pool.token1.address == c.settings.wrapped_native
+        if unwrap && !has_native { fail bad("unwrapNative: pool has no native leg") }
         approve_if_needed(c, pool.lp, c.settings.router, w.liquidity, mut out)?
-        let native0 = unwrap && pool.token0.address == c.settings.wrapped_native
-        let native1 = unwrap && pool.token1.address == c.settings.wrapped_native
-        let data = if native0 || native1 {
-            calldata("removeLiquidityETH(address,bool,uint256,uint256,uint256,address,uint256)", [
-                .A(if native0 { pool.token1.address } else { pool.token0.address }), .B(pool.is_stable()), .U(w.liquidity),
-                .U(if native0 { min1 } else { min0 }), .U(if native0 { min0 } else { min1 }), .A(me), n(deadline),
-            ])
-        } else {
-            calldata("removeLiquidity(address,address,bool,uint256,uint256,uint256,address,uint256)", [
-                .A(pool.token0.address), .A(pool.token1.address), .B(pool.is_stable()), .U(w.liquidity), .U(min0), .U(min1), .A(me), n(deadline),
-            ])
-        }
-        out.push(c.tx(c.settings.router, move data, U256_ZERO)?)
+        let plan = RoutePlan {}
+        // The router hands back what's left at the end, so the other token needs no command.
+        plan.add(CMD_REMOVE_LIQUIDITY, [.Tuple([.A(pool.lp), exactly(w.liquidity), .B(true), .U(min0), .U(min1), .A(if unwrap { c.settings.router } else { me })])])
+        if unwrap { plan.add(CMD_UNWRAP_WETH, [.A(me), all_of_it()]) }
+        out.push(c.tx(c.settings.router, plan.execute(deadline), U256_ZERO)?)
         return out
     }
     require_nfpm(pool)?
@@ -336,7 +277,6 @@ pub fn Client.withdraw(c: Client, w: Withdrawal, deadline_minutes: f64, slippage
 }
 
 priv fn assert_gauge(p: Position) fails { Error } {
-    if p.is_alm() { fail bad("ALM-managed position; not supported") }
     if p.pool.gauge.is_zero() { fail bad("pool ${p.pool.symbol} has no gauge") }
 }
 
@@ -372,19 +312,37 @@ pub fn Client.unstake(c: Client, p: Position, amount: Option<uint.U256>) -> Vec<
     [call_tx(c, p.pool.gauge, "withdraw(uint256)", [.U(value)])?]
 }
 
+/// Claims the AERO a staked position earned.
 pub fn Client.claim_emissions(c: Client, p: Position) -> Vec<Tx> fails { Error } {
     assert_gauge(p)?
-    if p.pool.is_cl() { return [call_tx(c, p.pool.gauge, "getReward(uint256)", [.U(p.id)])?] }
-    [call_tx(c, p.pool.gauge, "getReward(address)", [.A(c.signer()?)])?]
+    let me = c.signer()?
+    if p.pool.is_cl() { return [call_tx(c, p.pool.gauge, "claimEmissions(address,address,uint256[])", [.A(me), .A(me), .Array([.U(p.id)])])?] }
+    [call_tx(c, p.pool.gauge, "claimEmissions(address,address)", [.A(me), .A(me)])?]
 }
 
 pub fn Client.claim_fees(c: Client, p: Position, burn: bool, unwrap: bool) -> Vec<Tx> fails { Error } {
-    if p.is_alm() { fail bad("ALM-managed position; not supported") }
-    if !p.pool.is_cl() { return [call_tx(c, p.pool.lp, "claimFees()", [])?] }
+    if !p.pool.is_cl() { return [call_tx(c, p.pool.lp, "claimFees(address)", [.A(c.signer()?)])?] }
     require_nfpm(p.pool)?
     if !p.staked.is_zero() { fail bad("position is staked; unstake first to claim fees") }
     if burn && !p.liquidity.is_zero() { fail bad("burn requires liquidity == 0; drain via withdraw first") }
     let calls: Vec<Vec<u8>> = []
     cleanup_calls(c, p.pool, p.id, unwrap, burn, mut calls)?
     [call_tx(c, p.pool.nfpm, "multicall(bytes[])", [bytes_array(calls)])?]
+}
+
+/// The blocks a position has to stay staked before leaving stops costing its unclaimed AERO, and
+/// whether `p` is still inside them.
+pub fn Client.leaves_early(c: Client, p: Position) -> bool needs { Rpc, std.sys.Clock } fails { Error } {
+    if p.staked.is_zero() || p.pool.gauge.is_zero() { return false }
+    if !p.pool.is_cl() { return !c.read_word("isPenaltyActive", p.pool.gauge, "isPenaltyActive(address)", [.A(c.signer()?)])?.is_zero() }
+    let factory = c.read_address("gaugeFactory", p.pool.gauge, "gaugeFactory()", [])?
+    let data = c.read_all([
+        read_of("depositBlock", p.pool.gauge, "depositBlock(uint256)", [.U(p.id)]),
+        read_of("effectivePenaltyConfig", factory, "effectivePenaltyConfig(address)", [.A(p.pool.gauge)]),
+        read_of("getBlockNumber", Address.parse(MULTICALL3)?, "getBlockNumber()", []),
+    ])?
+    let since = u64_at(data[0], 0)?
+    let least = u64_at(data[1], 0)?
+    let rate = word_at(data[1], 32)?
+    !rate.is_zero() && u64_at(data[2], 0)? < since + least
 }

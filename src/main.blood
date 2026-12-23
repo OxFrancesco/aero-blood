@@ -46,7 +46,7 @@ const NOBODY_SIGNS: str = "No wallet is connected.\nConnect one: aero wallet con
 priv fn reading_label(a: Action) -> str {
     match a {
         .Quote | .Swap => "Finding the best price", .Pools => "Reading the pools", .Positions => "Reading the positions", .Stocks => "Pricing the stocks"
-        .Epochs | .EpochsLatest => "Reading the votes", .StockBuy | .StockSell | .IndexRebalance => "Pricing the trades", _ => "Building the plan"
+        .History => "Reading the pool's history", .Rewards => "Reading the rewards", .Stakes => "Reading your stakes", .StockBuy | .StockSell | .IndexRebalance => "Pricing the trades", _ => "Building the plan"
     }
 }
 
@@ -84,7 +84,6 @@ priv fn run_action(action: Action, move p: Params, c: Command, move typed: Match
     if reads_wallet { if account is .Some(a) { request.set("wallet", .Text(a.text())) } }
     if style.readable && action is .Pools { show_pools(mut client, move request, style)?; return }
     let result: ActionResult = waiting_for(reading_label(action), { =>
-        if request.has("pool") || request.has("lp") { aim_request(mut client, request) }
         try { execute_action(mut client, action, request)? }
     })?
     if !action.is_tx() { say_line(if style.readable { result_text(style, action, result.json, id) } else { result.json }); return }
@@ -132,23 +131,6 @@ priv fn run_action(action: Action, move p: Params, c: Command, move typed: Match
     say_line(j.text())
 }
 
-/// The pools a request asks for, as JSON. Only the matching ones are read when there are few.
-priv fn pools_for_person(mut c: Client, request: Params) -> str needs { Rpc, std.sys.Clock } fails { Error } {
-    let wanted: Vec<Address> = []
-    for name in ["token0", "token1"] { if request.has(name) { wanted.push(require_token(mut c, request.text(name), "token")?.address) } }
-    if !wanted.is_empty() {
-        let few: Option<Option<Vec<Pool>>> = try { few_pools(mut c, wanted, request.text("pool_type"))? }
-        if (few ?? .None) is .Some(list) {
-            let j = Json.new()
-            j.arr()
-            for x in list { pool_json(x, mut j) }
-            j.end_arr()
-            return j.text()
-        }
-    }
-    execute_action(mut c, .Pools, request)?.json
-}
-
 /// Pools for a person: the largest first, with their liquidity.
 priv fn show_pools(mut c: Client, move p: Params, style: Style) needs { Rpc, Waiting, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let request = move p
@@ -156,7 +138,7 @@ priv fn show_pools(mut c: Client, move p: Params, style: Style) needs { Rpc, Wai
     let limit = (request.num("limit") ?? 20.0).to_u64()
     request.set("full", .Flag(true))
     let _ = request.entries.remove("limit")
-    let json: str = waiting_for(reading_label(.Pools), { => try { pools_for_person(mut c, request)? } })?
+    let json: str = waiting_for(reading_label(.Pools), { => try { execute_action(mut c, .Pools, request)?.json } })?
     let shown: Option<str> = try { pools_text(style, json, limit)? }
     say_line(shown ?? json)
 }
@@ -265,7 +247,7 @@ priv fn run_command(tree: Command, move typed: Matches) needs { AlmHost, WalletI
     }
     let action: Option<Action> = if top == "stocks" {
         .Some(if sub == "list" { Action.Stocks } else if sub == "buy" { Action.StockBuy } else { Action.StockSell })
-    } else if top == "lock" { .Some(Action.CreateVenft) } else { Action.parse(top.replace("-", "_")) }
+    } else { Action.parse(top.replace("-", "_")) }
     if action is .Some(a) { run_action(a, params_from(a, m), c, move m)?; return }
     fail bad("aero ${join(m.path.view_of()[1..m.path.len()], " ")} is not ported yet")
 }

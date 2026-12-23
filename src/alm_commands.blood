@@ -69,7 +69,7 @@ priv fn alm_init(m: Matches) needs { AlmHost } fails { Error } {
     if wanted is .Some(id) { if !is_nft_id(id) { fail bad("position-id must be a positive NFT id") } }
     let found: Vec<Position> = []
     for p in client.get_positions(.Some(wallet))? {
-        if !p.pool.is_cl() || p.is_alm() || (p.liquidity.is_zero() && p.staked.is_zero()) { continue }
+        if !p.pool.is_cl() || (p.liquidity.is_zero() && p.staked.is_zero()) { continue }
         if wanted is .Some(id) { if dec(p.id) != id { continue } }
         found.push(p.clone())
     }
@@ -208,7 +208,7 @@ priv fn alm_resolve(m: Matches, id: str) needs { AlmHost, std.sys.Signals, std.s
     if !is_nft_id(nft) { fail bad("position-id must be a positive NFT id") }
     let client = Client.new(cycle.chain, .Some(cycle.wallet))?
     let position = client.get_position_by_id(big_to_u256(js_bigint(nft)?)?, .Some(cycle.wallet), .Some(cycle.pool))?
-    let usable = if position is .Some(p) { p.pool.is_cl() && !p.is_alm() && !(p.liquidity.is_zero() && p.staked.is_zero()) } else { false }
+    let usable = if position is .Some(p) { p.pool.is_cl() && !(p.liquidity.is_zero() && p.staked.is_zero()) } else { false }
     if !usable { fail bad("Recovery needs an owned, funded CL NFT; rebuild the position and pass --position-id") }
     say_line("Future ALM cycles will track NFT $nft in pool ${cycle.pool.text()}")
     if !confirm("Have you verified the receipts, balances, NFT ownership and staking, and manually repaired this cycle? Resolving permits future ALM cycles.")? { return }

@@ -411,7 +411,11 @@ priv fn repeats_words(c: Command, name: str) -> bool {
         .Deposit => name == "pool" || name == "amount0" || name == "amount1" || name == "use-decimals"
         .Withdraw => name == "position" || name == "pool" || name == "fraction"
         .Position => name == "position" || name == "pool"
-        .Lock => name == "amount" || name == "lock-duration-seconds" || name == "use-decimals"
+        .Lock => name == "amount" || name == "weeks" || name == "permanent" || name == "use-decimals"
+        .Extend => name == "stake" || name == "weeks" || name == "permanent"
+        .AddStake => name == "stake" || name == "amount" || name == "use-decimals"
+        .Amount => name == "amount" || name == "use-decimals"
+        .Allocate => name == "stake" || name == "pools"
     }
 }
 

@@ -50,7 +50,6 @@ pub fn native_symbol(chain: u64) -> str { if raw_chain(chain) is .Some(r) { r.na
 
 /// The chain's own currency as a token to pay with, and its usual dollar token.
 pub fn native_of(chain: u64) -> str {
-    if chain == 42220 { return CELO_TOKEN.clone() }
      if raw_chain(chain) is .Some(r) { r.native_symbol.clone() } else { "ETH" } }
 
 pub fn usual_stable(chain: u64) -> str {
@@ -113,7 +112,7 @@ pub fn plain_form(action: Action, p: PositionInfo) -> Screen {
 }
 
 pub fn lock_form() -> Screen {
-    Screen { route: .Form, action: .CreateVenft, title: "Lock for votes", inputs: [amount_input("amount", "Amount"),
+    Screen { route: .Form, action: .Lock, title: "Lock for votes", inputs: [amount_input("amount", "Amount"),
         Input { name: "time", ask: .Choice, label: "For", choices: ["1 month", "6 months", "1 year", "2 years", "4 years"], worths: ["2419200", "15724800", "31449600", "62899200", "125798400"], at: 5, help: "A longer lock gives more votes. You can't take the tokens back earlier." },
         go_input("Review lock")] }
 }
@@ -246,7 +245,7 @@ pub fn Screen.counting_side(s: Screen) -> u64 { s.only_side() ?? s.lead }
 /// The token an amount row is in.
 pub fn App.token_of(a: App, s: Screen, name: str) -> str {
     match name {
-        "amount" => match s.action { .Swap => s.text_of("from"), .CreateVenft => a.vote_token(), .StockSell => { let t: Option<Stock> = try { resolve_stock(s.name)? }; if t is .Some(x) { own_id(x.address) } else { "" } }, _ => usual_stable(a.chain) }
+        "amount" => match s.action { .Swap => s.text_of("from"), .Lock => a.vote_token(), .StockSell => { let t: Option<Stock> = try { resolve_stock(s.name)? }; if t is .Some(x) { own_id(x.address) } else { "" } }, _ => usual_stable(a.chain) }
         "cash" => usual_stable(a.chain)
         "amount0" | "amount1" => {
             let first = name == "amount0"
@@ -335,7 +334,7 @@ pub fn Screen.request(s: Screen, chain: u64) -> Params {
                 let _ = p.entries.remove(if s.lead == 0 { "amount1" } else { "amount0" })
             }
         }
-        .CreateVenft => { p.set("use_decimals", .Flag(true)); p.set("lock_duration_seconds", .Num(js_number(s.text_of("time")))) }
+        .Lock => { p.set("use_decimals", .Flag(true)); p.set("lock_duration_seconds", .Num(js_number(s.text_of("time")))) }
         .StockBuy | .StockSell => p.set("stock", .Text(s.name.clone()))
         .IndexRebalance => { p.set("allocations", .Text(s.name.clone())); if !p.has("cash") { p.set("cash", .Text("0")) } }
         _ => {}

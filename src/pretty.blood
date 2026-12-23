@@ -195,7 +195,7 @@ priv fn positions_text(s: Style, json: str, chain: u64) -> str fails { std.json.
     let list = position_lines(json)?
     if list.is_empty() { return "No liquidity positions on ${chain_title(chain)}." }
     let rows: Vec<Vec<Cell>> = []
-    let reward = if chain == 8453 { "AERO" } else { "VELO" }
+    let reward = "AERO"
     let empty: u64 = 0
     for p in list { if p.is_empty() { empty += 1; continue }; rows.push([c_in(CYAN, p.name()), c_of(p.pool), c_of(p.holds), if p.staked { c_in(GREEN, if p.free == "-" { "staked" } else { "partly staked" }) } else { c_in(DIM, "unstaked") }, c_of(if p.earned > 0.0 { "${amount_text(p.earned)} $reward" } else { p.fees })]) }
     let shown = table_text(s, [left("POSITION"), left("POOL"), left("HOLDS"), left("STATE"), left("TO CLAIM")], rows)
@@ -204,54 +204,84 @@ priv fn positions_text(s: Style, json: str, chain: u64) -> str fails { std.json.
     if note.is_empty() { shown } else { "$shown\n${s.ink(DIM, note)}" }
 }
 
-priv struct PoolLine { lp: str, symbol: str, tvl: f64, emissions: f64, alive: bool }
+priv struct PoolLine { lp: str, symbol: str, tvl: f64, volume: f64, apr: f64, fee_apr: f64, alive: bool }
 
-/// The largest pools first, at most `limit` of them.
+/// The first `limit` pools, in the order they were asked for.
 priv fn pools_text(s: Style, json: str, limit: u64) -> str fails { std.json.Bad } {
     let list: Vec<PoolLine> = []
     let all = std.json.Cursor.new(std.bytes.of_str(json))
     while all.next_elem()? is .Some(x) {
-        list.push(PoolLine { lp: x.str_or("lp", "")?, symbol: x.str_or("symbol", "?")?, tvl: x.f64_or("tvl", 0.0)?, emissions: x.opt_f64("weekly_emissions")? ?? 0.0, alive: x.bool_or("gauge_alive", false)? })
+        list.push(PoolLine { lp: x.str_or("lp", "")?, symbol: x.str_or("symbol", "?")?, tvl: x.f64_or("tvl", 0.0)?, volume: x.f64_or("volume_24h", 0.0)?, apr: x.f64_or("apr", 0.0)?, fee_apr: x.f64_or("fee_apr", 0.0)?, alive: x.bool_or("gauge_alive", false)? })
     }
     if list.is_empty() { return "No pools for these tokens." }
-    list.sort_by { a, b => descending(a.tvl, b.tvl) }
     let rows: Vec<Vec<Cell>> = []
-    let rewards = (for p in list { if p.alive { break true } } else { false })
     for i in 0..std.num.min(limit, list.len()) {
         let p: view PoolLine = list[i]
-        let r: Vec<Cell> = [c_of(p.symbol), c_of(format_usd(p.tvl))]
-        if rewards { r.push(c_in(if p.alive { GREEN } else { DIM }, if p.alive { "${format_number(p.emissions)}" } else { "-" })) }
-        r.push(c_in(CYAN, p.lp))
-        rows.push(r)
+        rows.push([c_of(p.symbol), c_of(format_usd(p.tvl)), c_of(if p.volume > 0.0 { format_usd(p.volume) } else { "-" }), c_of(apr_text(p.fee_apr)), c_in(if p.apr > 0.0 { GREEN } else { DIM }, apr_text(p.apr)), c_in(CYAN, p.lp)])
     }
-    let columns: Vec<Column> = [left("POOL"), right("LIQUIDITY")]
-    if rewards { columns.push(right("REWARDS/WEEK")) }
-    columns.push(left("ADDRESS"))
+    let columns: Vec<Column> = [left("POOL"), right("LIQUIDITY"), right("VOLUME 24H"), right("FEE APR"), right("AERO APR"), left("ADDRESS")]
     let out = table_text(s, columns, rows)
     if list.len() > limit { out.push(s.ink(DIM, "\n${list.len() - limit} more. Add a token to narrow the list, or --limit 100.")) }
     out
 }
 
-const NO_VOTES: str = "No voting data. Votes moved to the new Aero contracts in October 2026, which this version doesn't read."
+/// A yearly return, from a percentage.
+pub fn apr_text(percent: f64) -> str {
+    if percent <= 0.0 { "-" } else if percent < 0.01 { "<0.01%" } else if percent >= 10_000.0 { ">9,999%" } else if percent >= 100.0 { "${fixed(percent, 0)}%" } else { "${fixed(percent, 2)}%" }
+}
 
-priv fn epochs_text(s: Style, json: str, one_pool: bool) -> str fails { std.json.Bad } {
-    // Sugar reports rewards per second.
-    let found: Vec<(f64, Vec<Cell>)> = []
+priv fn rewards_text(s: Style, json: str) -> str fails { std.json.Bad } {
+    let rows: Vec<Vec<Cell>> = []
+    let total: u64 = 0
     let list = std.json.Cursor.new(std.bytes.of_str(json))
     while list.next_elem()? is .Some(x) {
-        let name = x.str_or("epoch_date", "")?
-        if one_pool { name = cut(name, 0, std.num.min(10, name.len())) }
-        else { name = x.str_or("lp", "")?; if x.get_field("pool")? is .Some(p) { if p.kind()? is .Object { name = p.str_or("symbol", "?")? } } }
-        let votes = units_of(x.str_or("votes", "0")?, 18)
-        found.push((votes, [c_of(name), c_of(format_number(votes)), c_of(usd_text(x.f64_or("total_fees", 0.0)?)), c_of(usd_text(x.f64_or("total_incentives", 0.0)?)), c_of(format_number(units_of(x.str_or("emissions", "0")?, 18) * 604_800.0))]))
+        total += 1
+        if total > 25 { continue }
+        rows.push([c_of(x.str_or("symbol", "?")?), c_of(format_usd(x.f64_or("tvl", 0.0)?)), c_of(format_number(x.f64_or("allocated", 0.0)?)), c_of(format_number(x.opt_f64("weekly_emissions")? ?? 0.0)), c_in(GREEN, apr_text(x.f64_or("apr", 0.0)?)), c_in(CYAN, x.str_or("lp", "")?)])
     }
-    if found.is_empty() { return NO_VOTES }
-    if !one_pool { found.sort_by { a, b => descending(a.0, b.0) } }
-    let rows: Vec<Vec<Cell>> = []
-    for i in 0..std.num.min(found.len(), if one_pool { 100 } else { 25 }) { rows.push(found[i].1.clone()) }
-    let out = table_text(s, [left(if one_pool { "WEEK OF" } else { "POOL" }), right("VOTES"), right("FEES"), right("INCENTIVES"), right("REWARDS/WEEK")], rows)
-    if found.len() > rows.len() { out.push(s.ink(DIM, "\n${found.len() - rows.len()} more pools. --json lists all of them.")) }
+    if rows.is_empty() { return "No pool pays AERO on this network now." }
+    let out = table_text(s, [left("POOL"), right("LIQUIDITY"), right("ALLOCATED"), right("AERO/WEEK"), right("AERO APR"), left("ADDRESS")], rows)
+    if total > rows.len() { out.push(s.ink(DIM, "\n${total - rows.len()} more pools. --json lists all of them.")) }
     out
+}
+
+priv fn history_text(s: Style, json: str) -> str fails { std.json.Bad } {
+    let rows: Vec<Vec<Cell>> = []
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(x) {
+        let day = x.str_or("from", "")?
+        rows.push([c_of(cut(day, 0, std.num.min(10, day.len()))), c_of(usd_text(x.f64_or("volume_usd", 0.0)?)), c_of(usd_text(x.f64_or("fees_usd", 0.0)?)), c_of(whole_text(x.f64_or("swaps", 0.0)?))])
+    }
+    if rows.is_empty() { return "This pool has no recorded swaps yet." }
+    table_text(s, [left("DAY"), right("VOLUME"), right("FEES"), right("SWAPS")], rows)
+}
+
+priv fn whole_text(x: f64) -> str { plain(std.f64.floor(x)) }
+
+priv fn stakes_text(s: Style, json: str) -> str fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let list = std.json.Cursor.new(std.bytes.of_str(json))
+    while list.next_elem()? is .Some(x) {
+        if !out.is_empty() { out.push("") }
+        let forever = x.bool_or("permanent", false)?
+        out.push(s.ink(BOLD, "Stake ${x.str_or("id", "?")?}, ${amount_text(parse_f64(x.str_or("amount", "0")?))} AERO"))
+        let facts: Vec<(str, Cell)> = [("Ends", c_of(if forever { "never, it's permanent" } else { cut(x.str_or("ends_at", "")?, 0, 10) })), ("Power", c_of(amount_text(parse_f64(x.str_or("power", "0")?))))]
+        let pools = x.field("pools")?
+        let earned = 0.0
+        let any = false
+        while pools.next_elem()? is .Some(p) {
+            any = true
+            let usd = p.f64_or("earned_usd", 0.0)?
+            earned += usd
+            facts.push(("Points at", c_of("${trim_zeros(fixed(p.f64_or("share", 0.0)? * 100.0, 2))}% ${p.str_or("symbol", p.str_or("lp", "?")?)?}${if usd > 0.0 { ", earned ${usd_text(usd)}" } else { "" }}")))
+        }
+        if !any { facts.push(("Points at", c_in(YELLOW, "nothing, so it earns nothing"))) }
+        let at = x.str_or("can_change_at", "")?
+        if !at.is_empty() { facts.push(("Can change", c_of("from ${at.replace("T", " ").replace(".000Z", " UTC")}"))) }
+        out.push(facts_text(s, facts))
+    }
+    if out.is_empty() { return "No staked AERO. Stake some with: aero lock 100 1y" }
+    join(out, "\n")
 }
 
 priv fn stocks_text(s: Style, json: str) -> str fails { std.json.Bad } {
@@ -351,8 +381,9 @@ pub fn result_text(s: Style, action: Action, json: str, chain: u64) -> str {
         match action {
             .Quote => facts_text(s, quote_facts(std.json.Cursor.new(std.bytes.of_str(json)), false)?)
             .Positions => positions_text(s, json, chain)?
-            .Epochs => epochs_text(s, json, true)?
-            .EpochsLatest => epochs_text(s, json, false)?
+            .History => history_text(s, json)?
+            .Rewards => rewards_text(s, json)?
+            .Stakes => stakes_text(s, json)?
             .Stocks => stocks_text(s, json)?
             _ => json.clone()
         }
@@ -402,18 +433,13 @@ priv fn plan_facts(action: Action, json: str, summary: [str]) -> Vec<(str, Cell)
             if gap is .Some(k) { value = "${amount_text(js_number(cut(value, 0, k)))}${cut(value, k, value.len())}" }
         }
         if name == "slippage" { value = "${trim_zeros(fixed(js_number(value) * 100.0, 3))}%" }
-        if name == "duration" {
-            // The contract counts whole weeks.
-            let weeks = std.f64.floor(js_number(cut(value, 0, value.len() - 1)) / 604_800.0)
-            value = if weeks < 1.0 { "${cut(value, 0, value.len() - 1)} seconds, less than the one week a lock needs" } else { "${js_num(weeks)} week${if weeks == 1.0 { "" } else { "s" }}" }
-        }
         let label = match name {
-            "pool" => "Pool", "position" => "Position", "token0 asset" => "First token", "token1 asset" => "Second token", "lock" => "You lock", "duration" => "For"
+            "pool" => "Pool", "position" => "Position", "token0 asset" => "First token", "token1 asset" => "Second token", "stake" => if action is .Lock { "You stake" } else { "Stake" }, "for" => "For", "add" => "You add", "receive" => "You receive", "upgrade" => "You upgrade", "note" => "Note", "warning" => "Warning"
             "amount0" | "amount1" => if action is .Withdraw { "You receive" } else { "You add" }
             "slippage" => "Slippage", "creates pool" => "New pool", "collect fees" => "Collect fees", "unwrap native" => "Unwrap ETH", "burn" => "Burn the NFT", "tick range" => "Tick range", "amount" => "Amount"
             _ => name.clone()
         }
-        out.push((label, c_in(if name == "amount0" || name == "amount1" || name == "lock" { BOLD } else if name.ends_with(" asset") { DIM } else { "" }, value)))
+        out.push((label, c_in(if name == "amount0" || name == "amount1" || name == "add" || name == "receive" || name == "upgrade" || (name == "stake" && action is .Lock) { BOLD } else if name == "warning" { YELLOW } else if name.ends_with(" asset") { DIM } else { "" }, value)))
     }
     out
 }
@@ -433,7 +459,7 @@ pub fn plan_text(s: Style, action: Action, json: str, summary: [str], txs: [Tx],
     out.push("")
     out.push("  ${txs.len} transaction${if txs.len == 1 { "" } else { "s, in this order" }}")
     for i in 0..txs.len {
-        let approval = i + 1 < txs.len
+        let approval = txs[i].is_approval()
         let value = if txs[i].value.is_zero() { "" } else { ", sends ${format_units(txs[i].value, 18)} $native" }
         let name = std.text.lower(action_title(action))
         out.push("  ${s.ink(DIM, "${i + 1}.")} ${fit(if approval { "approve" } else { name }, if txs.len > 1 { std.num.max(name.len(), 7) } else { name.len() })}  ${s.ink(DIM, txs[i].to.text())}$value")
@@ -443,17 +469,13 @@ pub fn plan_text(s: Style, action: Action, json: str, summary: [str], txs: [Tx],
 
 pub fn action_title(a: Action) -> str {
     match a {
-        .Deposit => "Add liquidity", .Withdraw => "Withdraw liquidity", .ClaimEmissions => "Claim emissions", .ClaimFees => "Claim fees", .CreateVenft => "Lock"
+        .Deposit => "Add liquidity", .Withdraw => "Withdraw liquidity", .ClaimEmissions => "Claim emissions", .ClaimFees => "Claim fees", .Lock => "Stake AERO", .AddToStake => "Add to stake", .ExtendStake => "Extend stake", .Unlock => "Withdraw stake", .Allocate => "Direct rewards", .ClaimRewards => "Claim rewards", .Upgrade => "Upgrade AERO"
         _ => a.spec().title
     }
 }
 
-priv fn explorer(chain: u64) -> str {
-    match chain { 8453 => "https://basescan.org/tx/", 10 => "https://optimistic.etherscan.io/tx/", 42220 => "https://celoscan.io/tx/", 130 => "https://uniscan.xyz/tx/", _ => "" }
-}
-
 pub fn sent_text(s: Style, chain: u64, hashes: [str]) -> str {
     let out: Vec<str> = [s.ink(GREEN, "Done. ${hashes.len} transaction${if hashes.len == 1 { "" } else { "s" }} confirmed on ${chain_title(chain)}.")]
-    for h in hashes { out.push("  ${explorer(chain)}$h") }
+    for h in hashes { out.push("  ${tx_page(chain)}$h") }
     join(out, "\n")
 }

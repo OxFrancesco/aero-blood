@@ -44,7 +44,7 @@ pub fn Execution.new(chain_id: u64, sender: Address, txs: [Tx]) -> Execution nee
     let steps: Vec<PlanStep> = []
     for i in 0..txs.len() {
         if txs[i].from != sender { fail bad("Transaction sender differs from plan sender") }
-        steps.push(PlanStep { tx: txs[i].clone(), approval: i + 1 < txs.len() })
+        steps.push(PlanStep { tx: txs[i].clone(), approval: txs[i].is_approval() })
     }
     let created_ms = now_ms()
     Execution { id: id.text(), chain_id, sender, created_ms, expires_ms: created_ms + 600_000, steps }

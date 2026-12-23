@@ -20,7 +20,7 @@ priv fn tx_json(t: Tx, mut j: Json) {
     j.end_obj()
 }
 
-/// The `transactions` and `transaction_steps` fields. Every step but the last is an approval.
+/// The `transactions` and `transaction_steps` fields.
 priv fn plan_json(txs: [Tx], mut j: Json) {
     j.key("transactions")
     j.arr()
@@ -30,7 +30,7 @@ priv fn plan_json(txs: [Tx], mut j: Json) {
     j.arr()
     for i in 0..txs.len() {
         j.obj()
-        j.f_str("role", if i + 1 == txs.len() { "action" } else { "approval" })
+        j.f_str("role", if txs[i].is_approval() { "approval" } else { "action" })
         j.key("transaction")
         tx_json(txs[i], mut j)
         j.end_obj()
@@ -84,46 +84,56 @@ pub fn pool_json(p: Pool, mut j: Json) {
     j.f_addr("gauge", p.gauge)
     j.f_bool("gauge_alive", p.gauge_alive)
     f_decimal(mut j, "weekly_emissions", p.weekly_emissions)
+    j.f_num("weekly_emissions_usd", stable_of(p.weekly_emissions))
+    j.f_num("allocated", p.allocated)
+    j.f_num("volume_24h", p.volume)
+    j.f_num("fees_24h", p.total_fees)
+    j.f_num("apr", p.apr)
+    j.f_num("fee_apr", p.fee_apr)
     j.end_obj()
 }
 
-priv fn amounts_json(key: str, list: [Amount], mut j: Json) {
-    j.key(key)
+priv fn stable_of(a: Option<Amount>) -> f64 { if a is .Some(x) { x.in_stable } else { 0.0 } }
+
+pub fn pool_day_json(d: PoolDay, mut j: Json) {
+    j.obj()
+    j.f_str("from", iso_date(d.from))
+    j.f_str("to", iso_date(d.to))
+    j.f_num("volume_usd", d.volume())
+    j.f_num("fees_usd", d.fees())
+    j.f_int("swaps", d.swaps.to_i64())
+    for x in [("volume0", d.volume0.clone()), ("volume1", d.volume1.clone()), ("fee0", d.fee0.clone()), ("fee1", d.fee1.clone())] { j.f_num(x.0, x.1.decimal) }
+    j.end_obj()
+}
+
+pub fn stake_json(s: Stake, pools: Map<Address, Pool>, mut j: Json) {
+    j.obj()
+    j.f_big("id", s.id)
+    j.f_str("amount", format_units(s.amount, 18))
+    j.f_str("power", format_units(s.power, 18))
+    j.f_bool("permanent", s.permanent)
+    if s.permanent { j.f_null("ends_at") } else { j.f_str("ends_at", iso_date(s.ends_at)) }
+    if s.free_at == 0 { j.f_null("can_change_at") } else { j.f_str("can_change_at", iso_date(s.free_at)) }
+    j.key("pools")
     j.arr()
-    for a in list {
+    for a in s.allocations {
         j.obj()
-        j.f_str("token", a.token.symbol)
-        j.f_str("address", a.token.id_text())
-        j.f_num("amount", a.decimal)
-        j.f_num("amount_in_stable", a.in_stable)
+        j.f_addr("lp", a.pool)
+        j.f_num("share", if s.amount.is_zero() { 0.0 } else { u256_to_f64(a.amount) / u256_to_f64(s.amount) })
+        if pools.get_view(a.pool) is .Some(p) {
+            j.f_str("symbol", p.symbol)
+            j.f_str("earned0", format_units(a.earned0, p.token0.decimals))
+            j.f_str("earned1", format_units(a.earned1, p.token1.decimals))
+            j.f_str("token0", p.token0.symbol)
+            j.f_str("token1", p.token1.symbol)
+            let usd = 0.0
+            if p.reserve0 is .Some(r) { usd += units_to_f64(a.earned0, p.token0.decimals) * r.price }
+            if p.reserve1 is .Some(r) { usd += units_to_f64(a.earned1, p.token1.decimals) * r.price }
+            j.f_num("earned_usd", usd)
+        }
         j.end_obj()
     }
     j.end_arr()
-}
-
-pub fn epoch_json(e: Epoch, mut j: Json) {
-    j.obj()
-    j.f_int("ts", e.ts.to_i64())
-    j.f_str("epoch_date", iso_date(e.ts))
-    j.f_addr("lp", e.lp)
-    j.key("pool")
-    if e.pool is .Some(p) {
-        j.obj()
-        j.f_str("symbol", p.symbol)
-        j.f_int("type", p.kind)
-        j.f_str("type_label", pool_type_label(p.kind))
-        j.f_bool("is_cl", p.is_cl())
-        j.f_bool("is_stable", p.is_stable())
-        j.f_addr("gauge", p.gauge)
-        j.f_bool("gauge_alive", p.gauge_alive)
-        j.end_obj()
-    } else { j.null() }
-    j.f_big("votes", e.votes)
-    j.f_big("emissions", e.emissions)
-    j.f_num("total_fees", e.total_fees)
-    j.f_num("total_incentives", e.total_incentives)
-    amounts_json("fees", e.fees, mut j)
-    amounts_json("incentives", e.incentives, mut j)
     j.end_obj()
 }
 
@@ -159,9 +169,7 @@ pub fn position_json(p: Position, mut j: Json) {
     j.f_big("emissions_earned", p.emissions_earned)
     j.f_int("tick_lower", p.tick_lower)
     j.f_int("tick_upper", p.tick_upper)
-    j.f_big("sqrt_ratio_lower", p.sqrt_ratio_lower)
-    j.f_big("sqrt_ratio_upper", p.sqrt_ratio_upper)
-    j.f_addr("alm", p.alm)
+    j.f_bool("in_range", !p.pool.is_cl() || p.is_in_range())
     j.end_obj()
 }
 
@@ -300,6 +308,8 @@ priv fn kind_matches(kind: i64, wanted: Option<str>) -> bool {
     if w == "stable" { kind == 0 } else { kind == -1 }
 }
 
+priv fn pool_rank(p: Pool, by: str) -> f64 { match by { "volume" => p.volume, "fees" => p.total_fees, "apr" => p.apr, _ => p.tvl } }
+
 priv fn run_pools(mut c: Client, p: Params, mut j: Json) needs { Rpc, std.sys.Clock } fails { Error } {
     let wanted: Vec<Address> = []
     for name in ["token0", "token1"] {
@@ -309,16 +319,11 @@ priv fn run_pools(mut c: Client, p: Params, mut j: Json) needs { Rpc, std.sys.Cl
     let kind = p.text("pool_type")
     let left: u64 = if p.num("limit") is .Some(x) { x.to_u64() } else { std.u64.MAX }
     j.arr()
-    if p.flag("full", false) {
-        load_pools(mut c)?
-        if c.pools is .Some(all) {
-            for x in all {
-                if left == 0 { break }
-                if !kind_matches(x.kind, kind) || (for w in wanted { if w != x.token0.address && w != x.token1.address { break true } } else { false }) { continue }
-                pool_json(x, mut j)
-                left -= 1
-            }
-        }
+    if p.flag("full", false) || p.has("sort") {
+        let found = if wanted.is_empty() { [x.clone() for x in c.get_pools()? if kind_matches(x.kind, kind)] } else { c.get_pools_of(wanted, kind)? }
+        let by = p.text("sort") ?? "tvl"
+        found.sort_by { a, b => descending(pool_rank(a, by), pool_rank(b, by)) }
+        for x in found { if left == 0 { break }; pool_json(x, mut j); left -= 1 }
     } else {
         load_swap_pools(mut c)?
         if c.swap_pools is .Some(all) {
@@ -378,7 +383,8 @@ priv fn run_deposit(mut c: Client, p: Params, mut j: Json, mut lines: Vec<str>) 
         })?
     } else { c.quote_basic_deposit(pool, amount0, amount1)? }
     let slippage = p.num("slippage") ?? 0.01
-    let txs = c.deposit(quote, p.num("deadline_minutes") ?? 30.0, slippage)?
+    let staked = p.flag("stake", false)
+    let txs = c.deposit(quote, p.num("deadline_minutes") ?? 30.0, slippage, staked)?
     let decimal0 = units_to_f64(quote.amount0, pool.token0.decimals)
     let decimal1 = units_to_f64(quote.amount1, pool.token1.decimals)
     plan_json(txs, mut j)
@@ -386,6 +392,7 @@ priv fn run_deposit(mut c: Client, p: Params, mut j: Json, mut lines: Vec<str>) 
     j.obj()
     plan_pool_json(pool, mut j)
     j.f_bool("creates_pool", pool.lp.is_zero())
+    j.f_bool("stakes", staked)
     j.f_big("amount0", quote.amount0)
     j.f_num("amount0_decimal", decimal0)
     j.f_big("amount1", quote.amount1)
@@ -400,17 +407,25 @@ priv fn run_deposit(mut c: Client, p: Params, mut j: Json, mut lines: Vec<str>) 
     if quote.tick_lower is .Some(a) { if quote.tick_upper is .Some(b) { line(mut lines, "tick range", "$a to $b") } }
     line(mut lines, "slippage", js_num(slippage))
     if pool.lp.is_zero() { line(mut lines, "creates pool", "yes") }
+    line(mut lines, "earns", if staked { "AERO" } else { "trading fees" })
     txs
 }
 
+/// A gauge keeps the rewards of a stake that leaves within its first 150 blocks.
+pub const EARLY_EXIT: str = "This was staked moments ago. Leaving now gives up the AERO it earned."
+
 priv fn run_withdraw(mut c: Client, p: Params, mut j: Json, mut lines: Vec<str>) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
     let position = find_position(mut c, p)?
+    let from_gauge = position.liquidity.is_zero() && !position.staked.is_zero()
+    let early = from_gauge && c.leaves_early(position)?
+    if from_gauge { position = Position { liquidity: position.staked, amount0: position.staked0, amount1: position.staked1, ..position } }
     let burn = p.flag("burn", false)
     let w = withdrawal_from_position(position, p.text("fraction") ?? "1", burn)?
     let slippage = p.num("slippage") ?? 0.01
     let collect_fees = p.flag("collect", true)
     let unwrap = p.flag("unwrap_native", false)
-    let txs = c.withdraw(w, p.num("deadline_minutes") ?? 30.0, slippage, collect_fees, unwrap)?
+    let txs: Vec<Tx> = if from_gauge { c.unstake(position, if position.pool.is_cl() { .None } else { .Some(w.liquidity) })? } else { [] }
+    txs.append_move(c.withdraw(w, p.num("deadline_minutes") ?? 30.0, slippage, collect_fees, unwrap)?)
     let pool: view Pool = position.pool
     let decimal0 = units_to_f64(w.amount0, pool.token0.decimals)
     let decimal1 = units_to_f64(w.amount1, pool.token1.decimals)
@@ -434,6 +449,8 @@ priv fn run_withdraw(mut c: Client, p: Params, mut j: Json, mut lines: Vec<str>)
     if pool.is_cl() { line(mut lines, "collect fees", yes_no(collect_fees)) }
     if unwrap { line(mut lines, "unwrap native", "yes") }
     if w.burn { line(mut lines, "burn", "yes") }
+    if from_gauge { line(mut lines, "unstakes first", "yes") }
+    if early { line(mut lines, "warning", EARLY_EXIT) }
     txs
 }
 
@@ -466,25 +483,71 @@ priv fn run_position_action(mut c: Client, action: Action, p: Params, mut j: Jso
     txs
 }
 
-priv fn run_create_venft(mut c: Client, p: Params, mut j: Json, mut lines: Vec<str>) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
-    let address = c.get_ve_nft_contracts()?.governance_token
-    let .Some(token) = c.get_token(address.text())? else { fail bad("governance token not found: ${address.text()}") }
-    let amount = parse_amount(token, p.text("amount") ?? "", p.flag("use_decimals", false), "veNFT amount must be positive")?
-    let seconds = p.num("lock_duration_seconds") ?? 0.0
-    let txs = c.create_ve_nft(amount, seconds.to_u64())?
-    let decimal = units_to_f64(amount, token.decimals)
+priv fn aero_token(mut c: Client) -> Token needs { Rpc, std.sys.Clock } fails { Error } {
+    let .Some(t) = c.get_token(c.settings.token.text())? else { fail bad("AERO can't be read on ${c.settings.chain_name}") }
+    t
+}
+
+priv fn stake_id(p: Params) -> uint.U256 fails { Error } { big_to_u256(js_bigint(p.text("stake") ?? "")?)? }
+
+/// `0xPOOL=60,0xPOOL=40` as pools and hundredths of a percent.
+pub fn parse_shares(text: str) -> (Vec<Address>, Vec<u64>) fails { Error } {
+    let pools: Vec<Address> = []
+    let weights: Vec<u64> = []
+    for part in text.split(",") {
+        if part.trim().is_empty() { continue }
+        let sides = part.trim().split("=")
+        if sides.len() != 2 { fail bad("Write each pool with its share, such as 0xPOOL=60") }
+        pools.push(Address.parse(sides[0].trim())?)
+        let share = js_number(sides[1].trim().replace("%", "")) * 100.0
+        let whole_share = js_round(share)
+        if !share.is_finite() || share <= 0.0 || share > 10_000.0 || share - whole_share > 0.000001 || whole_share - share > 0.000001 { fail bad("A share is a percent above 0 with at most two decimals: ${sides[1]}") }
+        weights.push(whole_share.to_u64())
+    }
+    (pools, weights)
+}
+
+priv fn run_staking(mut c: Client, action: Action, p: Params, mut j: Json, mut lines: Vec<str>) -> Vec<Tx> needs { Rpc, std.sys.Clock } fails { Error } {
+    let human = p.flag("use_decimals", false)
+    let weeks = (p.num("weeks") ?? 0.0).to_u64()
+    let forever = p.flag("permanent", false)
+    let length = if forever { "permanent" } else { "$weeks week${if weeks == 1 { "" } else { "s" }}" }
+    let amount = U256_ZERO
+    if action is .Lock | .AddToStake | .Upgrade {
+        // Old and current AERO both have 18 decimals.
+        let token = aero_token(mut c)?
+        amount = parse_amount(token, p.text("amount") ?? "", human, "the amount must be positive")?
+    }
+    if action is .AddToStake | .ExtendStake | .Unlock | .Allocate | .ClaimRewards { line(mut lines, "stake", "#${dec(stake_id(p)?)}") }
+    let txs = match action {
+        .Lock => { line(mut lines, "stake", "${format_units(amount, 18)} AERO"); line(mut lines, "for", length); c.create_stake(amount, weeks, forever)? }
+        .AddToStake => { line(mut lines, "add", "${format_units(amount, 18)} AERO"); c.increase_stake(stake_id(p)?, amount)? }
+        .ExtendStake => { line(mut lines, "for", length); if forever { c.make_stake_permanent(stake_id(p)?)? } else { c.extend_stake(stake_id(p)?, weeks)? } }
+        .Unlock => {
+            let s = c.get_stake(stake_id(p)?)?
+            let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+            if s.permanent { fail bad("Stake #${dec(s.id)} is permanent, so it can't be withdrawn") }
+            if s.ends_at > now { fail bad("Stake #${dec(s.id)} ends in ${wait_text(s.ends_at - now)}. It can't be withdrawn before then.") }
+            line(mut lines, "receive", "${format_units(s.amount, 18)} AERO")
+            c.withdraw_stake(s.id)?
+        }
+        .Allocate => {
+            let shares = parse_shares(p.text("pools") ?? "")?
+            let out = c.allocate(stake_id(p)?, shares.0, shares.1)?
+            let known: Map<Address, str> = Map.new()
+            let chosen: Vec<SwapPool> = [x.clone() for x in c.get_pools_for_swaps()? if shares.0.contains(x.lp)]
+            for x in c.read_pools(chosen)? { known.insert(x.lp, "${x.symbol} (${x.lp.text()})") }
+            for i in 0..shares.0.len() { line(mut lines, "${js_num(shares.1[i].to_f64() / 100.0)}%", known.lookup(shares.0[i]) ?? shares.0[i].text()) }
+            line(mut lines, "note", "The next change is possible after 47 hours")
+            out
+        }
+        .ClaimRewards => c.claim_stake_rewards(stake_id(p)?)?
+        _ => { line(mut lines, "upgrade", "${format_units(amount, 18)} old AERO"); line(mut lines, "receive", "${format_units(amount, 18)} AERO"); c.upgrade_aero(amount)? }
+    }
     plan_json(txs, mut j)
-    j.key("ve_nft")
-    j.obj()
-    j.f_big("amount", amount)
-    j.f_num("amount_decimal", decimal)
-    j.f_str("amount_formatted", format_units(amount, token.decimals))
-    j.f_addr("governance_token", token.address)
-    j.f_str("governance_symbol", token.symbol)
-    j.f_num("lock_duration_seconds", seconds)
-    j.end_obj()
-    line(mut lines, "lock", "${js_num(decimal)} ${token.symbol}")
-    line(mut lines, "duration", "${js_num(seconds)}s")
+    if !amount.is_zero() { j.f_big("amount", amount); j.f_str("amount_formatted", format_units(amount, 18)) }
+    if weeks > 0 { j.f_int("weeks", weeks.to_i64()) }
+    if forever { j.f_bool("permanent", true) }
     txs
 }
 
@@ -581,20 +644,28 @@ pub fn execute_action(mut c: Client, action: Action, p: Params) -> ActionResult 
             j.end_arr()
         }
         .Pools => run_pools(mut c, p, mut j)?
-        .EpochsLatest => {
+        .Rewards => {
+            let left = (p.num("limit") ?? 100.0).to_u64()
             j.arr()
-            for e in c.get_latest_pool_epochs()? {
-                if e.pool is .Some(pool) { if kind_matches(pool.kind, p.text("pool_type")) { epoch_json(e, mut j) } }
-            }
+            for x in c.get_paid_pools()? { if left == 0 { break }; if kind_matches(x.kind, p.text("pool_type")) { pool_json(x, mut j); left -= 1 } }
             j.end_arr()
         }
-        .Epochs => {
-            let lp = Address.parse(p.text("lp") ?? "")?
+        .History => {
             j.arr()
-            for e in c.get_pool_epochs(lp, (p.num("offset") ?? 0.0).to_u64(), (p.num("limit") ?? 10.0).to_u64())? {
-                let shown = if e.pool is .Some(pool) { kind_matches(pool.kind, p.text("pool_type")) } else { true }
-                if shown { epoch_json(e, mut j) }
+            for d in c.get_pool_history(Address.parse(p.text("lp") ?? "")?, (p.num("limit") ?? 7.0).to_u64())? { pool_day_json(d, mut j) }
+            j.end_arr()
+        }
+        .Stakes => {
+            let stakes = c.get_stakes(Address.parse(p.text("owner") ?? p.text("wallet") ?? "")?)?
+            let used: Set<Address> = Set.new()
+            for s in stakes { for a in s.allocations { used.insert(a.pool) } }
+            let pools: Map<Address, Pool> = Map.new()
+            if !stakes.is_empty() {
+                let chosen: Vec<SwapPool> = [x.clone() for x in c.get_pools_for_swaps()? if used.contains(x.lp)]
+                for x in c.read_pools(chosen)? { pools.insert(x.lp, x.clone()) }
             }
+            j.arr()
+            for s in stakes { stake_json(s, pools, mut j) }
             j.end_arr()
         }
         .Quote => {
@@ -609,7 +680,7 @@ pub fn execute_action(mut c: Client, action: Action, p: Params) -> ActionResult 
                 .Swap => run_swap(mut c, p, mut j, mut lines)?
                 .Deposit => run_deposit(mut c, p, mut j, mut lines)?
                 .Withdraw => run_withdraw(mut c, p, mut j, mut lines)?
-                .CreateVenft => run_create_venft(mut c, p, mut j, mut lines)?
+                .Lock | .AddToStake | .ExtendStake | .Unlock | .Allocate | .ClaimRewards | .Upgrade => run_staking(mut c, action, p, mut j, mut lines)?
                 .StockBuy | .StockSell => {
                     let plan = stock_trade(mut c, action is .StockBuy, p.text("stock") ?? "", p.text("amount") ?? "", p.num("slippage") ?? 0.01)?
                     run_stock_plan(plan, false, mut j, mut lines)

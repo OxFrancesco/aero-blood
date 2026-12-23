@@ -146,7 +146,7 @@ priv fn read_snapshot(mut e: AlmEngine, i: u64) -> Option<Position> needs { Rpc,
     let found = if id is .Some(n) { e.client.get_position_by_id(n, .Some(e.wallet), .Some(p.pool))? } else { e.client.get_position_by_pool(p.pool, .Some(e.wallet))? }
     let .Some(position) = found else { return .None }
     if !position.pool.is_cl() { return .None }
-    if position.is_alm() { fail bad("position is managed by an on-chain ALM already; remove it from the config") }
+
     e.slots[i].snapshot = .Some(Snapshot { position: position.clone(), read_ms: now })
     .Some(position)
 }
@@ -345,7 +345,7 @@ priv fn execute_rebalance(mut e: AlmEngine, i: u64, range: TickRange) -> Vec<str
     e.client.invalidate()
     let fresh = e.client.get_pool_by_address(p.pool)? ?? fail bad("pool vanished from the catalog")
     let quote = fit_deposit(e.client, fresh, range, received(e, pool, before)?, "deposit quote exceeds available funds on both sides; aborting", "deposit amounts are dust; aborting")?
-    let deposits = send_phase(mut e, i, symbol, "deposit", e.client.deposit(quote, 30.0, p.slippage)?)?
+    let deposits = send_phase(mut e, i, symbol, "deposit", e.client.deposit(quote, 30.0, p.slippage, false)?)?
     for h in deposits { hashes.push(h.clone()) }
 
     let minted = find_minted(mut e, i, fresh, range, deposits)?
