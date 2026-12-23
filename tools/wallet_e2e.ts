@@ -294,7 +294,7 @@ async function reconcile() {
   await attempt('--step 2 --hash 0x12', [], 'must be a 0x transaction hash')
   await attempt(`--step 2 --hash ${hashOf(1)}`, [], 'Step 1 already has this hash')
   await attempt('--step 2 --not-sent', ['n'], 'never sent?')
-  await attempt('--step 2 --not-sent', ['\u0003'], 'cancelled')
+  await attempt('--step 2 --not-sent', ['\u0003'], 'Cancelled.')
   const piped = Bun.spawnSync([aero!, 'executions', 'reconcile', '--id', id, '--step', '2', '--not-sent'], { stdin: new TextEncoder().encode('y\n'), env: { ...process.env, SUGAR_WALLET_DIR: h.dir } })
   check('a piped yes is not a confirmation', piped.exitCode !== 0 && piped.stderr.toString().includes('interactive terminal') && JSON.stringify(h.journal(id)) === before)
   for (const command of ['cancel', 'resume']) {

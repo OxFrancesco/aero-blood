@@ -269,7 +269,7 @@ priv fn run_command(tree: Command, move typed: Matches) needs { AlmHost, WalletI
 /// An error as the person at the terminal, or a script's log, should read it.
 priv fn tell_error(e: Error, chain: u64) needs { std.sys.Stdio, std.sys.Env } {
     // Requests name their values with underscores, and people type flags.
-    if e.message == "cancelled" { std.sys.Stdio.eprintln("Cancelled. Nothing was sent."); return }
+    if e.message == "cancelled" { std.sys.Stdio.eprintln("Cancelled."); return }
     let text = e.explain(chain)
     for a in ACTIONS { for p in a.request_params() { if p.name.contains("_") { text = text.replace(p.name, "--${kebab(p.name)}") } } }
     let color = std.sys.Stdio.is_tty(2) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
