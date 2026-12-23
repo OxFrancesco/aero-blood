@@ -194,7 +194,7 @@ priv fn query_text(text: str) -> str {
     out
 }
 
-priv fn relay_dial(url: str, seed: [u8; 32]) -> http.WsConn needs { Stop, WalletIo } fails { Error } {
+priv fn relay_dial(url: str, seed: [u8; 32]) -> http.WsConn needs { WalletIo } fails { Error } {
     let project = std.sys.Env.var("WALLETCONNECT_PROJECT_ID") ?? std.sys.Env.var("REOWN_PROJECT_ID") ?? WC_PROJECT
     let login = relay_login(seed, std.enc.hex_str(random_32()?), url, now_s())
     let link = "$url/?auth=$login&projectId=${query_text(project)}&ua=${query_text("wc-2/blood-$VERSION")}&useOnCloseEvent=true"
@@ -204,12 +204,12 @@ priv fn relay_dial(url: str, seed: [u8; 32]) -> http.WsConn needs { Stop, Wallet
     try { http.WsConn.connect(link, [], .None, config)? } catch { e => fail bad("could not reach the WalletConnect relay: ${terminal_text(std.text.show(e).replace(login, "[login]"))}") }
 }
 
-priv fn relay_open(seed: [u8; 32]) -> Relay needs { Stop, WalletIo } fails { Error } {
+priv fn relay_open(seed: [u8; 32]) -> Relay needs { WalletIo } fails { Error } {
     let url = relay_url()
     Relay { url, seed, conn: relay_dial(url, seed)?, heard: std.sys.Clock.now() }
 }
 
-priv fn relay_close(move r: Relay) needs { Stop, WalletIo } {
+priv fn relay_close(move r: Relay) needs { WalletIo } {
     let Relay { conn, .. } = move r
     conn.close(http.WsClose.normal(), 1000)
 }
@@ -228,7 +228,7 @@ priv fn relay_id(mut r: Relay, digits: u64) -> u64 needs { std.sys.Clock, std.sy
     id
 }
 
-priv fn relay_write(mut r: Relay, text: str) needs { Stop, WalletIo } fails { Error } {
+priv fn relay_write(mut r: Relay, text: str) needs { WalletIo } fails { Error } {
     try { r.conn.send_text(text, std.sys.Clock.now() + WC_CALL_MS * 1_000_000)? } catch { _ => fail bad("lost the WalletConnect relay") }
 }
 
@@ -240,6 +240,7 @@ priv fn relay_read(mut r: Relay, until: u64) -> Option<str> needs { Stop, Wallet
         let event: Result<Option<http.WsEvent>, http.WsConnError> = try r.conn.next_event(std.num.min(until, now + 200_000_000))
         match move event {
             .Ok(.Some(.Message(.Text(text)))) => { r.heard = std.sys.Clock.now(); return .Some(text) }
+            .Ok(.Some(.Closed(.Clean(.Status { code, reason })))) => fail bad("the WalletConnect relay closed the connection: ${terminal_text(reason)} (code $code)")
             .Ok(.Some(.Closed(_))) | .Ok(.None) => fail bad("lost the WalletConnect relay")
             .Ok(.Some(_)) => { r.heard = std.sys.Clock.now() }
             .Err(e) => { if !(e is .Transport(.Timeout {})) { fail bad("lost the WalletConnect relay") } }
@@ -264,9 +265,9 @@ priv fn relay_receive(mut r: Relay, topic: str, sealed: str) {
 }
 
 /// Files one text from the relay: an answer to a request, or a message to acknowledge.
-priv fn relay_file(mut r: Relay, text: str) needs { Stop, WalletIo } fails { Error } {
+priv fn relay_file(mut r: Relay, text: str) needs { WalletIo } fails { Error } {
     let ack = ""
-    let read: Option<()> = try {
+    let _read: Option<()> = try {
         let doc = std.json.Cursor.new(std.bytes.of_str(text))
         let id = std.text.from_utf8_slice(doc.field("id")?.raw()?)?
         if doc.str_or("method", "")? == "irn_subscription" {
@@ -336,10 +337,13 @@ priv fn relay_next(mut r: Relay, until: u64) -> Option<Note> needs { Stop, Walle
         if !r.inbox.is_empty() { return .Some(r.inbox.remove(0) ?? return .None) }
         let step: Result<Option<str>, Error> = try relay_read(mut r, until)
         match move step {
-            .Ok(.Some(text)) => { let filed: Option<()> = try { relay_file(mut r, text)? } }
+            .Ok(.Some(text)) => { let _filed: Option<()> = try { relay_file(mut r, text)? } }
             .Ok(.None) => return .None
             .Err(e) => {
                 if Stop.requested() { fail bad(e.message) }
+                if std.sys.Clock.now() >= until { return .None }
+                // A relay that keeps closing isn't hammered.
+                pause(500)
                 relay_renew(mut r)?
             }
         }
@@ -349,10 +353,7 @@ priv fn relay_next(mut r: Relay, until: u64) -> Option<Note> needs { Stop, Walle
 priv fn relay_seal(r: Relay, topic: str, text: str) -> str needs { std.sys.Random } fails { Error } {
     for t in r.topics {
         if t.name != topic { continue }
-        let raw = try { std.sys.Random.bytes(12)? } catch { std.os.Errno { .. } => fail bad("no random bytes available") }
-        let nonce = [0u8; 12]
-        for i in 0..12 { nonce[i] = raw[i] }
-        return seal_envelope(t.key, nonce, text)?
+        return seal_envelope(t.key, fresh_nonce()?, text)?
     }
     fail bad("no key for this WalletConnect topic")
 }
@@ -421,7 +422,7 @@ priv fn pair(mut r: Relay, chain_id: u64, show: str -> () from { show }) -> Sess
         if note.topic == topic && m.method.is_empty() && m.id == id && key.is_none() {
             if m.result.is_empty() { fail bad("${m.error} (code ${m.code})") }
             let answer: Option<str> = try { std.json.Cursor.new(std.bytes.of_str(m.result)).field("responderPublicKey")?.as_str()? }
-            responder = answer ?? fail bad("the wallet sent an unreadable approval")
+            responder = answer ?? fail bad("the wallet _sent an unreadable approval")
             let shared = session_key(private, bytes_32(responder)?)?
             key = .Some(shared)
             session_topic = relay_subscribe(mut r, shared)?
@@ -442,7 +443,7 @@ priv fn settled_session(seed: [u8; 32], topic: str, key: [u8; 32], responder: st
         let peer = controller.field("metadata")?.str_or("name", "")?
         (controller.field("publicKey")?.as_str()?, Session { seed, topic: topic.clone(), key, expires_s: doc.field("expiry")?.as_u64()?, namespaces: raw_field(doc, "namespaces")?, peer: clean_peer(peer) })
     }
-    let .Some(session) = found else { fail bad("the wallet sent unreadable session terms") }
+    let .Some(session) = found else { fail bad("the wallet _sent unreadable session terms") }
     if std.text.lower(session.0) != std.text.lower(responder) { fail bad("the session terms come from a different wallet") }
     session.1.clone()
 }
@@ -461,7 +462,7 @@ pub fn connect_wallet_connect(chain_id: u64, show: str -> () from { show }) -> S
     defer relay_close(move r)
     let session = pair(mut r, chain_id, show)?
     let record = try { session_record(session, .Some(chain_id), .None, now_s())? } catch {
-        Error { message, .. } => { let told: Option<()> = try { say_goodbye(mut r, session.topic)? }; fail bad(message) }
+        Error { message, .. } => { let _told: Option<()> = try { say_goodbye(mut r, session.topic)? }; fail bad(message) }
     }
     let _ = remove_wallet_file("browser-wallet.json")?
     save_session(session, record)?
@@ -476,7 +477,7 @@ priv fn say_goodbye(mut r: Relay, topic: str) needs { Stop, WalletIo } fails { E
 /// Ends the session on both sides. The wallet hears it only if the relay can be reached.
 pub fn disconnect_wallet_connect() -> bool needs { Stop, WalletIo } fails { Error } {
     if load_session() is .Some(s) {
-        let told: Option<()> = try {
+        let _told: Option<()> = try {
             let r = relay_open(s.seed)?
             defer relay_close(move r)
             let _ = relay_subscribe(mut r, s.key)?
@@ -523,7 +524,7 @@ priv fn phone_catch_up(mut p: Phone, chain_id: u64) needs { Stop, WalletIo } fai
     if topic != p.session.topic { fail bad("the saved WalletConnect session is damaged; run: aero wallet connect") }
     let missed = relay_call(mut p.relay, "irn_batchFetchMessages", "{\"topics\":[\"$topic\"]}")?
     let kept: Vec<(u64, str)> = []
-    let read: Option<()> = try {
+    let _read: Option<()> = try {
         let list = std.json.Cursor.new(std.bytes.of_str(missed)).field("messages")?
         while list.next_elem()? is .Some(m) { kept.push((m.u64_or("publishedAt", 0)?, m.field("message")?.as_str()?)) }
     }
@@ -546,7 +547,7 @@ priv fn phone_listen(mut p: Phone, until: u64) needs { Stop, WalletIo } fails { 
 
 priv fn phone_reply(mut p: Phone, id: u64, tag: u64) needs { Stop, WalletIo } {
     let topic = p.session.topic.clone()
-    let sent: Option<()> = try { relay_publish(mut p.relay, topic, "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":true}", tag, 86_400, false, id)? }
+    let _sent: Option<()> = try { relay_publish(mut p.relay, topic, "{\"id\":$id,\"jsonrpc\":\"2.0\",\"result\":true}", tag, 86_400, false, id)? }
 }
 
 priv fn phone_revoke(mut p: Phone, why: str) needs { std.sys.Env, std.sys.Fs } fails { Error } {

@@ -187,7 +187,7 @@ priv fn lock_wallet(chain_id: u64, sender: Address) -> str needs { std.sys.Env, 
     path
 }
 
-priv fn unlock_wallet(path: str) needs { std.sys.Fs } { let done: Option<()> = try { std.sys.Fs.remove(path)? } }
+priv fn unlock_wallet(path: str) needs { std.sys.Fs } { let _done: Option<()> = try { std.sys.Fs.remove(path)? } }
 
 /// Hides RPC addresses, which can carry API keys.
 pub fn hide_urls(text: str) -> str {

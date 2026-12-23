@@ -24,7 +24,7 @@ priv fn serve_until(mut b: Bridge, done: std.sync.Atomic<bool>) needs { std.sys.
 /// Sends raw bytes and returns everything the server answers.
 priv fn raw_request(port: u16, text: str) -> str needs { std.sys.Net } {
     let reply = std.bytes.Bytes.new()
-    let done: Option<()> = try {
+    let _done: Option<()> = try {
         let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
         defer std.sys.Net.close_quiet(move fd)
         std.sys.Net.send(fd, std.bytes.of_str(text))?
@@ -56,7 +56,7 @@ priv fn page_read(mut c: http.WsConn) -> str needs { TestNet } {
     }
 }
 
-priv fn page_say(mut c: http.WsConn, text: str) needs { TestNet } { let sent: Option<()> = try { c.send_text(text, soon())? } }
+priv fn page_say(mut c: http.WsConn, text: str) needs { TestNet } { let _sent: Option<()> = try { c.send_text(text, soon())? } }
 
 /// What a client that says one thing gets back.
 priv fn say_once(port: u16, headers: [(str, str)], text: str) -> str needs { TestNet } {
@@ -231,10 +231,9 @@ priv fn answers(script: Vec<str>, wait_ms: u64, account: str) -> (Vec<Answer>, V
     let token = b.token.clone()
     let tx = test_tx()?
     let got: Vec<Answer> = []
-    let connected = false
     let seen = scope {
         let t = fork { play_page(port, token, account, script) }
-        connected = (try b.connected(3000)).is_ok()
+        let _ready: Option<Address> = try { b.connected(3000)? }
         for step in script { if step != "switch-first" { got.push(b.ask(tx, 8453, wait_ms)) } }
         if script.contains("switch-first") { while b.why_stopped().is_empty() { let _ = b.pump(5) } }
         bridge_stop(mut b, "done")

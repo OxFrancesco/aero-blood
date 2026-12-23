@@ -79,7 +79,7 @@ pub fn Bridge.open(chain_id: u64, expected: Option<Address>) -> Bridge needs { S
     } catch { std.sys.IoError { kind, path } => fail io_text("could not start the wallet page", std.sys.IoError { kind, path }) }
 }
 
-priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } { let done: Option<()> = try { std.sys.Poll.close(mut p)? } }
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } { let _done: Option<()> = try { std.sys.Poll.close(mut p)? } }
 
 /// The link that opens the page. Whoever has it can offer an account to this program.
 pub fn Bridge.link(b: Bridge) -> str { "http://127.0.0.1:${b.port}/#${b.token}" }
@@ -93,7 +93,7 @@ pub fn Bridge.close(move b: Bridge, why: str) needs { std.sys.Clock, std.sys.Net
     bridge_stop(mut b, why)
     let until = std.sys.Clock.now() + 500_000_000
     while bridge_has_output(b) && std.sys.Clock.now() < until {
-        for i in 0..b.tabs.len() { tab_flush(mut b.tabs[i]) }
+        for t in mut b.tabs { let _ = tab_flush(mut t) }
         std.sys.Clock.sleep(std.time.millis(5))
     }
     let Bridge { listener, poller, tabs, .. } = move b
@@ -101,7 +101,7 @@ pub fn Bridge.close(move b: Bridge, why: str) needs { std.sys.Clock, std.sys.Net
     std.sys.Net.close_quiet(move listener)
     tabs.drain_with { move t =>
         let Tab { fd, .. } = move t
-        let done: Option<()> = try { std.sys.Net.shutdown_write(fd)? }
+        let _done: Option<()> = try { std.sys.Net.shutdown_write(fd)? }
         std.sys.Net.close_quiet(move fd)
     }
 }
@@ -150,7 +150,7 @@ priv fn tab_flush(mut t: Tab) -> bool needs { std.sys.Net } {
 priv fn tab_reply(mut t: Tab, status: u16, content_type: str, body: str) needs { std.sys.Clock } {
     let now = http.date_header(std.sys.Clock.wall())
     let r = http.begin_response(mut t.output, status, now)
-    let typed = http.push_header(mut t.output, r, "Content-Type", content_type)
+    let _typed = http.push_header(mut t.output, r, "Content-Type", content_type)
     http.push_header_lines(mut t.output, r, PAGE_HEADERS)
     http.push_header_lines(mut t.output, r, "Connection: close\r\n")
     let out = http.begin_body_sized(mut t.output, move r, body.len())
@@ -206,7 +206,7 @@ priv fn bridge_http(mut b: Bridge, i: u64) needs { std.sys.Clock } {
 }
 
 /// Reads the frames in tab `i`. Browsers send these short messages whole and masked.
-priv fn bridge_frames(mut b: Bridge, i: u64) needs { std.sys.Clock } {
+priv fn bridge_frames(mut b: Bridge, i: u64) {
     while b.tabs[i].state is .Waiting | .Page {
         let step = http.ws_decode_frame(b.tabs[i].input, MESSAGE_LIMIT)
         match step {
@@ -333,7 +333,7 @@ priv fn bridge_accept(mut b: Bridge) needs { std.sys.Clock, std.sys.Net, std.sys
 priv fn bridge_drop(mut b: Bridge, i: u64) needs { std.sys.Net, std.sys.Poll } {
     let gone = b.tabs.swap_remove(i) ?? return
     let Tab { fd, .. } = move gone
-    let done: Option<()> = try {
+    let _done: Option<()> = try {
         std.sys.Poll.deregister(mut b.poller, fd.borrow().raw_fd())?
         std.sys.Net.shutdown_write(fd)?
     }
@@ -420,7 +420,7 @@ priv fn open_link(link: str) needs { std.sys.Process } {
     command.args = ["-c", "$opener \"$$1\" >/dev/null 2>&1 &", "sh", link.clone()]
     command.stdout = .Null
     command.stderr = .Null
-    let done: Option<std.sys.Output> = try { std.sys.Process.run_status(command)? }
+    let _done: Option<std.sys.Output> = try { std.sys.Process.run_status(command)? }
 }
 
 /// Opens the page and waits up to two minutes for a wallet. Close the result.
@@ -454,6 +454,6 @@ priv fn ask_browser(mut b: Bridge, tx: Tx, chain_id: u64, address: Address) -> A
     say_err("Approve the transaction in ${b.peer}.")
     let answer = b.ask(tx, chain_id, 300_000)
     // A wallet that disconnects or switches accounts has to be selected again.
-    if b.ended { let gone: Option<bool> = try { remove_wallet_file("browser-wallet.json")? } }
+    if b.ended { let _gone: Option<bool> = try { remove_wallet_file("browser-wallet.json")? } }
     answer
 }

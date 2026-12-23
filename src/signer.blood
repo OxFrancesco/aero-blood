@@ -34,7 +34,7 @@ priv fn open_watcher() -> std.sys.SignalWatcher needs { std.sys.Signals } fails 
     try { std.sys.Signals.open(watched)? } catch { std.sys.IoError { .. } => fail bad("could not watch for Ctrl+C") }
 }
 
-priv fn close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let done: Option<()> = try { std.sys.Signals.close(move w)? } }
+priv fn close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _done: Option<()> = try { std.sys.Signals.close(move w)? } }
 
 priv fn saw_signal(w: std.sys.SignalWatcher, seen: std.sync.Atomic<bool>) -> bool needs { std.sys.Signals } {
     let got: Option<std.sys.Signal> = std.sys.Signals.try_recv(w) ?? .None
