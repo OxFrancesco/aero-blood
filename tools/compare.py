@@ -22,6 +22,7 @@ def run(argv, case, home):
     env = {'PATH': os.environ['PATH'], 'HOME': home, 'TZ': 'UTC', 'AERO_INDEX_DIR': f'{home}/indices', 'SUGAR_WALLET_DIR': f'{home}/wallet'}
     for chain in ('10', '130', '1135', '8453', '42220'):
         env[f'SUGAR_RPC_URI_{chain}'] = f'{PROXY}/{chain}'
+    if 'SUGAR_QUOTE_CALL_BYTES' in os.environ: env['SUGAR_QUOTE_CALL_BYTES'] = os.environ['SUGAR_QUOTE_CALL_BYTES']
     env.update(case.get('env', {}))
     if case.get('clock', True):
         # Time passes at a thousandth of its speed, so both versions build the same deadlines.
@@ -55,10 +56,12 @@ def main():
     only = opt('--only', None)
     if only: cases = [c for c in cases if only in json.dumps(c)]
     show = int(opt('--show', 6))
-    same = failed = 0
+    same = failed = own = 0
     with ThreadPoolExecutor(int(opt('--jobs', 3))) as pool:
         for case, (ts, blood) in pool.map(one, cases):
             if ts == blood and 'timeout' not in [r[0] for r in ts]: same += 1; continue
+            # Help, errors, guides and completions are this CLI's own text. Exit codes still match.
+            if 'differs' in case and [r[0] for r in ts] == [r[0] for r in blood]: own += 1; continue
             failed += 1
             if failed > show: continue
             print('DIFF', ' && '.join(' '.join(s) for s in case['steps'])[:200])
@@ -70,7 +73,7 @@ def main():
                     k = next((i for i, (p, q) in enumerate(zip(la, lb)) if p != q), min(len(la), len(lb)))
                     print(f'   {name} line {k + 1}: ts    {la[k][:170] if k < len(la) else "<end>"!r}')
                     print(f'   {" " * len(name)}      {" " * len(str(k + 1))}  blood {lb[k][:170] if k < len(lb) else "<end>"!r}')
-    print(f'{same} identical, {failed} different, {len(cases)} cases')
+    print(f'{same} identical, {own} with their own text and the same exit code, {failed} different, {len(cases)} cases')
     sys.exit(1 if failed else 0)
 
 main()

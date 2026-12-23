@@ -2,6 +2,8 @@
 
 The TypeScript version is `packages/sugar` in OxFrancesco/BeeGreat, with the review fixes of December 2026. **Same** means the command corpus or a harness compared both versions exactly. **Works** means it was tested, but not compared output for output.
 
+Since December 2026 this CLI has its own short forms, terminal output, help and error texts. **Same** below still holds for every command line the TypeScript CLI accepts: piped, or with `--json`, it prints the same JSON.
+
 ## Commands
 
 | Command | Flags | State | Notes |
@@ -45,19 +47,46 @@ The TypeScript version is `packages/sugar` in OxFrancesco/BeeGreat, with the rev
 | `aero executions resume` | `--id` | Works |  |
 | `aero executions cancel` | `--id` | Works |  |
 | `aero executions reconcile` | `--id` `--step` `--hash` `--not-sent` | Works |  |
-| `aero guide` | none | Same |  |
+| `aero guide` | none | Works | The texts are this CLI's own. |
+| `aero balances` | `--chain` `--owner` | Not in TypeScript | The native and listed tokens a wallet holds. |
+| `aero lock` | as `create-venft` | Not in TypeScript | The new name of `create-venft`, which still works. |
 
 ### Global flags
 
 | Flag | State | Notes |
 |---|---|---|
-| `--help`, `-h` | Same | |
+| `--help`, `-h` | Works | Own layout, with short forms and examples first. |
+| `--json` | Not in TypeScript | Prints the JSON in a terminal too. |
 | `--version`, `-v` | Same | |
-| `--completions` | Same | bash, zsh, fish and sh. For `tcsh`, TypeScript exits silently and Blood says what is accepted. |
+| `--completions` | Works | bash, zsh, fish and sh, with the new commands and flags. |
 | `--wizard` | Works | One question for an on/off flag, where TypeScript asks two. |
 | `--log-level` | Same | For an unknown level, TypeScript exits silently and Blood says what is accepted. |
 
+### Short forms
+
+Plain words are read as below. An amount written this way is in whole tokens. An amount in a flag still counts the smallest unit unless `--use-decimals` is given, and giving the same value both ways is an error.
+
+| Command | Short form |
+|---|---|
+| `swap`, `quote` | `<amount> <from> <to>`, also `0.1 ETH to USDC` and `0.1 ETH/USDC` |
+| `pools` | `[token] [token]` or `ETH/USDC` |
+| `deposit` | `<pool> <amount> <token>`, or `ETH/USDC` to choose a pool in a terminal |
+| `withdraw` | `<position or pool> [50%]` |
+| `stake`, `unstake`, `claim-fees`, `claim-emissions` | `<position or pool>` |
+| `lock` | `<amount> <time>`, with times such as `2w`, `6m`, `4y` |
+| `stocks buy`, `stocks sell` | `<amount> <stock>` in either order |
+| `positions`, `balances` | `[address]` |
+| `epochs` | `<pool>` |
+| `index ...` | `<name> [weights]` |
+| `executions ...`, `alm recover`, `alm resolve` | `<id>`, and `<id> <step>` for `reconcile` |
+
+`--chain` also takes names such as `op`, and `-c` for short. `--slippage` and `--fraction` also take percentages. A slippage of 1 or more without `%` is refused.
+
 ### Deliberate differences
+
+- In a terminal, results are tables and sentences, plans are shown before the question, missing values are asked for, and `aero` alone opens the full-screen app.
+- A mistake prints what is wrong and what to write, on stderr. TypeScript prints the whole help on stdout first. The exit codes are the same.
+- Without a wallet, transaction commands say so before anything else.
 
 - Negative numbers can follow a flag with a space: `--tick-lower -196000`. TypeScript only takes `--tick-lower=-196000`.
 - Failed pool reads in the ALM name the read instead of printing viem's text.
@@ -65,7 +94,7 @@ The TypeScript version is `packages/sugar` in OxFrancesco/BeeGreat, with the rev
 
 ## Known differences in output
 
-- `--completions tcsh` and an unknown `--log-level`: TypeScript exits silently, Blood says what is accepted.
+- Help, errors, guides and completions. In `tests/offline.json` these cases are marked `differs`, and only their exit codes are compared.
 - A chain read that the RPC refuses: both fail with exit code 1. TypeScript sometimes prints the RPC's own message with the request body, Blood prints `RPC read <name> failed`.
 - Lisk was not compared. No free public RPC answered for it in December 2026.
 

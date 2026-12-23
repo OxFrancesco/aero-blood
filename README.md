@@ -14,29 +14,47 @@ This port targets the contracts from before Aerodrome and Velodrome became [Aero
 
 Building requires Blood 0.0.19, `clang` 16 or newer, `lld` and `libsecp256k1`, packaged as `libsecp256k1-dev` on Debian. `package.blood` sets the entry point to `aero.main` and links `secp256k1` through FFI.
 
-Build the binary and run a first read command on Base:
+Build the binary, price a swap, or open the full-screen app:
 
 ```sh
 blood build -o aero
-./aero quote --from-token ETH --to-token USDC --amount 0.1 --use-decimals
+./aero quote 0.1 ETH USDC
+./aero
 ```
 
 ## Using the CLI
 
-Aerodrome and Velodrome commands default to Base, chain ID 8453. Pass `--chain <id>` to select another supported chain: 10, 130, 252, 1135, 1868, 5330, 8453, 34443, 42220 or 57073. Run `./aero --help` or `./aero <command> --help` for flags, `./aero guide` for walkthroughs, `--wizard` for interactive prompts and `--completions bash|zsh|fish|sh` for shell completions.
-
 ```sh
-./aero pools --token0 ETH --token1 USDC --full --limit 5
-./aero quote --from-token ETH --to-token USDC --amount 0.1 --use-decimals
-./aero swap --from-token USDC --to-token AERO --amount 25 --use-decimals --wallet 0xYOUR_ADDRESS --dry-run
-./aero deposit --pool 0xPOOL --amount0 100 --tick-lower -196000 --tick-upper -190000 --use-decimals --wallet 0xYOUR_ADDRESS --dry-run
+./aero swap 25 USDC AERO                  # review the plan, then confirm
+./aero swap 25 USDC AERO --dry-run --wallet 0xYOUR_ADDRESS
+./aero pools ETH USDC                     # the largest first
+./aero deposit 0xPOOL 100 USDC            # the other amount is worked out
+./aero positions
+./aero withdraw 12345 50%
+./aero balances --chain op
 ```
 
-Read commands print JSON to stdout. Transaction commands print the chain, sender, plan summary and per-step progress to stderr, then print the final JSON result to stdout so scripts can pipe stdout.
+Leave a value out and `aero` asks for it when it runs in a terminal. `./aero --help` lists the commands, `./aero <command> --help` shows one, and `./aero guide` has short guides.
 
-Pass `--dry-run` to print an unsigned transaction plan on stdout without signing. A transaction command also prints an unsigned plan when no wallet is connected and you pass `--wallet`, or when `--wallet` differs from the connected wallet. Hints about connecting a wallet go to stderr.
+Commands use Base unless you pass `--chain`, which takes a name (`base`, `op`, `celo`, `unichain`, `lisk`, `mode`, `ink`, `soneium`, `fraxtal`, `superseed`) or a chain ID.
 
-Set `SUGAR_RPC_URI_<chain>` to override the public RPC for one chain, such as `SUGAR_RPC_URI_8453`. Set `SUGAR_RPC_URI` without a suffix to override every chain.
+### For scripts
+
+Results are readable in a terminal and JSON when the output is piped. `--json` prints the JSON in a terminal too. Every command line of the TypeScript CLI works and prints the same JSON:
+
+```sh
+./aero quote --from-token ETH --to-token USDC --amount 0.1 --use-decimals | jq .amount_out
+```
+
+`--amount` counts the token's smallest unit unless `--use-decimals` is given. An amount without a flag, as in `aero swap 0.1 ETH USDC`, is always in whole tokens. In a terminal, `aero` says so when it reads an amount in the smallest unit.
+
+`--dry-run` prints an unsigned plan and signs nothing. A transaction command also stops at the plan when no wallet is connected and you pass `--wallet`, or when `--wallet` isn't the connected wallet. Without a terminal to confirm in, sending needs `--yes`.
+
+### Networks and the list cache
+
+`aero` reads free public endpoints and tries another one when the first is busy. Set `SUGAR_RPC_URI_<chain ID>`, such as `SUGAR_RPC_URI_8453`, to use your own for one chain, or `SUGAR_RPC_URI` for all.
+
+The lists of pools and tokens are kept in `~/.cache/aero` for six hours. Prices, balances and quotes always come from the chain. `SUGAR_NO_CACHE=1` turns this off.
 
 Three wallet kinds can sign reviewed plans, and all wallet files live in `~/.config/sugar-ts` or `SUGAR_WALLET_DIR`:
 
@@ -106,7 +124,7 @@ Pass `.Some(owner)` to `aero.Client.new` to build unsigned transactions with met
 
 Command parity uses five JSON corpora in `tests/`:
 
-- `tests/offline.json` covers help, errors, guides, completions, wallets and indices without a clock.
+- `tests/offline.json` covers help, errors, guides, completions, wallets and indices without a clock. Cases marked `differs` print this CLI's own text, so only their exit codes are compared.
 - `tests/base.json` covers Base commands recorded on 22 December 2026.
 - `tests/october.json` covers Base and OP commands at 8 October 2026 12:00 UTC, with live gauges, staked positions and epochs.
 - `tests/alm.json` covers ALM commands.
@@ -115,7 +133,7 @@ Command parity uses five JSON corpora in `tests/`:
 Each verification tool in `tools/` runs from the repository root:
 
 - `tools/proxy.ts` records or replays JSON-RPC answers so both CLIs see the same chain: `bun tools/proxy.ts record <dir> <port>` or `bun tools/proxy.ts replay <dir> <port>`.
-- `tools/compare.py` runs a corpus through both the TypeScript and Blood CLIs with `libfaketime` and reports any stdout, stderr or exit-code difference: `python3 tools/compare.py tests/base.json`.
+- `tools/compare.py` runs a corpus through both the TypeScript and Blood CLIs with `libfaketime` and reports any stdout, stderr or exit-code difference: `SUGAR_QUOTE_CALL_BYTES=1024 python3 tools/compare.py tests/base.json`. The setting makes Blood group quotes as the recordings did.
 - `tools/official.py` compares Blood CLI reads against Velodrome's official Python SDK on the same recorded proxy answers: `AERO=./aero PROXY=http://127.0.0.1:8598 <venv>/bin/python tools/official.py positions epochs pools`.
 - `tools/sdk_calls.ts` calls 48 SDK methods the CLI cannot reach and prints one line per call to diff against `AERO_SDK_CALLS=1 blood test src/sdk_calls_tests.blood --show-output`: `TS_PACKAGE=<BeeGreat>/packages/sugar bun tools/sdk_calls.ts`.
 - `tools/bench.py` measures startup, recorded commands, peak memory, sizes, build times, line counts and live reads across both CLIs, with raw results in docs/benchmarks: `TS_PACKAGE=<BeeGreat>/packages/sugar AERO=./aero python3 tools/bench.py startup out.json`.
@@ -130,7 +148,7 @@ Run `blood test` for the Blood test suite in `src/`, and run `bun <aero-blood>/t
 | Core types, ABI, math and RPC | `address.blood`, `abi.blood`, `types.blood`, `models.blood`, `num.blood`, `error.blood`, `rpc.blood`, `json_out.blood` |
 | Chain config and tokens | `config.blood`, `known_tokens.blood` |
 | SDK client and protocol actions | `client.blood`, `quotes.blood`, `planner.blood`, `transactions.blood`, `venfts.blood`, `superswap.blood`, `stocks.blood` |
-| CLI, wizard, completions and guides | `main.blood`, `actions.blood`, `schema.blood`, `cli_tree.blood`, `cli_parser.blood`, `tokens_cli.blood`, `wizard.blood`, `completions.blood`, `guides.blood`, `terminal.blood` |
+| CLI, wizard, completions and guides | `main.blood`, `actions.blood`, `schema.blood`, `cli_tree.blood`, `cli_parser.blood`, `shorthand.blood`, `prompts.blood`, `pretty.blood`, `spinner.blood`, `aim.blood`, `tokens_cli.blood`, `wizard.blood`, `completions.blood`, `guides.blood`, `terminal.blood` |
 | Wallets, signing and journal | `wallet_store.blood`, `wallet_crypto.blood`, `bip39_words.blood`, `browser_wallet.blood`, `wallet_page.blood`, `walletconnect.blood`, `walletconnect_crypto.blood`, `qr.blood`, `signer.blood`, `send.blood` |
 | Self-hosted ALM | `alm_commands.blood`, `alm_config.blood`, `alm_chain.blood`, `alm_engine.blood`, `alm_state.blood`, `alm_recovery.blood`, `strategy.blood`, `rebalance.blood`, `simulate.blood`, `notify.blood` |
 | Terminal interface | `tui_app.blood`, `tui_screens.blood`, `tui_draw.blood`, `tui_chart.blood`, `tui_data.blood`, `tui_worker.blood`, `tui_run.blood` |
