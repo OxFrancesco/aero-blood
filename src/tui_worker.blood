@@ -142,7 +142,7 @@ layer std.sys.Tty.Refused: std.sys.Tty {
 /// The key of a list's snapshot.
 pub fn list_key(list: List, chain: u64, wallet: str) -> str {
     match list {
-        .Pools => "aero_pools:$chain"
+        .Pools => "aero_pools2:$chain"
         .Paid => "aero_paid:$chain"
         .Stakes => "aero_stakes:$chain:$wallet"
         .Positions => "aero_positions:$chain:$wallet"
@@ -580,8 +580,8 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
             if saved_answer(key, 300_000) is .Some(s) {
                 let old: Option<Llama> = try { std.json.decode<Llama>(s.0)? }
                 if old is .Some(o) {
-                    if s.2 && !fresh { return .Llama(.Some(o.clone())) }
                     let _ = out.send(Message { worker, id: t.id, generation: t.generation, wallet: t.wallet.clone(), saved_ms: s.1, last: false, answer: .Llama(.Some(o.clone())) })
+                    if s.2 && !fresh { return .Llama(.None) }
                 }
             }
             let report = load_llama()?
@@ -593,8 +593,8 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
             if saved_answer(key, 300_000) is .Some(s) {
                 let old: Option<Dune> = try { std.json.decode<Dune>(s.0)? }
                 if old is .Some(o) {
-                    if s.2 && !fresh { return .Dune(.Some(o.clone())) }
                     let _ = out.send(Message { worker, id: t.id, generation: t.generation, wallet: t.wallet.clone(), saved_ms: s.1, last: false, answer: .Dune(.Some(o.clone())) })
+                    if s.2 && !fresh { return .Dune(.None) }
                 }
             }
             let report = load_dune(t.chain)?

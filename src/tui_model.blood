@@ -34,6 +34,8 @@ pub struct PoolInfo {
     pub wrapped: u64 = 2
     /// Both tokens are listed and both sides hold real value, so the TVL can be believed.
     pub sound: bool = true
+    /// Its figures belong in the totals of its chain.
+    pub counted: bool = true
 }
 
 /// `, 12% a year,` or nothing when there's no rate.
@@ -137,7 +139,7 @@ pub fn pool_info(p: Pool, s: ChainSettings) -> PoolInfo {
         d0: p.token0.decimals, d1: p.token1.decimals, kind: p.kind, fee: u256_to_f64(p.pool_fee) / 10_000.0,
         tvl: p.tvl, price, r0, r1, usd0, usd1, gauge: p.gauge_alive, apr: p.apr, fee_apr: p.fee_apr, volume: p.volume, fees: p.total_fees,
         wrapped: if p.token0.address == s.wrapped_native { 0 } else if p.token1.address == s.wrapped_native { 1 } else { 2 },
-        sound: believable(p),
+        sound: believable(p), counted: in_totals(p),
     }
 }
 
@@ -157,6 +159,9 @@ pub fn mispriced(p: Pool) -> bool {
     let least = std.num.min(a.in_stable, b.in_stable)
     if p.kind == -1 { least < p.tvl * 0.2 } else { least < p.tvl * 0.0001 }
 }
+
+/// Whether a pool counts in totals. A token nobody can sell would otherwise lead every ranking.
+pub fn in_totals(p: Pool) -> bool { !mispriced(p) || p.gauge_alive }
 
 /// Pools worth listing, the believable ones first and then by TVL.
 pub fn pool_infos(pools: [Pool], s: ChainSettings) -> Vec<PoolInfo> {

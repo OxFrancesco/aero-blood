@@ -118,7 +118,7 @@ An explicitly connected external wallet takes precedence over a local encrypted 
 
 ## Terminal interface
 
-Run `./aero` in a terminal or `./aero tui` to open the full-screen interface. It starts on Swap and places seven tabs across the top:
+Run `./aero` in a terminal or `./aero tui` to open the full-screen interface. It opens on a start screen with the Aero mark and the current network's TVL, 24-hour volume, and 24-hour fees. While pools load, the start screen shows how many chain reads have finished. Its menu opens the seven tabs:
 
 - Swap fetches live quotes as you type and shows a review screen before sending.
 - Pools searches pools by token or address, filters by pool type, sorts by TVL, volume, AERO return, fee return, or name, shows a details panel on wide terminals, and offers price range presets for concentrated pools.
@@ -128,7 +128,7 @@ Run `./aero` in a terminal or `./aero tui` to open the full-screen interface. It
 - Analytics shows five chart pages, Health, Rewards, Pools, AERO, and Rivals. It combines 24-hour on-chain data, DefiLlama data across all networks without a key, and Dune data on Base when `DUNE_API_KEY` or `SUGAR_DUNE_API_KEY` is set. Dune loads only when you open the tab.
 - Wallet shows the active wallet, balances on the current network, and wallet setup actions.
 
-Press `1` to `7` to switch tabs when not typing, arrow keys to move, `enter` to select, `esc` to go back, `/` to search, `r` to refresh, `c` to switch networks, `?` for help, `ctrl+k` to jump anywhere, and `q` to quit. Mouse clicks and wheel scrolling work, and `shift+drag` selects text in most terminals.
+Press `1` to `7` to switch tabs when not typing, arrow keys to move, `enter` to select, `/` to search, `r` to refresh, `c` to switch networks, `?` for help, `ctrl+k` to jump anywhere, and `q` to quit. `esc` goes back one page, then to the tab bar, and then to the start screen. Mouse clicks and wheel scrolling work, and `shift+drag` selects text in most terminals.
 
 Every screen renders as rows of text, so the test suite drives key presses without a terminal or a network.
 
@@ -175,7 +175,7 @@ Pass `.Some(owner)` to `aero.Client.new` to build unsigned transactions with met
 
 ## How it is checked
 
-`blood test` runs 140 unit tests in `src/*_tests.blood`. They cover ABI and math helpers, CLI parsing and shorthands, wallet crypto and storage, browser and WalletConnect protocols, execution journals, ALM strategies and recovery, and the terminal interface.
+`blood test` runs 144 unit tests in `src/*_tests.blood`. They cover ABI and math helpers, CLI parsing and shorthands, wallet crypto and storage, browser and WalletConnect protocols, execution journals, ALM strategies and recovery, and the terminal interface.
 
 End-to-end tools in `tools/` exercise a compiled `aero` binary:
 
@@ -196,7 +196,7 @@ The ALM's signing path has not been run against the new Aero contracts, only its
 | CLI, wizard, completions and guides | `main.blood`, `actions.blood`, `schema.blood`, `cli_tree.blood`, `cli_parser.blood`, `shorthand.blood`, `prompts.blood`, `pretty.blood`, `spinner.blood`, `tokens_cli.blood`, `wizard.blood`, `completions.blood`, `guides.blood`, `terminal.blood` |
 | Wallets, signing and journal | `wallet_store.blood`, `wallet_crypto.blood`, `bip39_words.blood`, `browser_wallet.blood`, `wallet_page.blood`, `walletconnect.blood`, `walletconnect_crypto.blood`, `qr.blood`, `signer.blood`, `send.blood` |
 | Self-hosted ALM | `alm_commands.blood`, `alm_config.blood`, `alm_chain.blood`, `alm_engine.blood`, `alm_state.blood`, `alm_recovery.blood`, `strategy.blood`, `rebalance.blood`, `simulate.blood`, `notify.blood` |
-| Terminal interface | `tui_app.blood`, `tui_model.blood`, `tui_form.blood`, `tui_dialog.blood`, `tui_screens.blood`, `tui_analytics.blood`, `tui_draw.blood`, `tui_chart.blood`, `tui_data.blood`, `tui_worker.blood`, `tui_run.blood` |
+| Terminal interface | `tui_app.blood`, `tui_home.blood`, `tui_model.blood`, `tui_form.blood`, `tui_dialog.blood`, `tui_screens.blood`, `tui_analytics.blood`, `tui_draw.blood`, `tui_chart.blood`, `tui_data.blood`, `tui_worker.blood`, `tui_run.blood` |
 | Tests | `core_tests.blood`, `cli_tests.blood`, `wallet_tests.blood`, `browser_wallet_tests.blood`, `walletconnect_crypto_tests.blood`, `walletconnect_tests.blood`, `send_tests.blood`, `alm_tests.blood`, `alm_vector_tests.blood`, `tui_tests.blood` |
 
 ## Licences

@@ -251,8 +251,7 @@ pub fn build_onchain(pools: [Pool], ve: Option<VeStats>) -> Onchain {
     let best_any = -1.0
     let any_pool = ""
     for p in pools {
-        // A token nobody can sell would otherwise lead every ranking.
-        if mispriced(p) && !p.gauge_alive { continue }
+        if !in_totals(p) { continue }
         let s = Score {
             lp: p.lp.text(), symbol: p.symbol.clone(), kind: if p.is_cl() { "CL" } else if p.is_stable() { "sAMM" } else { "vAMM" }, is_cl: p.is_cl(),
             lane: lane_of(p.token0.symbol, p.token1.symbol), tvl: p.tvl, volume: p.volume, fees: p.total_fees, paid: p.staker_fees, directed: p.allocated,

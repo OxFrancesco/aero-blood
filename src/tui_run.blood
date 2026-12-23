@@ -45,6 +45,12 @@ priv fn press_of(ev: terminal.Event, input: [u8]) -> Option<Press> {
     }
 }
 
+/// Whether the terminal knows the sequence that sets its background. Others could print it.
+priv fn takes_colour() -> bool needs { std.sys.Env } {
+    let name = std.sys.Env.var("TERM") ?? ""
+    !(name.is_empty() || name == "linux" || name == "dumb" || name.starts_with("vt") || name.starts_with("screen") && std.sys.Env.var("TMUX").is_none())
+}
+
 /// Which terminal multiplexer the clipboard has to pass through.
 priv fn clipboard_path() -> terminal.Mux needs { std.sys.Env } {
     if std.sys.Env.var("TMUX").is_some() { .Tmux } else if (std.sys.Env.var("TERM") ?? "").starts_with("screen") { .Screen } else { .None }
@@ -150,7 +156,7 @@ pub fn run_tui() -> u8
         let w2 = fork { run_worker(2, three, answers, meter) }
         let a = App { home: true }
         // The window's own padding takes the page's colour, so there's no frame around the page.
-        let tinted = (std.sys.Env.var("TERM") ?? "") != "linux"
+        let tinted = takes_colour()
         if tinted { let _ = h.write(b"\x1b]11;#0a0c10\x1b\\") }
         let working = pump(mut h, mut a, one, two, three, answers, meter)
         if tinted { let _ = h.write(b"\x1b]111\x1b\\") }

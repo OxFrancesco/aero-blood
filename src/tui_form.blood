@@ -411,6 +411,7 @@ pub fn App.submit(mut a: App) {
     a.cancel(s.task)
     a.screens[at].task = a.ask(0, true, move job)
     a.screens[at].stage = .Running
+    a.screens[at].due_ms = 0
     a.screens[at].scroll = 0
 }
 

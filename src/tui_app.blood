@@ -77,6 +77,7 @@ pub const T_WALLET: u64 = 6
 
 pub const CHARTS: [str; 5] = ["Health", "Rewards", "Pools", "AERO", "Rivals"]
 pub const POOL_TYPES: [str; 4] = ["All", "Concentrated", "Volatile", "Stable"]
+pub const STOCK_SORTS: [str; 3] = ["catalog", "name", "worth"]
 pub const POOL_SORTS: [str; 5] = ["TVL", "volume", "AERO return", "fee return", "name"]
 
 /// One page. Every tab has a stack of them; the last one with a tab's number is on top.
@@ -176,6 +177,8 @@ pub struct App {
     pub frame_ms: u64 = 80
     /// The window is tall enough for space between fields.
     pub airy: bool = false
+    /// There is room for some space, but not for tall boxes.
+    pub loose: bool = false
     /// How far the last drawing was scrolled.
     pub shown_scroll: u64 = 0
     pub touched_ms: u64 = 0
@@ -217,6 +220,8 @@ pub struct App {
     pub dune: Option<Dune> = .None
     pub dune_busy: bool = false
     pub dune_error: str = ""
+    /// When the figures were read, for on-chain, DefiLlama and Dune.
+    pub figures_ms: [u64; 3] = [0, 0, 0]
     pub indices: Vec<StockIndex> = []
     // A wallet being created or restored
     pub phrase: str = ""
@@ -314,6 +319,8 @@ pub fn App.busy_list(a: App, l: List) -> bool {
 
 pub fn App.set_busy(mut a: App, l: List, on: bool) {
     match l { .Pools => { a.pools.busy = on }, .Positions => { a.positions.busy = on }, .Paid => { a.paid.busy = on }, .Stakes => { a.stakes.busy = on }, .Stocks => { a.stocks.busy = on }, .Holdings => { a.holdings.busy = on } }
+    // An old error would hide the new load.
+    if on { match l { .Pools => { a.pools.error = "" }, .Positions => { a.positions.error = "" }, .Paid => { a.paid.error = "" }, .Stakes => { a.stakes.error = "" }, .Stocks => { a.stocks.error = "" }, .Holdings => { a.holdings.error = "" } } }
 }
 
 pub fn App.list_age(a: App, l: List) -> Option<u64> {
@@ -433,7 +440,7 @@ pub fn App.set_chain(mut a: App, id: u64) {
     for s in a.screens { if s.stage is .Sending { kept.push(s.clone()) } }
     a.screens = kept
     a.warm()
-    a.enter()
+    if a.home { a.want(.Pools, true, false) } else { a.enter() }
 }
 
 /// Reads the stored wallets again. Returns whether the active one changed.
@@ -656,6 +663,9 @@ pub fn App.refilter_at(mut a: App, at: u64) {
                 if a.screens[at].held && held <= 0.0 { continue }
                 hits.push((0, i))
             }
+            let sort = a.screens[at].sort
+            if sort == 1 { hits.sort_by { x, y => std.text.lower(all[x.1].name).cmp(std.text.lower(all[y.1].name)) } }
+            if sort == 2 { hits.sort_by { x, y => let by = descending(a.stock_worth(all[x.1].symbol), a.stock_worth(all[y.1].symbol)); if by is .Equal { x.1.cmp(y.1) } else { by } } }
         }
         _ => return
     }
@@ -882,6 +892,7 @@ pub fn App.open_history(mut a: App, lp: str, title: str) needs { std.sys.Env, st
     a.push(Screen { route: .History, title: "$title, day by day", pool: .Some(PoolInfo { lp: lp.clone(), t0: "", t1: "" }) })
     let at = a.top()
     a.screens[at].stage = .Running
+    a.count_from_here()
     a.screens[at].task = a.ask(0, true, .History(lp.clone()))
 }
 
@@ -986,6 +997,18 @@ pub fn App.act(mut a: App, name: str) needs { Curve, std.sys.Env, std.sys.Fs, st
     }
 }
 
+/// Sorts the open list by the next thing it can be sorted by.
+pub fn App.next_sort(mut a: App) {
+    let at = a.top()
+    a.screens[at].sort = (a.screens[at].sort + 1) % (if a.screens[at].route is .Stocks { STOCK_SORTS.len } else { POOL_SORTS.len })
+    a.screens[at].cursor = 0
+    a.refilter()
+}
+
+pub fn App.stock_worth(a: App, symbol: str) -> f64 {
+    if a.stock_row(symbol) is .Some(r) { (r.price ?? 0.0) * (r.balance ?? 0.0) } else { 0.0 }
+}
+
 pub fn App.press_stocks(mut a: App, k: Press) -> bool needs { std.sys.Env, std.sys.Fs } {
     let at = a.top()
     if a.chain != 8453 { if k is .Enter { a.set_chain(8453); return true }; return false }
@@ -995,6 +1018,7 @@ pub fn App.press_stocks(mut a: App, k: Press) -> bool needs { std.sys.Env, std.s
     match k {
         .Char("i") => { a.load_indices(); a.push(Screen { route: .Indices, title: "Indices" }) }
         .Char("h") => { if a.wallet.is_none() { a.ask_wallet() } else { a.screens[at].held = !a.screens[at].held; a.refilter() } }
+        .Char("o") => a.next_sort()
         .Char("b") => { if n > 0 { a.push(stock_form(.StockBuy, stock_catalog()[i])) } }
         .Char("s") => { if n > 0 { a.push(stock_form(.StockSell, stock_catalog()[i])) } }
         _ => return false
@@ -1237,7 +1261,7 @@ pub fn App.press_history(mut a: App, k: Press) -> bool {
         .Up => { if a.screens[at].scroll == 0 { a.bar = true } else { a.screens[at].scroll -= 1 } }
         .Down => { a.screens[at].scroll += 1 }
         .Char("r") => {
-            if a.screens[at].pool is .Some(p) { a.screens[at].error = ""; a.screens[at].stage = .Running; a.screens[at].task = a.ask(0, true, .History(p.lp.clone())) }
+            if a.screens[at].pool is .Some(p) { a.screens[at].error = ""; a.screens[at].stage = .Running; a.count_from_here(); a.screens[at].task = a.ask(0, true, .History(p.lp.clone())) }
         }
         _ => return false
     }
@@ -1248,7 +1272,7 @@ pub fn App.press_pools(mut a: App, k: Press) -> bool needs { std.sys.Env, std.sy
     let at = a.top()
     match k {
         .Char("t") => { a.screens[at].kind = (a.screens[at].kind + 1) % POOL_TYPES.len; a.screens[at].cursor = 0; a.refilter() }
-        .Char("s") => { a.screens[at].sort = (a.screens[at].sort + 1) % POOL_SORTS.len; a.screens[at].cursor = 0; a.refilter() }
+        .Char("s") => a.next_sort()
         .Char("n") => a.create_pool()
         _ => return false
     }
@@ -1317,7 +1341,7 @@ pub fn App.tap(mut a: App, tap: str) needs { Curve, std.sys.Env, std.sys.Fs, std
         }
         "row" => { a.bar = false; a.screens[at].cursor = n; if a.screens[at].route is .Editor { return }; if a.screens[at].route is .Direct { a.press(.Char(" ")); return }; a.press(.Enter) }
         "kind" => { a.bar = false; a.screens[at].kind = n; a.screens[at].cursor = 0; a.refilter() }
-        "sort" => { a.bar = false; a.screens[at].sort = (a.screens[at].sort + 1) % POOL_SORTS.len; a.screens[at].cursor = 0; a.refilter() }
+        "sort" => { a.bar = false; a.next_sort() }
         "in" => { a.bar = false; a.click_input(n) }
         "pick" => { a.bar = false; let to: Option<u64> = try { std.num.parse_u64(parts[2])? }; a.pick_choice(n, to ?? 0) }
         "part" => { a.bar = false; let of: Option<u64> = try { std.num.parse_u64(parts[2])? }; a.take_part(of ?? 0, n) }
@@ -1345,6 +1369,7 @@ pub fn App.wheel(mut a: App, down: bool) {
 
 /// Does what is due. Returns whether the screen changed.
 pub fn App.tick(mut a: App) -> bool {
+    if a.home { return false }
     let at = a.top()
     if !(a.screens[at].route is .Form) || !(a.screens[at].action is .Swap) || !(a.screens[at].stage is .Edit) { return false }
     let from = a.screens[at].text_of("from")
@@ -1374,7 +1399,7 @@ pub fn App.tick(mut a: App) -> bool {
 /// How soon `tick` has something to do.
 pub fn App.waiting_ms(a: App) -> u64 {
     let due = a.screens[a.top()].due_ms
-    if due == 0 { 500 } else if due > a.now { std.num.min(due - a.now, 500) } else { 1 }
+    if due == 0 || a.home || !(a.screens[a.top()].stage is .Edit) { 500 } else if due > a.now { std.num.min(due - a.now, 500) } else { 1 }
 }
 
 // Answers
@@ -1405,6 +1430,7 @@ priv fn plan_ended(s: Screen) -> bool needs { std.sys.Env, std.sys.Fs } {
 
 /// Applies a worker's answer.
 pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
+    let read_ms = if m.saved_ms > 0 { m.saved_ms } else { a.now }
     let name = ""
     if m.last {
         a.idle[m.worker] = true
@@ -1485,9 +1511,9 @@ pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
         .Holdings(rows) => { fill_feed<HeldInfo>(mut a.holdings, rows.clone(), m.saved_ms, a.now); a.fill_picker() }
         .Tokens(list) => { if m.saved_ms == 0 || a.tokens.is_empty() { a.keep_unlisted(list); a.fill_forms(); a.fill_picker() } }
         .Token(t) => { if a.decimals_of(t.id_text()).is_none() { a.tokens.push(t.clone()) }; a.fill_forms() }
-        .Onchain(o) => { a.onchain = .Some(o.clone()); if m.last { a.onchain_busy = false } }
-        .Llama(x) => { if m.last { a.llama_busy = false }; if x.is_some() { a.llama = x.clone() } }
-        .Dune(x) => { if m.last { a.dune_busy = false }; if x.is_some() { a.dune = x.clone() } }
+        .Onchain(o) => { a.onchain = .Some(o.clone()); a.figures_ms[0] = read_ms; if m.last { a.onchain_busy = false } }
+        .Llama(x) => { if m.last { a.llama_busy = false }; if x.is_some() { a.llama = x.clone(); a.figures_ms[1] = read_ms } }
+        .Dune(x) => { if m.last { a.dune_busy = false }; if x.is_some() { a.dune = x.clone(); a.figures_ms[2] = read_ms } }
         .Pool(p) => {
             if form is .Some(i) {
                 let s = a.screens[i].clone()

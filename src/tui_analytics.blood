@@ -216,15 +216,17 @@ pub fn App.trade_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
     let rows = a.ranked()
     let s: view Screen = a.screens[a.top()]
     let cursor = std.num.min(s.cursor, if rows.is_empty() { 0 } else { rows.len() - 1 })
-    let extra = s.lens == 1 || s.lens == 3 || s.lens == 4
+    // Volume fills the last column when pools are sorted by one of the others.
+    let volume = s.lens == 1 || (s.lens == 0 || s.lens == 2) && width >= 92
+    let extra = volume || s.lens == 3 || s.lens == 4
     let fees = (for r in rows { if r.fees > 0.0 { break true } } else { false })
     let name: u64 = if width < 60 { 12 } else { 22 }
     let types = width >= 56
     let groups = width >= 82
-    let table: Vec<Line> = [row("${fit("POOL", name)} ${if types { fit("TYPE", 14) } else { "" }}${fit("TVL", 9)} ${if fees { fit("FEES", 10) } else { "" }}${if groups { fit("GROUP", 11) } else { "" }}${if extra { std.text.upper(LENS_TITLES[s.lens]) } else { "" }}", C_MUTED)]
+    let table: Vec<Line> = [row("${fit("POOL", name)} ${if types { fit("TYPE", 14) } else { "" }}${fit("TVL", 9)} ${if fees { fit("FEES", 10) } else { "" }}${if groups { fit("GROUP", 11) } else { "" }}${if extra { if volume { "VOLUME" } else { std.text.upper(LENS_TITLES[s.lens]) } } else { "" }}", C_MUTED)]
     for i in 0..rows.len() {
         let r: view Score = rows[i]
-        let last = if s.lens == 1 { format_usd(r.volume) } else if s.lens == 3 { turns(r.turnover()) } else if s.lens == 4 { format_usd(r.per_10k()) } else { "" }
+        let last = if volume { format_usd(r.volume) } else if s.lens == 3 { turns(r.turnover()) } else if s.lens == 4 { format_usd(r.per_10k()) } else { "" }
         let kind = if r.is_cl { "Concentrated" } else if r.kind == "sAMM" { "Stable" } else { "Volatile" }
         table.push(panel_row("${fit(short_pool(r.symbol), name)} ${if types { fit(kind, 14) } else { "" }}${fit(format_usd(r.tvl), 9)} ${if fees { fit(if r.fees > 0.0 { format_usd(r.fees) } else { "-" }, 10) } else { "" }}${if groups { fit(LANES[r.lane], 11) } else { "" }}$last", i == cursor && !a.bar, width - 4, i))
     }
@@ -296,16 +298,31 @@ pub fn App.arena_tab(a: App, width: u64) -> Vec<Line> {
     panel("Exchanges on Base", "Dune", S_DUNE, body, width)
 }
 
+/// Which figures are old, because their refresh is still running or failed.
+priv fn App.figures_note(a: App) -> Line {
+    let l = Line.new()
+    let sources = [("On-chain", a.onchain.is_some(), a.onchain_busy, a.onchain_error.is_empty()), ("DefiLlama", a.llama.is_some(), a.llama_busy, a.llama_error.is_empty()), ("Dune", a.dune.is_some(), a.dune_busy, a.dune_error.is_empty())]
+    let failed = false
+    for i in 0..3 {
+        let x: view (str, bool, bool, bool) = sources[i]
+        if !x.1 || !x.2 && x.3 { continue }
+        if !x.2 { failed = true }
+        l.add("${x.0} from ${format_age(a.figures_ms[i], a.now)}, ${if x.2 { "refreshing" } else { "refresh failed" }}   ", if x.2 { C_MUTED } else { C_WARNING })
+    }
+    if failed { l.add_tap("Press r to retry.", C_PRIMARY, "key:r") }
+    l
+}
+
 pub fn App.analytics_page(a: App, width: u64) -> Page {
     let s: view Screen = a.screens[a.top()]
     let p = Page { title: "", keys: [("←→", "charts"), ("↑↓", "scroll"), ("r", "refresh")] }
     let tabs = Line.new()
     for i in 0..CHARTS.len { tabs.add_chip(CHARTS[i], i == s.chart, !a.bar, "chart:$i") }
     p.head.push(tabs)
-    p.head.push(Line.new())
+    p.head.push(a.figures_note())
     if s.chart == 2 { p.keys.push(("s", "sort, now by ${LENS_TITLES[s.lens]}")) }
     if (s.chart == 1 || s.chart == 2) && !a.ranked().is_empty() { p.keys.push(("enter", "by day")) }
-    if a.onchain_busy && a.onchain.is_none() && a.llama.is_none() && a.dune.is_none() { p.loading = "Loading on-chain, Dune and DefiLlama figures"; return p }
+    if a.onchain_busy && a.onchain.is_none() && a.llama.is_none() && a.dune.is_none() { p.loading = if a.chain == 8453 { "Loading on-chain, Dune and DefiLlama data" } else { "Loading on-chain and DefiLlama data" }; return p }
     let wide = width >= 106
     let w = if wide { (width - 1) / 2 } else { width }
     p.body = match s.chart {

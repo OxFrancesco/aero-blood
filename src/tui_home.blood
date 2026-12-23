@@ -82,7 +82,7 @@ pub fn mark_row(y: u64, phase: MarkPhase, frame: f64) -> Line {
 }
 
 /// What each tab is for, in the order of the tabs.
-const TAB_NOTES: [str; 7] = ["trade through the best route", "browse pools and add liquidity", "your liquidity, staking and claims", "buy, sell and browse holdings", "earn trading fees with AERO", "volume, fees, rewards and rivals", "connect or create a wallet, see balances"]
+const TAB_NOTES: [str; 7] = ["trade through the best route", "browse pools and add liquidity", "manage liquidity, stake and claim", "buy and sell tokenized stocks", "lock AERO and claim pool rewards", "view volume, fees, rewards and rivals", "set up a wallet and check balances"]
 
 /// Opens the start screen from its beginning.
 pub fn App.go_home(mut a: App) {
@@ -104,29 +104,46 @@ pub fn App.press_home(mut a: App, k: Press) {
 }
 
 /// A spinner that counts the chain reads done so far, so a long load is seen to move.
-pub fn App.loading_line(a: App, label: str) -> Line {
-    let l = a.spinner(label)
-    if a.reads > a.reads_from { l.add("  ${grouped("${a.reads - a.reads_from}")} chain reads", C_BORDER_ACTIVE) }
+pub fn App.loading_line(a: App, label: str, width: u64) -> Line {
+    let l = a.spinner(fit(label, std.num.min(text_cols(label), less(width, 2, 1))))
+    if a.reads > a.reads_from {
+        let n = a.reads - a.reads_from
+        let count = "  ${grouped("$n")} chain read${if n == 1 { "" } else { "s" }}"
+        if l.width() + text_cols(count) <= width { l.add(count, C_BORDER_ACTIVE) }
+    }
     l
 }
 
-/// The chain's figures, or how far their load is.
-priv fn App.pulse(a: App) -> Line {
+/// The chain's figures, or how far their load is, on as many rows as they need.
+priv fn App.pulse(a: App, width: u64) -> Vec<Line> {
     let f: view Feed<PoolInfo> = a.pools
+    let retry = Line.new()
+    retry.add_tap("Press r to retry.", C_PRIMARY, "key:r")
     if !f.loaded {
-        if f.error.is_empty() { return a.loading_line("Loading pools on ${chain_title(a.chain)}") }
-        let l = row("${f.error} ", C_WARNING)
-        l.add_tap("Press r to retry.", C_PRIMARY, "key:r")
-        return l
+        if f.error.is_empty() { return [a.loading_line("Loading pools on ${chain_title(a.chain)}", width)] }
+        let out: Vec<Line> = []
+        for x in wrap(f.error, std.num.min(width, 70)) { out.push(row(x, C_WARNING)) }
+        out.push(retry)
+        return out
     }
     let sums: [f64; 3] = [0.0, 0.0, 0.0]
-    for p in f.items { if p.sound { sums[0] = sums[0] + p.tvl; sums[1] = sums[1] + p.volume; sums[2] = sums[2] + p.fees } }
-    let l = Line.new()
-    l.add("TVL ", C_MUTED)
-    l.add(format_usd(sums[0]), C_SUCCESS)
-    if sums[1] > 0.0 { l.add("   Volume 24h ", C_MUTED); l.add(format_usd(sums[1]), C_PRIMARY) }
-    if sums[2] > 0.0 { l.add("   Fees 24h ", C_MUTED); l.add(format_usd(sums[2]), C_WARNING) }
-    l
+    for p in f.items { if p.counted { sums[0] = sums[0] + p.tvl; sums[1] = sums[1] + p.volume; sums[2] = sums[2] + p.fees } }
+    let parts: Vec<Line> = []
+    let names = [("TVL ", C_SUCCESS), ("Volume 24h ", C_PRIMARY), ("Fees 24h ", C_WARNING)]
+    for i in 0..3 { if sums[i] > 0.0 { let l = row(names[i].0, C_MUTED); l.add(format_usd(sums[i]), names[i].1); parts.push(l) } }
+    let out: Vec<Line> = []
+    let line = Line.new()
+    for x in parts {
+        if line.width() > 0 && line.width() + 3 + x.width() > width { out.push(line); line = Line.new() }
+        if line.width() > 0 { line.add("   ", C_TEXT) }
+        line.append(x)
+    }
+    out.push(line)
+    // Old figures say so, on a row of their own.
+    if !f.error.is_empty() { let l = row("Couldn't refresh them. ", C_WARNING); l.append(retry); out.push(l) }
+    else if f.busy { out.push(a.spinner(if f.saved_ms > 0 { "From ${format_age(f.saved_ms, a.now)}, refreshing" } else { "Refreshing" })) }
+    else { out.push(Line.new()) }
+    out
 }
 
 pub fn App.draw_home(mut a: App, mut g: terminal.Grid) {
@@ -151,9 +168,8 @@ pub fn App.draw_home(mut a: App, mut g: terminal.Grid) {
     } else if width >= LETTER_COLS && g.rows >= 20 { for x in LETTERS { art.push(row(x, C_PRIMARY)) } }
     else if g.rows >= 14 { let l = Line.new(); l.add_bold("AERO", C_PRIMARY); art.push(l) }
     if !art.is_empty() { art.push(Line.new()) }
-    art.push(a.pulse())
-    if g.rows >= 14 { art.push(Line.new()) }
-    if whole { art.push(Line.new()) }
+    for l in a.pulse(width) { art.push(l.clone()) }
+    if g.rows >= 20 { art.push(Line.new()) }
     let first = edge + 1
     let last = g.rows - 1 - edge
     let menu = std.num.min(width, 58)
@@ -172,6 +188,7 @@ pub fn App.draw_home(mut a: App, mut g: terminal.Grid) {
         y += 1
     }
     // The mark needs smooth frames only while it moves.
-    a.animated = true
-    a.frame_ms = if !(now.0 is .Rest) && whole { 33 } else if !a.pools.loaded { 80 } else { 250 }
+    let loading = a.pools.busy
+    a.animated = whole || loading
+    a.frame_ms = if !(now.0 is .Rest) && whole { 33 } else if loading { 80 } else { 250 }
 }
