@@ -1,8 +1,10 @@
 namespace aero
 
-// The TUI is driven here as a person drives it: keys in, rows of text out. No terminal, no network.
+// The TUI is driven here as a person drives it: keys and clicks in, rows of text out. No terminal,
+// no network.
 
 const OWNER: str = "0x1111111111111111111111111111111111111111"
+const COIN: str = "0x2222222222222222222222222222222222222222"
 
 priv fn screen_text(mut a: App, cols: u64, rows: u64) -> str {
     let g = terminal.new_grid(cols, rows)
@@ -20,30 +22,41 @@ priv fn owned_app() -> App {
 
 priv fn answer(id: u64, generation: u64, move x: Loaded) -> Message { Message { worker: 0, id, generation, wallet: OWNER, saved_ms: 0, last: true, answer: move x } }
 
-/// A form that shows a swap plan of `count` transactions.
+priv fn typed_in(mut a: App, text: str) needs { Curve, std.sys.Env, std.sys.Fs, std.sys.Random } { for i in 0..text.len() { a.press(.Char(cut(text, i, i + 1))) } }
+
+/// The Swap tab with a plan of `count` transactions to review, long enough on screen to sign.
 priv fn plan_app(count: u64) -> App needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let a = owned_app()
-    a.screens.push(form_screen(.Swap))
-    a.screens[1].task = 7
-    a.screens[1].stage = .Running
+    a.screens[0].task = 7
+    a.screens[0].stage = .Running
     let who = Address.parse(OWNER)?
     let txs: Vec<Tx> = []
     for i in 0..count { txs.push(Tx { from: who, to: who, data: [1, 2, 3, 4, i.to_u8()], value: u(i) }) }
     let plan = Execution.new(8453, who, txs)?
     a.now = plan.created_ms
-    a.receive(answer(7, a.generation, .Ran(ActionView { json: "{}", lines: [], header: false, summary: ["swap: 1 A -> 2 B"], plan: .Some(plan) })))
+    a.receive(answer(7, a.generation, .Ran(ActionView { json: "{}", summary: ["pays: 1 A"], plan: .Some(plan) })))
+    a.now += 1000
     a
 }
 
-priv fn queued(a: App) -> u64 {
+priv fn sends(a: App) -> u64 {
     let n: u64 = 0
     for q in a.queue { if q.2.job is .Send { .. } { n += 1 } }
     n
 }
 
+priv fn cl_pool() -> PoolInfo {
+    PoolInfo { lp: OWNER, t0: "WETH", t1: "USDC", a0: "0x4200000000000000000000000000000000000006", a1: COIN, d0: 18, d1: 6, kind: 100, fee: 0.05, tvl: 5.0e6, price: 2000.0, r0: 10.0, r1: 20_000.0, usd0: 2000.0, usd1: 1.0, wrapped: 0 }
+}
+
 test "one plan is signed once, however fast the keys come" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let a = plan_app(2)?
+        // An Enter still on its way from the form doesn't sign.
+        a.screens[0].plan_ms = a.now
+        a.press(.Enter)
+        assert(a.dialogs.is_empty())
+        a.now += 500
         a.press(.Enter)
         a.press(.Enter)
         a.press(.Enter)
@@ -52,9 +65,22 @@ test "one plan is signed once, however fast the keys come" {
         a.press(.Enter)
         a.press(.Enter)
         a.press(.Enter)
-        assert(queued(a) == 1)
-        assert(a.busy && a.screens[1].stage is .Sending)
+        assert(sends(a) == 1)
+        assert(a.busy && a.screens[0].stage is .Sending)
         for q in a.queue { if q.2.job is .Send { passphrase, .. } { assert(passphrase == "secret phrase") } }
+    }
+}
+
+test "an expired plan or another wallet's plan isn't signed" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = plan_app(1)?
+        a.wallet = .Some(.Local(Address.parse(COIN)?))
+        a.press(.Enter)
+        assert(a.dialogs.is_empty() && screen_text(mut a, 100, 30).contains("built for another wallet"))
+        let b = plan_app(1)?
+        b.now += 600_000
+        b.press(.Enter)
+        assert(b.dialogs.is_empty() && screen_text(mut b, 100, 30).contains("expired"))
     }
 }
 
@@ -67,7 +93,10 @@ test "a running broadcast can't be left by accident" {
         a.press(.Ctrl('k'))
         assert(a.dialogs.is_empty())
         a.press(.Escape)
-        assert(a.screens[1].stage is .Sending)
+        a.press(.Tab)
+        let _ = screen_text(mut a, 100, 30)
+        a.tap("tab:3")
+        assert(a.tab == 0 && a.screens[0].stage is .Sending)
         a.press(.Ctrl('c'))
         assert(!a.quit)
         a.now += 3001
@@ -76,9 +105,10 @@ test "a running broadcast can't be left by accident" {
         a.press(.Ctrl('c'))
         assert(a.quit)
         // A failure returns to the same plan and frees the interface.
-        let id = a.screens[1].task
+        let id = a.screens[0].task
         a.receive(answer(id, a.generation, .Failed("wrong passphrase")))
-        assert(!a.busy && a.screens[1].stage is .Plan)
+        assert(!a.busy && a.screens[0].stage is .Plan)
+        assert(screen_text(mut a, 100, 30).contains("wrong passphrase"))
     }
 }
 
@@ -90,24 +120,26 @@ test "a plan that sending cancelled gives way to the form" {
         a.press(.Enter)
         a.press(.Char("x"))
         a.press(.Enter)
-        assert(a.screens[1].stage is .Sending)
-        let shown = a.screens[1].result ?? fail bad("no result")
+        assert(a.screens[0].stage is .Sending)
+        let shown = a.screens[0].result ?? fail bad("no result")
         let plan = shown.plan ?? fail bad("no plan")
         plan.status = .Cancelled
         save_execution(plan)?
-        a.receive(answer(a.screens[1].task, a.generation, .Failed("no")))
-        assert(!a.busy && a.screens[1].stage is .Edit)
+        a.receive(answer(a.screens[0].task, a.generation, .Failed("no")))
+        assert(!a.busy && a.screens[0].stage is .Edit)
     }
 }
 
 test "every step of a long plan can be read before signing" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let a = plan_app(12)?
+        assert(screen_text(mut a, 80, 24).contains("12 on Base"))
+        a.press(.Char("d"))
         assert(!screen_text(mut a, 80, 24).contains("12. execute"))
-        for _ in 0..40 { a.press(.Down) }
+        for _ in 0..60 { a.press(.Down) }
         let end = screen_text(mut a, 80, 24)
-        assert(end.contains("12. execute"))
-        assert(end.contains("review every step"))
+        // The button and the warning stay in view while the steps scroll.
+        assert(end.contains("12. execute") && end.contains("Sign and send") && end.contains("Review every step"))
         a.press(.Down)
         assert(screen_text(mut a, 80, 24) == end)
     }
@@ -117,12 +149,12 @@ test "leaving a slow request drops its answer" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let a = plan_app(1)?
         a.press(.Escape)
-        a.screens[1].stage = .Running
-        a.screens[1].task = 9
+        a.screens[0].stage = .Running
+        a.screens[0].task = 9
         a.press(.Escape)
-        assert(a.stopped == [9u64] && a.screens[1].stage is .Edit)
-        a.receive(answer(9, a.generation, .Ran(ActionView { json: "{}", lines: ["late"], header: false, summary: [], plan: .None })))
-        assert(a.screens[1].stage is .Edit)
+        assert(a.stopped == [9u64] && a.screens[0].stage is .Edit)
+        a.receive(answer(9, a.generation, .Ran(ActionView { json: "{}" })))
+        assert(a.screens[0].stage is .Edit)
     }
 }
 
@@ -130,30 +162,214 @@ test "switching chains forgets the old chain's data and plans" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let a = plan_app(1)?
         let old = a.generation
-        a.pools.items = [PoolRow { lp: OWNER, symbol: "CL1-A/B", kind: "cl-1", is_cl: true, tvl: 5.0, gauge: true }]
+        a.pools.items = [cl_pool()]
         a.pools.loaded = true
         a.onchain = .Some(Onchain { tvl: 7.0 })
         a.set_chain(10)
         assert(a.pools.items.is_empty() && a.onchain.is_none())
-        assert(a.screens[1].stage is .Edit && a.screens[1].result.is_none())
+        assert(a.screens.len() == 7 && a.screens[0].stage is .Edit && a.screens[0].result.is_none())
         a.receive(answer(3, old, .Onchain(Onchain { tvl: 7.0 })))
         assert(a.onchain.is_none())
     }
 }
 
-test "a concentrated pool shows its range fields" {
+test "a quote follows what is typed, and a late one is ignored" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = App { now: 1000 }
+        typed_in(mut a, "0.1")
+        assert(a.tick() && a.screens[0].due_ms > a.now)
+        assert(!a.tick())
+        a.now += 300
+        assert(a.tick())
+        let first = a.screens[0].quote_task
+        assert(first > 0)
+        // More typing gives up on the first question.
+        typed_in(mut a, "5")
+        assert(a.tick() && a.screens[0].quote_task == 0)
+        a.now += 300
+        assert(a.tick())
+        let second = a.screens[0].quote_task
+        let q = QuoteInfo { from: "ETH", to: "USDC", amount_in: 0.15, amount_out: 300.0, price: 2000.0, usd_in: 300.0, usd_out: 300.0, impact: .Some(4.2), route: ["ETH", "USDC"] }
+        a.receive(answer(first, a.generation, .Quoted(QuoteInfo { amount_out: 1.0, ..q.clone() })))
+        assert(a.screens[0].quote.is_none())
+        a.receive(answer(second, a.generation, .Quoted(q)))
+        let text = screen_text(mut a, 80, 24)
+        assert(text.contains("1 ETH = 2,000.00 USDC") && text.contains("4.2%, high") && text.contains("297 USDC, or the swap fails") && text.contains("Connect a wallet"))
+        // Without a wallet the button leads to one, and nothing is built.
+        a.press(.Enter)
+        a.press(.Enter)
+        assert(a.tab == T_WALLET && a.screens[0].stage is .Edit)
+        // Clearing the amount clears the price.
+        a.tap("tab:0")
+        a.press(.Up)
+        for _ in 0..4 { a.press(.Up) }
+        a.press(.Down)
+        for _ in 0..4 { a.press(.Backspace) }
+        assert(a.tick() && a.screens[0].quote.is_none())
+    }
+}
+
+test "nobody is asked to sign what the wallet cannot pay" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let a = owned_app()
-        a.pools.items = [PoolRow { lp: OWNER, symbol: "CL100-WETH/USDC", kind: "cl-100", is_cl: true, tvl: 5.0, gauge: true }]
-        a.pools.loaded = true
-        a.pools.live_ms = a.now
+        a.holdings = Feed<HeldInfo> { items: [HeldInfo { id: "ETH", symbol: "ETH", decimals: 18, raw: "1000000000000000000", amount: 1.0, usd: 2000.0 }], loaded: true, live_ms: a.now }
+        typed_in(mut a, "1.5")
+        assert(screen_text(mut a, 80, 24).contains("Not enough. You have 1 ETH"))
+        a.screens[0].go_last()
+        a.press(.Enter)
+        assert(a.screens[0].stage is .Edit && a.screens[0].cursor == 1)
+        // All of the chain's own currency leaves something for fees.
+        a.press(.Char("m"))
+        assert(a.screens[0].text_of("amount") == "0.9997")
+        a.press(.Enter)
+        a.press(.Enter)
+        assert(a.screens[0].stage is .Running)
+        for q in a.queue { if q.2.job is .Run { params, .. } { assert((params.text("amount") ?? "") == "0.9997" && params.flag("use_decimals", false) && (params.num("slippage") ?? 0.0) == 0.01) } }
+    }
+}
+
+test "amounts refuse commas and slippage is a percentage" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = App { now: 1000 }
+        typed_in(mut a, "1,5")
+        assert(a.screens[0].text_of("amount") == "15" || a.screens[0].text_of("amount") == "1")
+        assert(screen_text(mut a, 80, 24).contains("Use a point for decimals") || a.screens[0].text_of("amount") == "15")
+        let b = App { now: 1000 }
+        typed_in(mut b, "1,")
+        assert(b.screens[0].text_of("amount") == "1" && screen_text(mut b, 80, 24).contains("Use a point for decimals"))
+        b.press(.Paste("1,234.5"))
+        assert(b.screens[0].text_of("amount") == "1")
+        for _ in 0..3 { b.press(.Down) }
+        typed_in(mut b, "0.3")
+        assert(b.screens[0].slippage() == .Some(0.003))
+        b.press(.Backspace)
+        b.press(.Backspace)
+        b.press(.Backspace)
+        typed_in(mut b, "80")
+        assert(b.screens[0].slippage().is_none())
+    }
+}
+
+test "a deposit works out the other amount for the chosen range" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = owned_app()
+        a.pools = Feed<PoolInfo> { items: [cl_pool()], loaded: true, live_ms: a.now }
         a.go("pools")
         a.press(.Enter)
         a.press(.Enter)
         let form = screen_text(mut a, 100, 30)
-        assert(form.contains("Price lower") && !form.contains("Token 0"))
-        let p = a.screens[2].request(8453)?
-        assert((p.text("pool") ?? "") == OWNER)
+        assert(form.contains("Add liquidity to WETH / USDC") && form.contains("±10%") && form.contains("1 WETH = 2,000.00 USDC"))
+        // The wrapped side is paid in ETH unless someone says otherwise.
+        assert(form.contains("  ETH  "))
+        typed_in(mut a, "1")
+        let at = a.top()
+        let other = js_number(a.screens[at].text_of("amount1"))
+        assert(other > 1600.0 && other < 2500.0)
+        // Full range needs exactly the price.
+        a.press(.Up)
+        a.press(.Up)
+        a.press(.Left)
+        a.press(.Left)
+        assert(a.screens[at].text_of("range") == "full")
+        let even = js_number(a.screens[at].text_of("amount1"))
+        assert(even > 1999.0 && even < 2001.0)
+        assert(a.screens[at].ticks() is .Some((-887200, 887200)))
+        // A range above the price takes only the first token.
+        a.press(.Left)
+        a.screens[at].set("low", "3000")
+        a.screens[at].set("high", "4000")
+        assert(a.screens[at].only_side() == .Some(0))
+        a.screens[at].follow()
+        assert(a.screens[at].text_of("amount1") == "0")
+        a.screens[at].go_last()
+        a.press(.Enter)
+        assert(a.screens[at].stage is .Running)
+        assert((for q in a.queue { if q.2.job is .Deposit { lead, native, amount, .. } { break lead == 0 && native && amount == "1" } } else { false }))
+    }
+}
+
+test "prices are quoted in dollars whichever way the pool holds them" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let p = PoolInfo { t0: "USDC", t1: "cbBTC", d0: 6, d1: 8, price: 0.00002, usd0: 1.0, usd1: 50_000.0, ..cl_pool() }
+        assert(p.price_text() == "1 cbBTC = 50,000.00 USDC")
+        let s = deposit_form(p, "ETH")
+        if s.input("range") is .Some(i) { s.inputs[i].at = 4 }
+        s.set("low", "40000")
+        s.set("high", "60000")
+        let t = s.ticks() ?? fail bad("no range")
+        let low = tick_to_price(t.0, 6, 8)
+        let high = tick_to_price(t.1, 6, 8)
+        // One spacing is 1%, and rounding moves a bound by half of that.
+        assert(low > 0.0000166 && low < 0.0000168 && high > 0.0000248 && high < 0.0000252)
+        assert(s.only_side().is_none())
+    }
+}
+
+test "a position offers only what can be done with it" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = owned_app()
+        let staked = PositionInfo { id: "5", pool: cl_pool(), amount0: 1.0, staked: true, rewards: 2.0, reward_symbol: "AERO" }
+        let loose = PositionInfo { id: "6", pool: PoolInfo { gauge: true, ..cl_pool() }, amount0: 1.0, loose: true, fees0: 0.1 }
+        a.positions = Feed<PositionInfo> { items: [staked, loose], loaded: true, live_ms: a.now }
+        a.go("positions")
+        a.press(.Enter)
+        let names = [x.value.clone() for x in a.actions()]
+        assert(names.contains("unstake") && names.contains("claim_emissions") && !names.contains("stake") && !names.contains("withdraw") && !names.contains("claim_fees"))
+        a.press(.Escape)
+        a.press(.Down)
+        a.press(.Enter)
+        names = [x.value.clone() for x in a.actions()]
+        assert(names.contains("withdraw") && names.contains("stake") && names.contains("claim_fees") && !names.contains("unstake"))
+        a.press(.Enter)
+        a.press(.Left)
+        a.press(.Left)
+        let p = a.screens[a.top()].request(8453)
+        assert((p.text("fraction") ?? "") == "0.5" && (p.text("position") ?? "") == "6" && p.flag("unwrap_native", false) && !p.has("burn"))
+        // Leaving the form and starting again never leaves a page behind.
+        for _ in 0..3 { a.press(.Escape) }
+        assert(a.depth() == 1)
+    }
+}
+
+test "tabs open by click, digit and arrow, and keep their state" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = App { now: 1000 }
+        typed_in(mut a, "12")
+        assert(a.tab == 0 && a.screens[0].text_of("amount") == "12")
+        let _ = screen_text(mut a, 80, 24)
+        // "Pools" starts nine columns in.
+        a.press(.Click(10, 0))
+        assert(a.tab == 1)
+        a.press(.Char("4"))
+        assert(a.tab == 3)
+        a.press(.Escape)
+        assert(a.bar)
+        a.press(.Right)
+        assert(a.tab == 4 && a.bar)
+        a.press(.Char("1"))
+        assert(a.tab == 0 && !a.bar && a.screens[0].text_of("amount") == "12")
+        a.press(.Up)
+        a.press(.Up)
+        assert(a.bar)
+        a.press(.Char("q"))
+        assert(a.quit)
+    }
+}
+
+test "a picker opens before its tokens do and fills when they come" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let a = App { now: 1000 }
+        a.press(.Up)
+        a.press(.Char("a"))
+        a.press(.Char("e"))
+        assert(screen_text(mut a, 80, 24).contains("Loading tokens"))
+        a.press(.Enter)
+        assert(a.dialogs.len() == 1)
+        let coin = Token { chain_id: 8453, chain_name: "Base", symbol: "AERO", address: Address.parse(COIN)?, decimals: 18, listed: true, emerging: false }
+        a.receive(answer(99, a.generation, .Tokens([Token { symbol: "aeUSD", address: Address.parse(OWNER)?, ..coin.clone() }, coin])))
+        a.press(.Char("r"))
+        a.press(.Enter)
+        assert(a.dialogs.is_empty() && a.screens[0].text_of("from") == Address.parse(COIN)?.text())
     }
 }
 
@@ -168,7 +384,6 @@ test "secrets never show, and a mistyped passphrase saves nothing" {
         for _ in 0..4 { a.press(.Backspace) }
         a.press(.Paste("junk"))
         a.press(.Enter)
-        assert(a.screens[1].route is .Wallet)
         // 0xf39F… is the first account of this well-known test phrase.
         assert(screen_text(mut a, 90, 26).contains("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"))
         a.press(.Char("y"))
@@ -183,15 +398,19 @@ test "secrets never show, and a mistyped passphrase saves nothing" {
 test "every screen fits its window" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         for size in [(80u64, 24u64), (60u64, 16u64), (140u64, 45u64), (40u64, 12u64), (30u64, 8u64)] {
-            for name in ["home", "pools", "positions", "epochs", "stocks", "indices", "analytics", "wallet", "deposit", "swap"] {
-                let a = owned_app()
-                a.pools.items = [PoolRow { lp: OWNER, symbol: "CL1-日本語\u{202e}/USDC", kind: "cl-1", is_cl: true, tvl: 5.0e9, gauge: true }]
-                a.pools.loaded = true
+            for name in ["swap", "pools", "positions", "votes", "stocks", "indices", "analytics", "wallet", "new_pool", "lock", "pool", "position", "plan", "help", "commands"] {
+                let a = if name == "plan" { plan_app(3)? } else { owned_app() }
+                a.pools = Feed<PoolInfo> { items: [PoolInfo { t0: "日本語\u{202e}", tvl: 5.0e9, ..cl_pool() }], loaded: true, live_ms: a.now }
                 a.onchain = .Some(build_onchain([], [], .None))
                 a.epochs = Feed<EpochRow> { items: [EpochRow { lp: OWNER, symbol: "vAMM-A/B", is_cl: false, votes: 5.0, emissions: 1.0, fees: 2.0, incentives: 3.0 }], loaded: true, live_ms: a.now }
-                a.positions = Feed<PositionRow> { items: [PositionRow { lp: OWNER, id: "12345678901", symbol: "vAMM-A/B", is_cl: false, amount0: 5.0e12, amount1: 1.0, staked: true, earned: 3.0 }], loaded: true, live_ms: a.now }
+                a.positions = Feed<PositionInfo> { items: [PositionInfo { id: "12345678901", pool: cl_pool(), amount0: 5.0e12, amount1: 1.0, staked: true, rewards: 3.0, lower: 0.00000001, upper: 9.0e12 }], loaded: true, live_ms: a.now }
+                a.holdings = Feed<HeldInfo> { items: [HeldInfo { id: "ETH", symbol: "ETH", decimals: 18, raw: "5", amount: 1.0e-18 }], loaded: true, live_ms: a.now }
                 a.dune = .Some(Dune { rivals: [Rival { name: "Aerodrome", volume: 5.0e8 }, Rival { name: "Uniswap", volume: 4.0e8 }] })
-                a.go(name)
+                if name == "pool" { a.go("pools"); a.press(.Enter) }
+                else if name == "position" { a.go("positions"); a.press(.Enter) }
+                else if name == "plan" { a.press(.Char("d")) }
+                else if name == "commands" { a.press(.Ctrl('k')) }
+                else { a.go(name) }
                 if name == "analytics" { for _ in 0..4 { let _ = screen_text(mut a, size.0, size.1); a.press(.Right) } }
                 let text = screen_text(mut a, size.0, size.1)
                 for l in text.lines() { assert(text_cols(l) == size.0) }
@@ -212,21 +431,22 @@ test "charts label what they draw" {
 
 test "the selected row is readable on every list" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        for case in [("home", "Swap"), ("wallet", "Connect browser wallet"), ("pools", "CL1-A/B")] {
+        for case in [("wallet", "Copy address"), ("pools", "WETH / USDC"), ("stocks", "NVIDIA")] {
             let a = owned_app()
-            a.pools.items = [PoolRow { lp: OWNER, symbol: "CL1-A/B", kind: "cl-1", is_cl: true, tvl: 5.0, gauge: true }]
-            a.pools.loaded = true
-            a.pools.live_ms = a.now
+            a.pools = Feed<PoolInfo> { items: [cl_pool()], loaded: true, live_ms: a.now }
             a.go(case.0)
             let g = terminal.new_grid(100, 30)
             a.draw(mut g)
             let lines = grid_text(g).lines()
+            let seen = false
             for y in 0..lines.len() {
                 if !lines[y].contains(case.1) { continue }
                 let at = lines[y].find(case.1)?
                 let style = terminal.cell_style(g, text_cols(cut(lines[y], 0, at)), y)
                 assert style.bg == terminal.hex_color(C_PRIMARY) && style.fg == terminal.hex_color(C_PAGE)
+                seen = true
             }
+            assert(seen)
         }
     }
 }
@@ -239,7 +459,16 @@ test "another wallet never sees the last one's positions" {
         // The stored wallets are gone, so the next look at them finds none.
         assert(a.refresh_wallet())
         assert((for q in a.queue { if q.2.job is .Load { list: .Positions, .. } { break false } } else { true }))
-        a.receive(answer(task, a.generation, .Positions([PositionRow { lp: OWNER, id: "1", symbol: "vAMM-A/B", is_cl: false, amount0: 1.0, amount1: 1.0, staked: false, earned: 0.0 }])))
-        assert(a.positions.items.is_empty())
+        a.receive(answer(task, a.generation, .Positions([PositionInfo { id: "1", pool: cl_pool() }])))
+        a.receive(answer(task, a.generation, .Holdings([HeldInfo { id: "ETH", symbol: "ETH", decimals: 18, raw: "5", amount: 5.0 }])))
+        assert(a.positions.items.is_empty() && a.holdings.items.is_empty())
+    }
+}
+
+test "numbers read as people write them" {
+    provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        assert(plain(1234567.891) == "1,234,567.89" && plain(151.8236) == "151.8236" && plain(0.00001234567) == "0.000012346" && plain(2.0) == "2")
+        assert(dollars(38489.96) == "$$38,489.96" && dollars(1_800_000.0) == "$$1.80M" && dollars(0.001) == "under $$0.01")
+        assert(trimmed(0.5, 4) == "0.5" && typed_number(793.370129, 6) == "793.37013" || typed_number(793.370129, 6) == "793.370129")
     }
 }

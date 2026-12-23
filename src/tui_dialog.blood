@@ -1,0 +1,338 @@
+namespace aero
+
+// Dialogs: pickers, questions and prompts, and the wallet setup they walk through.
+
+pub struct Item { pub label: str, pub detail: str = "", pub hint: str = "", pub value: str, pub search: str = "" }
+
+@derive(Copy, Eq)
+pub enum DialogKind { Select, Confirm, Prompt, Words }
+
+pub enum Purpose {
+    Command
+    Chain
+    PickToken(u64)
+    StockMenu(u64)
+    Lens
+    /// After the name: nothing, save, or save and trade.
+    IndexName(Option<bool>)
+    Weight(u64)
+    DropIndex(str)
+    Overwrite(bool)
+    Phrase
+    UseAddress
+    ShowWords
+    PassNew
+    PassAgain
+    Unlock
+    DropWallet
+    Disconnect
+}
+
+pub struct Dialog {
+    pub kind: DialogKind
+    pub title: str
+    pub purpose: Purpose
+    pub message: str = ""
+    pub items: Vec<Item> = []
+    pub shown: Vec<u64> = []
+    pub cursor: u64 = 0
+    pub field: Field = Field {}
+    pub mask: bool = false
+    pub yes: bool = false
+    pub yes_label: str = "Confirm"
+    pub danger: bool = false
+}
+
+pub fn App.open(mut a: App, move d: Dialog) {
+    let x = move d
+    x.refilter()
+    a.dialogs.push(x)
+}
+
+/// How well an item fits what was typed: the exact name, names that start with it, names that
+/// contain it, then everything else. Items that fit equally keep their order.
+priv fn item_rank(query: str, x: Item) -> Option<u64> {
+    let q = std.text.lower(query.trim())
+    if q.is_empty() { return .Some(0) }
+    let label = std.text.lower(x.label)
+    if label == q { return .Some(0) }
+    if label.starts_with(q) { return .Some(1) }
+    if label.contains(q) { return .Some(2) }
+    let .Some(s) = fuzzy_score(query, "${x.label} ${x.detail} ${x.search}") else { return .None }
+    .Some(3 + s)
+}
+
+pub fn Dialog.refilter(mut d: Dialog) {
+    let hits: Vec<(u64, u64)> = []
+    let query = if d.kind is .Select { d.field.text.clone() } else { "" }
+    for i in 0..d.items.len() { if item_rank(query, d.items[i]) is .Some(s) { hits.push((s, i)) } }
+    // A pasted address that isn't in the list can still be used.
+    if hits.is_empty() && d.purpose is .PickToken(_) && query.len() == 42 {
+        let a: Option<Address> = try { Address.parse(query)? }
+        if a is .Some(x) { d.items.push(Item { label: short_address(x), detail: "Not a listed token. Check this address yourself.", value: x.text(), search: query.clone() }); hits.push((0, d.items.len() - 1)) }
+    }
+    if !query.is_empty() { hits.sort_by { x, y => let by = x.0.cmp(y.0); if by is .Equal { x.1.cmp(y.1) } else { by } } }
+    d.shown.clear()
+    for h in hits { d.shown.push(h.1) }
+    d.cursor = std.num.min(d.cursor, if d.shown.is_empty() { 0 } else { d.shown.len() - 1 })
+}
+
+pub fn App.open_chains(mut a: App) {
+    if a.busy { return }
+    let items: Vec<Item> = []
+    // Aerodrome and Velodrome's main homes come first.
+    let order: Vec<u64> = [8453, 10]
+    for id in SUPPORTED_CHAIN_IDS { if id != 8453 && id != 10 { order.push(id) } }
+    for id in order { items.push(Item { label: chain_title(id), hint: if id == a.chain { "current" } else { "" }, value: "$id", search: "$id" }) }
+    a.open(Dialog { kind: .Select, title: "Network", purpose: .Chain, items })
+}
+
+/// Everything a person can start from anywhere.
+pub fn commands() -> Vec<Item> {
+    [Item { label: "Swap tokens", value: "swap" }, Item { label: "Browse pools", detail: "and add liquidity", value: "pools" }, Item { label: "Create a pool", value: "new_pool" },
+        Item { label: "Your positions", detail: "withdraw, stake, claim", value: "positions" }, Item { label: "Stocks", value: "stocks" }, Item { label: "Stock indices", detail: "baskets with target weights", value: "indices" },
+        Item { label: "Votes", detail: "fees and incentives of each pool", value: "votes" }, Item { label: "Lock tokens for votes", value: "lock" }, Item { label: "Analytics", value: "analytics" },
+        Item { label: "Wallet", detail: "connect, balances", value: "wallet" }, Item { label: "Switch network", value: "chain" }, Item { label: "Help", detail: "every key", value: "help" }, Item { label: "Quit", value: "quit" }]
+}
+
+pub fn App.open_commands(mut a: App) { a.open(Dialog { kind: .Select, title: "Go to", purpose: .Command, items: commands() }) }
+
+// The token picker
+
+const USUAL_TOKENS: [str; 10] = ["USDC", "WETH", "AERO", "VELO", "cbBTC", "USDT", "USD₮0", "EURC", "DAI", "WBTC"]
+
+/// Tokens to choose from: what the wallet holds, then the usual ones, then the rest.
+pub fn App.token_items(a: App) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let seen: Set<str> = Set.new()
+    for h in a.holdings.items {
+        if !seen.insert(h.id.clone()) { continue }
+        out.push(Item { label: h.symbol.clone(), detail: "${held_text(h.amount)}${if h.usd >= 0.01 { "  ${dollars(h.usd)}" } else { "" }}", hint: short_id(h.id), value: h.id.clone(), search: h.id.clone() })
+    }
+    for t in a.tokens { if t.native { if seen.insert(t.id_text()) { out.push(Item { label: t.symbol.clone(), value: t.id_text() }) } } }
+    for name in USUAL_TOKENS { for t in a.tokens { if t.symbol == name && !t.native { if seen.insert(t.id_text()) { out.push(Item { label: t.symbol.clone(), hint: short_address(t.address), value: t.id_text(), search: t.id_text() }) } } } }
+    for t in a.tokens { if seen.insert(t.id_text()) { out.push(Item { label: t.symbol.clone(), hint: if t.native { "" } else { short_address(t.address) }, value: t.id_text(), search: t.id_text() }) } }
+    out
+}
+
+priv fn short_id(id: str) -> str { if id.len() == 42 { "${cut(id, 0, 6)}…${cut(id, 38, 42)}" } else { "" } }
+
+/// Opens the token list for a form row, already filtered by what was typed. It fills itself when
+/// the tokens arrive.
+pub fn App.pick_token_for(mut a: App, i: u64, typed: str) {
+    if a.tokens.is_empty() && !a.tokens_error.is_empty() { a.tokens_error = ""; let _ = a.ask(0, true, .Tokens { saved: false }) }
+    a.want(.Holdings, true, false)
+    a.open(Dialog { kind: .Select, title: a.screens[a.top()].inputs[i].label.clone(), purpose: .PickToken(i), items: a.token_items(), field: Field.of(typed) })
+}
+
+/// Rebuilds an open token list with the tokens or balances that just arrived.
+pub fn App.fill_picker(mut a: App) {
+    if a.dialogs.is_empty() { return }
+    let d = a.dialogs.len() - 1
+    if !(a.dialogs[d].purpose is .PickToken(_)) { return }
+    // The highlighted token stays highlighted.
+    let on = if a.dialogs[d].shown.is_empty() { "" } else { a.dialogs[d].items[a.dialogs[d].shown[a.dialogs[d].cursor]].value.clone() }
+    a.dialogs[d].items = a.token_items()
+    a.dialogs[d].refilter()
+    for k in 0..a.dialogs[d].shown.len() { if a.dialogs[d].items[a.dialogs[d].shown[k]].value == on { a.dialogs[d].cursor = k; break } }
+}
+
+// Answers
+
+pub fn App.chosen(mut a: App, purpose: Purpose, v: Item) needs { std.sys.Env, std.sys.Fs } {
+    let at = a.top()
+    match purpose {
+        .Command => a.go(v.value)
+        .Chain => { let id: Option<u64> = try { std.num.parse_u64(v.value)? }; a.set_chain(id ?? a.chain) }
+        .PickToken(i) => {
+            // Choosing the other side's token swaps the two.
+            let name = a.screens[at].inputs[i].name.clone()
+            let twin = match name { "from" => "to", "to" => "from", "token0" => "token1", _ => "token0" }
+            let old = a.screens[at].inputs[i].value.text.clone()
+            if a.screens[at].text_of(twin) == v.value { a.screens[at].set(twin, old) }
+            a.screens[at].inputs[i].value = Field.of(v.value)
+            for x in 0..a.screens[at].inputs.len() { a.screens[at].inputs[x].error = "" }
+            a.changed(i)
+        }
+        .StockMenu(i) => {
+            let s = stock_catalog()[i].clone()
+            if v.value == "copy" { a.to_clipboard(own_id(s.address), "the token address") }
+            else { a.push(stock_form(if v.value == "buy" { .StockBuy } else { .StockSell }, s)) }
+        }
+        .Lens => { let n: Option<u64> = try { std.num.parse_u64(v.value)? }; a.screens[at].lens = n ?? 0; a.screens[at].cursor = 0 }
+        _ => {}
+    }
+}
+
+pub fn App.confirmed(mut a: App, purpose: Purpose) needs { Curve, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    match purpose {
+        .DropIndex(name) => {
+            let done: Result<(), Error> = try delete_index(name)
+            match done { .Ok(_) => a.toast(.Info, "Index deleted", "Wallet holdings are unchanged"), .Err(e) => a.toast(.Error, "Can't delete the index", e.message) }
+            a.load_indices()
+            a.screens[a.top()].cursor = 0
+        }
+        .Overwrite(restore) => a.start_wallet(restore)
+        .UseAddress | .ShowWords => a.choose_passphrase()
+        .Disconnect => { let _ = a.ask(0, true, .Disconnect) }
+        .DropWallet => {
+            let done: Result<bool, Error> = try remove_wallet_file("wallet.enc")
+            if done is .Err(e) { a.toast(.Error, "Can't remove the wallet", e.message); return }
+            let _ = a.refresh_wallet()
+            a.toast(.Info, "Wallet removed", "")
+        }
+        _ => {}
+    }
+}
+
+pub fn App.typed(mut a: App, purpose: Purpose, text: str) needs { Curve, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let at = a.top()
+    match purpose {
+        .IndexName(then) => {
+            a.screens[at].name = text.trim().clone()
+            if then is .Some(trade) { if !a.screens[at].name.is_empty() { a.finish_editor(trade) } }
+        }
+        .Weight(i) => {
+            let x = js_number(text)
+            let bps = js_round(x * 100.0)
+            let off = x * 100.0 - bps
+            if text.trim().is_empty() || !x.is_finite() || x < 0.0 || x > 100.0 || off > 0.000001 || off < -0.000001 { a.toast(.Error, "Not a weight", "Enter 0 to 100 with at most two decimals"); return }
+            a.screens[at].weights[i] = .Some(bps.to_u64())
+        }
+        .Phrase => { if a.take_phrase(text) { a.open(Dialog { kind: .Confirm, title: "Confirm restored address", message: "${a.address.text()}. Default Ethereum account, no BIP-39 passphrase. Is this the wallet you expect?", purpose: .UseAddress, yes_label: "Use it" }) } }
+        .PassNew => {
+            if std.text.char_count(text) < 8 { a.forget(); a.toast(.Error, "Too short", "The passphrase needs at least 8 characters"); return }
+            a.passphrase = text.clone()
+            a.open(Dialog { kind: .Prompt, title: "Repeat passphrase", purpose: .PassAgain, mask: true })
+        }
+        .PassAgain => { if text == a.passphrase { a.seal() } else { a.forget(); a.toast(.Error, "Mismatch", "The passphrases do not match") } }
+        .Unlock => { if !text.is_empty() { a.send(text) } }
+        _ => {}
+    }
+}
+
+pub fn App.press_dialog(mut a: App, k: Press) needs { Curve, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let at = a.dialogs.len() - 1
+    let kind = a.dialogs[at].kind
+    let purpose = a.dialogs[at].purpose.clone()
+    if k is .Escape {
+        let _ = try a.dialogs.pop()
+        if purpose is .UseAddress | .ShowWords | .PassNew | .PassAgain | .Phrase { a.forget() }
+        return
+    }
+    match kind {
+        .Select => {
+            let n = a.dialogs[at].shown.len()
+            match k {
+                .Up | .Ctrl('p') | .BackTab => { a.dialogs[at].cursor = turned(a.dialogs[at].cursor, n, false) }
+                .Down | .Ctrl('n') | .Tab => { a.dialogs[at].cursor = turned(a.dialogs[at].cursor, n, true) }
+                .PageUp => { a.dialogs[at].cursor = moved(a.dialogs[at].cursor, n, -10) }
+                .PageDown => { a.dialogs[at].cursor = moved(a.dialogs[at].cursor, n, 10) }
+                .Enter => {
+                    // The rows may still be loading.
+                    if n == 0 { return }
+                    let v = a.dialogs[at].items[a.dialogs[at].shown[a.dialogs[at].cursor]].clone()
+                    let _ = try a.dialogs.pop()
+                    a.chosen(purpose, v)
+                }
+                _ => { if a.dialogs[at].field.press(k) { a.dialogs[at].cursor = 0; a.dialogs[at].refilter() } }
+            }
+        }
+        .Confirm => {
+            let yes = match k {
+                .Char("y") => true
+                .Char("n") => { let _ = try a.dialogs.pop(); if purpose is .UseAddress { a.forget() }; return }
+                .Left | .Right | .Tab | .BackTab => { a.dialogs[at].yes = !a.dialogs[at].yes; return }
+                .Enter => a.dialogs[at].yes
+                _ => return
+            }
+            let _ = try a.dialogs.pop()
+            if yes { a.confirmed(purpose) } else if purpose is .UseAddress { a.forget() }
+        }
+        .Words => { if k is .Enter { let _ = try a.dialogs.pop(); a.confirmed(purpose) } }
+        .Prompt => {
+            if k is .Enter {
+                let text = a.dialogs[at].field.text.clone()
+                let _ = try a.dialogs.pop()
+                a.typed(purpose, text)
+            } else { let _ = a.dialogs[at].field.press(k) }
+        }
+    }
+}
+
+// Wallet
+
+pub fn App.wallet_menu(a: App) -> Vec<Item> {
+    let out: Vec<Item> = if a.wallet.is_some() { [Item { label: "Copy address", value: "copy" }] } else { [] }
+    for x in [
+        Item { label: "Use a browser wallet", detail: "Rabby, MetaMask and others", value: "browser" },
+        Item { label: "Use a phone wallet", detail: "scan a WalletConnect code", value: "phone" },
+        Item { label: "Create a wallet here", detail: "encrypted on this computer", value: "create" },
+        Item { label: "Restore a wallet here", detail: "from its recovery phrase", value: "restore" },
+    ] { out.push(x.clone()) }
+    if a.wallet is .Some(w) {
+        match w {
+            .Browser { peer, .. } | .WalletConnect { peer, .. } => out.push(Item { label: "Disconnect wallet", detail: peer.clone(), value: "disconnect" })
+            _ => {}
+        }
+    }
+    if a.local is .Some(x) { out.push(Item { label: "Remove local wallet", detail: short_address(x), value: "remove" }) }
+    else if !a.wallet_error.is_empty() { out.push(Item { label: "Remove local wallet", detail: "the stored file can't be read", value: "remove" }) }
+    out
+}
+
+pub fn App.start_wallet(mut a: App, restore: bool) needs { Curve, std.sys.Random } {
+    if restore { a.open(Dialog { kind: .Prompt, title: "Restore wallet", message: "Recovery phrase (input hidden)", purpose: .Phrase, mask: true }); return }
+    let made: Result<str, Error> = try generate_mnemonic()
+    match made {
+        .Ok(phrase) => { if a.take_phrase(phrase) { a.open(Dialog { kind: .Words, title: "Write down your recovery phrase", message: a.phrase.clone(), purpose: .ShowWords }) } }
+        .Err(e) => a.toast(.Error, "Can't create a wallet", e.message)
+    }
+}
+
+pub fn App.take_phrase(mut a: App, text: str) -> bool needs { Curve } {
+    let found: Result<(str, Address), Error> = try { let p = parse_mnemonic(text)?; .Ok((p.clone(), address_of_key(derive_key(p)?)?)) } catch { Error { message, .. } => .Err(bad(message)) }
+    match found {
+        .Ok(x) => { a.phrase = x.0.clone(); a.address = x.1; true }
+        .Err(_) => { a.toast(.Error, "Invalid recovery phrase", "That is not a valid BIP-39 phrase"); false }
+    }
+}
+
+/// Forgets the phrase and passphrase of a wallet that is being set up.
+pub fn App.forget(mut a: App) { a.phrase = ""; a.passphrase = "" }
+
+pub fn App.seal(mut a: App) {
+    a.sealing = true
+    let _ = a.ask(0, true, .Seal { phrase: a.phrase.clone(), passphrase: a.passphrase.clone(), address: a.address })
+    a.forget()
+}
+
+pub fn App.choose_passphrase(mut a: App) needs { std.sys.Env } {
+    if std.sys.Env.var("SUGAR_WALLET_PASSPHRASE") is .Some(p) {
+        if std.text.char_count(p) < 8 { a.forget(); a.toast(.Error, "Too short", "SUGAR_WALLET_PASSPHRASE needs at least 8 characters"); return }
+        a.passphrase = p.clone()
+        a.seal()
+        return
+    }
+    a.open(Dialog { kind: .Prompt, title: "Encryption passphrase", message: "Choose a passphrase (min 8 characters)", purpose: .PassNew, mask: true })
+}
+
+pub fn App.wallet_action(mut a: App, name: str) needs { Curve, std.sys.Random } {
+    if a.sealing { return }
+    match name {
+        "copy" => a.to_clipboard(a.wallet_text(), "your address")
+        "browser" | "phone" => {
+            a.connect_log.clear()
+            a.connecting = a.ask(0, true, .Connect { browser: name == "browser" })
+        }
+        "create" | "restore" => {
+            let restore = name == "restore"
+            if a.local.is_some() || !a.wallet_error.is_empty() {
+                a.open(Dialog { kind: .Confirm, title: "Overwrite wallet?", message: "A local wallet already exists. Without its recovery phrase, its funds are lost.", purpose: .Overwrite(restore), yes_label: "Overwrite", danger: true })
+            } else { a.start_wallet(restore) }
+        }
+        "disconnect" => a.open(Dialog { kind: .Confirm, title: "Disconnect wallet?", message: "A stored local wallet stays untouched.", purpose: .Disconnect, yes_label: "Disconnect" })
+        _ => a.open(Dialog { kind: .Confirm, title: "Delete local wallet?", message: "Without the recovery phrase, its funds are lost.", purpose: .DropWallet, yes_label: "Delete", danger: true })
+    }
+}
+

@@ -1,41 +1,19 @@
 namespace aero
 
-// Drawing. Every screen turns the state into rows of text, and the frame shows the rows that fit.
+// Drawing. Every page turns the state into rows of text, and the frame shows the rows that fit.
 
 const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
-priv fn App.spinner(a: App, label: str) -> Line {
+pub fn App.spinner(a: App, label: str) -> Line {
     let l = Line.new()
     l.add(SPINNER[(a.now / 80) % 10], C_PRIMARY)
     l.add(" $label", C_MUTED)
-    if a.reads > 0 { l.add("  ${a.reads} chain reads", C_BORDER_ACTIVE) }
     l
 }
 
-/// Rows of a screen. `head` stays put, `body` scrolls and keeps `follow` in view.
-struct Page { title: str, head: Vec<Line> = [], body: Vec<Line> = [], follow: Option<u64> = .None, keys: Vec<(str, str)> = [] }
-
-// Lists
-
-priv fn App.feed_note(a: App, saved_ms: u64, busy: bool, error: str) -> Option<Line> {
-    if !error.is_empty() {
-        let age = if saved_ms > 0 { ", showing data from ${format_age(saved_ms, a.now)}" } else { "" }
-        return .Some(row("Couldn't refresh$age: $error  (ctrl+r retries)", C_WARNING))
-    }
-    if busy {
-        let l = a.spinner(if saved_ms > 0 { "data from ${format_age(saved_ms, a.now)}, refreshing" } else { "refreshing" })
-        return .Some(l)
-    }
-    .None
-}
-
-priv fn filter_line(f: Field, hits: u64, all: u64) -> Line {
-    let l = Line.new()
-    l.add("› ", C_PRIMARY)
-    if f.text.is_empty() { l.add("Type to filter", C_MUTED) } else { show_field(f, mut l) }
-    l.add("   $hits of $all", C_BORDER_ACTIVE)
-    l
-}
+/// Rows of a page. `head` and `foot` stay put, `body` scrolls and keeps `follow` in view. `most` is
+/// the widest the page gets before it's centred.
+struct Page { title: str, head: Vec<Line> = [], body: Vec<Line> = [], foot: Vec<Line> = [], follow: Option<u64> = .None, keys: Vec<(str, str)> = [], most: u64 = 1000, aside: Vec<Line> = [], aside_at: u64 = 0 }
 
 /// Text with a block where the cursor is.
 priv fn show_field(f: Field, mut l: Line) {
@@ -46,79 +24,12 @@ priv fn show_field(f: Field, mut l: Line) {
     l.add(cut(f.text, end, f.text.len()), C_TEXT)
 }
 
-/// The shared parts of a list screen: filter, state of the data, header and rows near the cursor.
-priv fn App.list_page<T>(a: App, title: str, f: Feed<T>, header: str, empty: str) -> Page {
-    let s: view Screen = a.screens[a.top()]
-    let p = Page { title: title.clone(), keys: [("↑↓", "move"), ("enter", "actions"), ("ctrl+r", "refresh"), ("esc", "back")] }
-    p.head.push(filter_line(s.filter, s.shown.len(), f.items.len()))
-    if f.loaded { if a.feed_note(f.saved_ms, f.busy, f.error) is .Some(l) { p.head.push(l.clone()) } }
-    p.head.push(Line.new())
-    if !f.loaded {
-        if !f.error.is_empty() { for l in wrap(f.error, 70) { p.body.push(row(l, C_ERROR)) }; p.body.push(row("ctrl+r retries", C_MUTED)) }
-        else if f.busy { p.body.push(a.spinner("Loading $title")) }
-        return p
-    }
-    if s.shown.is_empty() { p.body.push(row(if s.filter.text.is_empty() { empty } else { "Nothing matches \"${s.filter.text}\"" }, C_MUTED)); return p }
-    p.head.push(row(header, C_MUTED))
-    p.follow = .Some(s.cursor)
-    p
-}
-
 /// `a - b`, but never less than `least`.
 priv fn less(a: u64, b: u64, least: u64) -> u64 { if a > b + least { a - b } else { least } }
 
 priv fn pick_row(move l: Line, on: bool) -> Line { if on { l.selected() } else { l } }
 
-priv fn App.pools_page(a: App, width: u64) -> Page {
-    let name = std.num.min(less(width, 42, 12), 40)
-    let bar_width = std.num.min(less(width, name + 34, 1), 24)
-    let p = a.list_page<PoolRow>("Pools", a.pools, "${fit("POOL", name)} ${fit("TYPE", 9)} ${fit("TVL", 10)} GAUGE", "No pools on this chain")
-    if p.follow.is_none() { return p }
-    p.keys.push(("ctrl+n", "new pool"))
-    let s: view Screen = a.screens[a.top()]
-    let max = a.pools.items[0].tvl
-    for i in 0..s.shown.len() {
-        let r: view PoolRow = a.pools.items[s.shown[i]]
-        let l = Line.new()
-        // Only rows near the cursor are drawn, so thousands of pools cost nothing.
-        if near(i, s.cursor) {
-            l.add("${fit(r.symbol, name)} ", C_TEXT)
-            l.add("${fit(r.kind, 9)} ", if r.is_cl { C_SUCCESS } else { C_MUTED })
-            l.add("${fit(format_usd(r.tvl), 10)} ", C_TEXT)
-            l.add(if r.gauge { "● live  " } else { "        " }, C_SUCCESS)
-        }
-        let shown = pick_row(l, i == s.cursor)
-        if near(i, s.cursor) { shown.spans.push(if i == s.cursor { Span { bg: C_PRIMARY, ..bar(r.tvl, max, bar_width, C_TEXT, i) } } else { bar(r.tvl, max, bar_width, C_PRIMARY, i) }) }
-        p.body.push(shown)
-    }
-    p
-}
-
 priv fn near(i: u64, cursor: u64) -> bool { i + 600 > cursor && i < cursor + 600 }
-
-priv fn App.positions_page(a: App, width: u64) -> Page {
-    let name = std.num.min(less(width, 48, 12), 40)
-    if a.wallet.is_none() {
-        let p = Page { title: "Positions", keys: [("ctrl+k", "commands"), ("esc", "back")] }
-        p.body.push(row("Connect a wallet to see positions.", C_WARNING))
-        p.body.push(row("Open Wallet from the home screen.", C_MUTED))
-        return p
-    }
-    let p = a.list_page<PositionRow>("Positions", a.positions, "${fit("POOL", name)} ${fit("ID", 8)} ${fit("AMOUNT0", 9)} ${fit("AMOUNT1", 9)} ${fit("STATE", 8)} EARNED", "No positions on ${chain_title(a.chain)}")
-    if p.follow.is_none() { return p }
-    let s: view Screen = a.screens[a.top()]
-    for i in 0..s.shown.len() {
-        let r: view PositionRow = a.positions.items[s.shown[i]]
-        let l = Line.new()
-        l.add("${fit(r.symbol, name)} ", C_TEXT)
-        l.add("${fit(r.id, 8)} ", C_MUTED)
-        l.add("${fit(format_number(r.amount0), 9)} ${fit(format_number(r.amount1), 9)} ", C_TEXT)
-        l.add(fit(if r.staked { "staked" } else { "unstaked" }, 9), if r.staked { C_SUCCESS } else { C_MUTED })
-        l.add(if r.earned > 0.0 { format_number(r.earned) } else { "-" }, C_TEXT)
-        p.body.push(pick_row(l, i == s.cursor))
-    }
-    p
-}
 
 priv fn short_pool(symbol: str) -> str {
     let at: Option<u64> = (try symbol.find("-")).ok()
@@ -131,19 +42,242 @@ const VOTING_MOVED: str = "Voting moved to the new Aero contracts in October 202
 
 const SHARE_COLORS: [u32; 6] = [0x7fd88f, 0x4f8ef7, 0x56b6c2, 0x9d7cd8, 0xf5a742, 0xe06c9a]
 
-priv fn App.epochs_page(a: App, width: u64) -> Page {
-    let name = std.num.min(less(width, 46, 12), 40)
-    let p = a.list_page<EpochRow>("Epochs", a.epochs, "${fit("POOL", name)} ${fit("VOTES", 10)} ${fit("EMISSIONS", 10)} ${fit("FEES", 9)} INCENTIVES", "No epochs. $VOTING_MOVED")
-    if p.follow.is_none() { return p }
+/// How fresh the rows are, when that isn't "just now", or what went wrong.
+pub fn App.feed_note(a: App, saved_ms: u64, live_ms: u64, busy: bool, error: str) -> Option<Line> {
+    if !error.is_empty() {
+        let l = row("$error ", C_WARNING)
+        l.add_tap("Press r to retry.", C_PRIMARY, "key:r")
+        return .Some(l)
+    }
+    if busy { return .Some(a.spinner(if saved_ms > 0 { "Showing data from ${format_age(saved_ms, a.now)} while it refreshes" } else if live_ms > 0 { "Refreshing" } else { "Loading" })) }
+    .None
+}
+
+/// An empty page that says why and offers the way on.
+pub fn App.empty_page(a: App, title: str, text: str, button: str) -> Page {
+    let p = Page { title: title.clone(), keys: [("enter", std.text.lower(button))] }
+    p.body.push(row(text, C_TEXT))
+    p.body.push(Line.new())
+    let l = Line.new()
+    l.add_button(button, !a.bar, "key:enter")
+    p.body.push(l)
+    p
+}
+
+/// The search line of a list, with whatever follows it.
+priv fn search_line(s: Screen, hint: str) -> Line {
+    let l = Line.new()
+    if s.searching { l.add("/ ", C_PRIMARY); show_field(s.filter, mut l) }
+    else if !s.filter.text.is_empty() { l.add("/ ", C_PRIMARY); l.add_tap(s.filter.text, C_TEXT, "key:/"); l.add_tap("  clear", C_MUTED, "key:esc") }
+    else { l.add_tap("/ $hint", C_MUTED, "key:/") }
+    l
+}
+
+// Pools
+
+pub fn App.pools_page(a: App, width: u64) -> Page {
+    let at = a.top()
+    let s: view Screen = a.screens[at]
+    let f: view Feed<PoolInfo> = a.pools
+    let p = Page { title: "", keys: [("↑↓", "choose"), ("enter", "open"), ("/", "search"), ("t", "type"), ("s", "sort"), ("n", "create a pool")] }
+    if s.searching { p.keys = [("↑↓", "choose"), ("enter", "open"), ("esc", "clear")] }
+    let top = search_line(s, "Search by token or address")
+    let chips = Line.new()
+    for i in 0..POOL_TYPES.len { chips.add_chip(POOL_TYPES[i], i == s.kind, false, "key:t") }
+    chips.add_tap("  by ${POOL_SORTS[s.sort]}", C_MUTED, "key:s")
+    if top.width() + chips.width() + 2 <= width { top.to(width - chips.width()); top.append(chips); p.head.push(top) } else { p.head.push(top); p.head.push(chips) }
+    if a.feed_note(f.saved_ms, f.live_ms, f.busy, f.error) is .Some(l) { p.head.push(l.clone()) } else { p.head.push(Line.new()) }
+    if s.shown.is_empty() {
+        if f.loaded { p.body.push(row(if f.items.is_empty() { "No pools on ${chain_title(a.chain)}." } else { "No pool matches. Try one token's symbol, or paste the pool's address." }, C_MUTED)) }
+        return p
+    }
+    let beside_it = width >= 108
+    let w = if beside_it { width - 46 } else { width }
+    let paying = (for x in f.items { if x.apr > 0.0 { break true } } else { false })
+    let name = std.num.min(less(w, if paying { 48 } else { 38 }, 12), 34)
+    p.head.push(row("${fit("PAIR", name)} ${fit("TYPE", 13)} ${fit("FEE", 8)} ${fit("TVL", 11)}${if paying { "REWARDS" } else { "" }}", C_MUTED))
+    p.follow = .Some(s.cursor)
+    for i in 0..s.shown.len() {
+        let r: view PoolInfo = f.items[s.shown[i]]
+        let l = Line.new()
+        // Only rows near the cursor are drawn, so thousands of pools cost nothing.
+        if near(i, s.cursor) {
+            l.add("${fit(r.pair(), name)} ", if r.sound { C_TEXT } else { C_MUTED })
+            l.add("${fit(r.type_name(), 13)} ", C_MUTED)
+            l.add("${fit(r.fee_text(), 8)} ", C_TEXT)
+            l.add(fit(if r.sound { format_usd(r.tvl) } else { "${format_usd(r.tvl)} ?" }, 11), if r.sound { C_TEXT } else { C_MUTED })
+            if paying { l.add(if r.apr > 0.0 { "${fixed(r.apr, 1)}% a year" } else { "" }, C_SUCCESS) }
+            l.to(w)
+        }
+        p.body.push(pick_row(l, i == s.cursor && !a.bar).tapping("row:$i"))
+    }
+    if beside_it {
+        let side: Vec<Line> = []
+        let chosen = f.items[s.shown[s.cursor]].clone()
+        let title = Line.new()
+        title.add_bold(chosen.pair(), C_PRIMARY)
+        side.push(title)
+        side.push(Line.new())
+        for l in pool_facts(chosen, 42) { side.push(l.clone()) }
+        p.aside = side
+        p.aside_at = w + 4
+    }
+    p
+}
+
+/// A label and a value under it or beside it.
+priv fn fact_line(label: str, value: str, color: u32) -> Line {
+    let l = Line.new()
+    l.add(fit(label, 16), C_MUTED)
+    l.add(value, color)
+    l
+}
+
+priv fn pool_facts(p: PoolInfo, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    out.push(fact_line("TVL", dollars(p.tvl), C_TEXT))
+    if p.price > 0.0 { out.push(fact_line("Price", p.price_text(), C_TEXT)) }
+    out.push(fact_line("Fee per trade", p.fee_text(), C_TEXT))
+    out.push(fact_line("Type", p.type_name(), C_TEXT))
+    if p.is_cl() { out.push(fact_line("Tick spacing", "${p.kind}", C_TEXT)) }
+    out.push(fact_line("Holds", "${plain(p.r0)} ${p.t0}", C_TEXT))
+    if p.r1 > 0.0 { out.push(fact_line("", "${plain(p.r1)} ${p.t1}", C_TEXT)) }
+    if p.apr > 0.0 { out.push(fact_line("Rewards", "${fixed(p.apr, 1)}% a year if staked", C_SUCCESS)) }
+    else { out.push(fact_line("Rewards", if p.gauge { "None this epoch" } else { "None, only trading fees" }, C_TEXT)) }
+    if !p.sound {
+        out.push(Line.new())
+        for l in wrap("Don't trust this TVL. One of the tokens is unlisted or has a price that nobody can sell at.", width) { out.push(row(l, C_WARNING)) }
+    }
+    out
+}
+
+/// The actions of a page, one per row.
+pub fn App.action_rows(a: App, mut p: Page, width: u64) {
     let s: view Screen = a.screens[a.top()]
+    let items = a.actions()
+    let on = std.num.min(s.cursor, if items.is_empty() { 0 } else { items.len() - 1 })
+    let name: u64 = 24
+    for x in items { name = std.num.max(name, text_cols(x.label) + 2) }
+    for i in 0..items.len() {
+        let l = Line.new()
+        l.add(" ${fit(items[i].label, name)}", C_TEXT)
+        l.add(items[i].detail, C_MUTED)
+        l.to(std.num.min(width, 64))
+        let focused = i == on && !a.bar
+        // The highlight is as wide as the list, not the window.
+        let shown = if focused { let y = l.selected(); y.bg = NO_BG; y } else { l }
+        p.body.push(shown.tapping("row:$i"))
+        if focused { p.follow = .Some(p.body.len() - 1) }
+    }
+}
+
+pub fn App.pool_page(a: App, width: u64) -> Page {
+    let s: view Screen = a.screens[a.top()]
+    let p = Page { title: s.title.clone(), keys: [("↑↓", "choose"), ("enter", "open"), ("y", "copy address")], most: 90 }
+    if s.pool is .Some(x) { for l in pool_facts(x, width) { p.body.push(l.clone()) } }
+    if !s.error.is_empty() { for l in wrap(s.error, width) { p.body.push(row(l, C_WARNING)) } }
+    p.body.push(Line.new())
+    a.action_rows(mut p, width)
+    p
+}
+
+// Positions
+
+priv fn range_state(p: PositionInfo) -> (str, u32) {
+    if !p.pool.is_cl() || (p.lower == 0.0 && p.upper == 0.0) { return ("Full range", C_MUTED) }
+    if p.in_range { ("In range", C_SUCCESS) } else { ("Out of range", C_WARNING) }
+}
+
+/// What a position has earned and not collected.
+priv fn earned_text(p: PositionInfo) -> str {
+    if p.rewards > 0.0 { return "${plain(p.rewards)} ${p.reward_symbol}" }
+    if p.fees_usd() >= 0.01 { return "${dollars(p.fees_usd())} fees" }
+    if p.fees0 > 0.0 || p.fees1 > 0.0 { "some fees" } else { "" }
+}
+
+pub fn App.positions_page(a: App, width: u64) -> Page {
+    if a.wallet.is_none() { return a.empty_page("", "Connect a wallet to see your liquidity, rewards and fees.", "Connect a wallet") }
+    let s: view Screen = a.screens[a.top()]
+    let f: view Feed<PositionInfo> = a.positions
+    if f.loaded && f.items.is_empty() && !f.busy && f.error.is_empty() { return a.empty_page("", "No positions on ${chain_title(a.chain)} yet. Add liquidity to a pool to get one.", "Browse pools") }
+    let p = Page { title: "", keys: [("↑↓", "choose"), ("enter", "manage"), ("/", "search"), ("r", "refresh")] }
     let total = 0.0
-    for e in a.epochs.items { total += e.votes }
+    for x in f.items { total += x.value() }
+    let top = Line.new()
+    if f.loaded { top.add_bold(dollars(total), C_TEXT); top.add(" in ${f.items.len()} position${if f.items.len() == 1 { "" } else { "s" }}   ", C_MUTED) }
+    if s.searching || !s.filter.text.is_empty() { top.append(search_line(s, "")) }
+    p.head.push(top)
+    if a.feed_note(f.saved_ms, f.live_ms, f.busy, f.error) is .Some(l) { p.head.push(l.clone()) } else { p.head.push(Line.new()) }
+    if s.shown.is_empty() { if f.loaded { p.body.push(row("Nothing matches.", C_MUTED)) }; return p }
+    let name = std.num.min(less(width, 56, 12), 34)
+    p.head.push(row("${fit("PAIR", name)} ${fit("VALUE", 12)} ${fit("RANGE", 13)} ${fit("STATE", 9)} EARNED", C_MUTED))
+    p.follow = .Some(s.cursor)
+    for i in 0..s.shown.len() {
+        let r: view PositionInfo = f.items[s.shown[i]]
+        let state = range_state(r)
+        let l = Line.new()
+        l.add("${fit(r.pool.pair(), name)} ${fit(dollars(r.value()), 12)} ", C_TEXT)
+        l.add("${fit(state.0, 13)} ", state.1)
+        l.add("${fit(if r.staked { "Staked" } else { "" }, 9)} ", C_MUTED)
+        l.add(earned_text(r), C_SUCCESS)
+        p.body.push(pick_row(l, i == s.cursor && !a.bar).tapping("row:$i"))
+    }
+    p
+}
+
+pub fn App.position_page(a: App, width: u64) -> Page {
+    let s: view Screen = a.screens[a.top()]
+    let p = Page { title: s.title.clone(), keys: [("↑↓", "choose"), ("enter", "select")], most: 90 }
+    let .Some(x) = s.position else { return p }
+    p.body.push(fact_line("Worth", dollars(x.value()), C_TEXT))
+    p.body.push(fact_line("Holds", "${plain(x.amount0)} ${x.pool.t0}", C_TEXT))
+    p.body.push(fact_line("", "${plain(x.amount1)} ${x.pool.t1}", C_TEXT))
+    let state = range_state(x)
+    if x.upper > 0.0 {
+        let l = fact_line("Range", x.pool.between(x.lower, x.upper), C_TEXT)
+        p.body.push(l)
+        p.body.push(fact_line("", if x.in_range { "In range, now ${plain(x.pool.shown_price(x.pool.price))}" } else { "Out of range, now ${plain(x.pool.shown_price(x.pool.price))}. It earns nothing until the price returns." }, state.1))
+    } else { p.body.push(fact_line("Range", "Every price", C_TEXT)) }
+    p.body.push(fact_line("State", if x.staked { "Staked, earning rewards" } else { "Not staked" }, C_TEXT))
+    if x.fees0 > 0.0 || x.fees1 > 0.0 { p.body.push(fact_line("Fees earned", "${plain(x.fees0)} ${x.pool.t0} and ${plain(x.fees1)} ${x.pool.t1}", C_SUCCESS)) }
+    if x.rewards > 0.0 { p.body.push(fact_line("Rewards", "${plain(x.rewards)} ${x.reward_symbol}${if x.reward_usd >= 0.01 { "  ${dollars(x.reward_usd)}" } else { "" }}", C_SUCCESS)) }
+    if x.pool.is_cl() { p.body.push(fact_line("Position", "#${x.id}", C_MUTED)) }
+    if x.managed { p.body.push(row("Another contract manages this position, so it can't be changed here.", C_WARNING)) }
+    p.body.push(Line.new())
+    a.action_rows(mut p, width)
+    p
+}
+
+// Votes
+
+/// Emissions come as a rate per second. An epoch is a week.
+priv fn weekly(rate: f64) -> str { if rate > 0.0 { format_number(rate * 604_800.0) } else { "-" } }
+priv fn usd_or_dash(x: f64) -> str { if x > 0.0 { format_usd(x) } else { "-" } }
+
+pub fn App.votes_page(a: App, width: u64) -> Page {
+    let s: view Screen = a.screens[a.top()]
+    let f: view Feed<EpochRow> = a.epochs
+    let p = Page { title: "", keys: [("↑↓", "choose"), ("enter", "history"), ("/", "search"), ("l", "lock ${a.symbol_of(a.vote_token())}")] }
+    if a.vote_token().is_empty() { let _ = try p.keys.pop() }
+    let note = a.feed_note(f.saved_ms, f.live_ms, f.busy, f.error)
+    if f.loaded && f.items.is_empty() {
+        p.keys = if a.vote_token().is_empty() { [("r", "refresh")] } else { [("l", "lock ${a.symbol_of(a.vote_token())}"), ("r", "refresh")] }
+        for l in wrap("No votes this epoch. $VOTING_MOVED", width) { p.body.push(row(l, C_TEXT)) }
+        if note is .Some(l) { p.body.push(l.clone()) }
+        return p
+    }
+    p.head.push(search_line(s, "Search by token or address"))
+    if note is .Some(l) { p.head.push(l.clone()) } else { p.head.push(Line.new()) }
+    if s.shown.is_empty() { if f.loaded { p.body.push(row("Nothing matches.", C_MUTED)) }; return p }
+    let name = std.num.min(less(width, 46, 12), 40)
+    let total = 0.0
+    for e in f.items { total += e.votes }
     if total > 0.0 {
         let parts: Vec<Slice> = []
         let legend = Line.new()
         let rest = total
-        for i in 0..std.num.min(a.epochs.items.len(), 6) {
-            let e: view EpochRow = a.epochs.items[i]
+        for i in 0..std.num.min(f.items.len(), 6) {
+            let e: view EpochRow = f.items[i]
             if e.votes <= 0.0 { break }
             parts.push(Slice { value: e.votes, color: SHARE_COLORS[i] })
             rest -= e.votes
@@ -151,60 +285,67 @@ priv fn App.epochs_page(a: App, width: u64) -> Page {
             if legend.width() + text_cols(label) <= width { legend.add(label, SHARE_COLORS[i]) }
         }
         parts.push(Slice { value: std.num.max(rest, 0.0), color: C_BORDER_ACTIVE })
-        let header = p.head.pop() ?? Line.new()
         p.head.push(stack_bar(parts, std.num.min(width, 90)))
         p.head.push(legend)
         p.head.push(Line.new())
-        p.head.push(header)
     }
+    p.head.push(row("${fit("POOL", name)} ${fit("VOTES", 10)} ${fit("EMISSIONS", 10)} ${fit("FEES", 9)} INCENTIVES", C_MUTED))
+    p.follow = .Some(s.cursor)
     for i in 0..s.shown.len() {
         let l = Line.new()
         if near(i, s.cursor) {
-            let e: view EpochRow = a.epochs.items[s.shown[i]]
-            l.add("${fit(e.symbol, name)} ${fit(format_number(e.votes), 10)} ${fit(format_number(e.emissions), 10)} ${fit(format_usd(e.fees), 9)} ${format_usd(e.incentives)}", C_TEXT)
+            let e: view EpochRow = f.items[s.shown[i]]
+            l.add("${fit(short_pool(e.symbol), name)} ${fit(format_number(e.votes), 10)} ${fit(weekly(e.emissions), 10)} ${fit(usd_or_dash(e.fees), 9)} ${usd_or_dash(e.incentives)}", C_TEXT)
         }
-        p.body.push(pick_row(l, i == s.cursor))
+        p.body.push(pick_row(l, i == s.cursor && !a.bar).tapping("row:$i"))
     }
     p
 }
 
-priv fn App.stocks_page(a: App, _width: u64) -> Page {
-    let p = Page { title: "Stocks", keys: [("↑↓", "move"), ("b", "buy"), ("s", "sell"), ("/", "find"), ("h", "held"), ("o", "sort"), ("esc", "back")] }
-    if a.chain != 8453 {
-        p.body.push(row("Stocks trade on Base. Press Enter to switch.", C_WARNING))
-        p.keys = [("enter", "switch to Base"), ("esc", "back")]
-        return p
-    }
+pub fn App.history_page(a: App, width: u64) -> Page {
+    let s: view Screen = a.screens[a.top()]
+    let p = Page { title: s.title.clone(), keys: [("↑↓", "scroll"), ("r", "refresh")] }
+    if s.stage is .Running { p.head.push(a.spinner("Loading")) }
+    if !s.error.is_empty() { let l = row("${s.error} ", C_WARNING); l.add_tap("Press r to retry.", C_PRIMARY, "key:r"); p.head.push(l) }
+    let .Some(list) = s.history else { return p }
+    if list.is_empty() { for l in wrap("This pool has no voting epochs. $VOTING_MOVED", width) { p.body.push(row(l, C_TEXT)) }; return p }
+    p.head.push(row("${fit("WEEK OF", 12)} ${fit("VOTES", 11)} ${fit("EMISSIONS", 11)} ${fit("FEES", 11)} INCENTIVES", C_MUTED))
+    for e in list { p.body.push(row("${fit(e.date, 12)} ${fit(format_number(e.row.votes), 11)} ${fit(weekly(e.row.emissions), 11)} ${fit(usd_or_dash(e.row.fees), 11)} ${usd_or_dash(e.row.incentives)}", C_TEXT)) }
+    p
+}
+
+// Stocks
+
+pub fn App.stocks_page(a: App, width: u64) -> Page {
+    if a.chain != 8453 { return a.empty_page("", "Stocks trade on Base.", "Switch to Base") }
     let s: view Screen = a.screens[a.top()]
     let f: view Feed<StockRow> = a.stocks
-    if !s.filter.text.is_empty() || s.held { p.head.push(row("${if s.held { "Held only  " } else { "" }}${if s.filter.text.is_empty() { "" } else { "Search: ${s.filter.text}" }}", C_SECONDARY)) }
-    if a.feed_note(f.saved_ms, f.busy, f.error) is .Some(l) { p.head.push(l.clone()) } else { p.head.push(row("Prices are quotes for one token.", C_MUTED)) }
-    p.head.push(Line.new())
-    p.head.push(row("${fit("STOCK", 9)} ${fit("COMPANY", 14)} ${fit("USDC / TOKEN", 13)} ${fit("HELD", 13)} EST. USDC", C_MUTED))
+    let p = Page { title: "", keys: [("↑↓", "choose"), ("b", "buy"), ("s", "sell"), ("h", if s.held { "show all" } else { "held only" }), ("i", "indices")] }
+    p.head.push(search_line(s, "Search by name"))
+    if a.feed_note(f.saved_ms, f.live_ms, f.busy, f.error) is .Some(l) { p.head.push(l.clone()) } else { p.head.push(Line.new()) }
+    let name = std.num.min(less(width, 46, 12), 24)
+    p.head.push(row("${fit("STOCK", name)} ${fit("TOKEN", 8)} ${fit("PRICE", 12)}${if a.wallet.is_some() { "${fit("YOU HOLD", 13)} WORTH" } else { "" }}", C_MUTED))
     let all = stock_catalog()
-    if s.shown.is_empty() { p.body.push(row(if s.held { "No matching holdings. Press h to show all stocks." } else { "No matching stocks. Press / to change the search." }, C_MUTED)); return p }
+    if s.shown.is_empty() { p.body.push(row(if s.held { "You hold none of these stocks. Press h to show them all." } else { "Nothing matches." }, C_MUTED)); return p }
     p.follow = .Some(s.cursor)
     let problem = ""
     for i in 0..s.shown.len() {
         let stock: view Stock = all[s.shown[i]]
-        let l = Line.new()
-        l.add_bold("${fit(stock.symbol, 9)} ", C_TEXT)
-        l.add("${fit(stock.name, 14)} ", C_MUTED)
-        let price = "—"
-        let held = "—"
-        let worth = "—"
+        let price = if f.loaded { "no price" } else { "" }
+        let held = ""
+        let total = ""
         if a.stock_row(stock.symbol) is .Some(r) {
-            if r.price is .Some(x) { price = fixed(x, 2) }
-            if r.balance is .Some(b) { held = format_number(b); if r.price is .Some(x) { worth = format_number(x * b) } }
+            if r.price is .Some(x) { price = dollars(x) }
+            if r.balance is .Some(b) { if b > 0.0 { held = plain(b); if r.price is .Some(x) { total = dollars(x * b) } } }
             if i == s.cursor { problem = r.error.clone() }
         }
-        l.add("${fit(price, 13)} ${fit(held, 13)} $worth", C_TEXT)
-        p.body.push(pick_row(l, i == s.cursor))
+        p.body.push(pick_row(row("${fit(stock.name, name)} ${fit(stock.symbol, 8)} ${fit(price, 12)}${fit(held, 13)} $total", C_TEXT), i == s.cursor && !a.bar).tapping("row:$i"))
     }
-    if !problem.is_empty() { p.body.push(Line.new()); p.body.push(row(problem, C_ERROR)) }
+    if !problem.is_empty() { p.body.push(Line.new()); for l in wrap(problem, width) { p.body.push(row(l, C_WARNING)) } }
     p
 }
 
+/// A stock with its share as a bar.
 priv fn weight_line(symbol: str, name: str, bps: u64, on: bool, cells: u64) -> Line {
     let l = Line.new()
     l.add("${fit(symbol, 9)} ", if on { C_TEXT } else { C_MUTED })
@@ -216,25 +357,20 @@ priv fn weight_line(symbol: str, name: str, bps: u64, on: bool, cells: u64) -> L
     l
 }
 
-priv fn App.indices_page(a: App, _width: u64) -> Page {
-    let p = Page { title: "Indices", keys: [("n", "new"), ("enter", "edit"), ("r", "rebalance"), ("d", "delete"), ("esc", "back")] }
-    if a.indices.is_empty() {
-        p.body.push(row("No saved indices.", C_TEXT))
-        p.body.push(row("Press n to choose stocks and weights.", C_MUTED))
-        return p
-    }
+pub fn App.indices_page(a: App, _width: u64) -> Page {
+    if a.indices.is_empty() { let p = a.empty_page("Indices", "An index is a basket of stocks with target weights. One trade moves your holdings to them.", "Create an index"); return p }
+    let p = Page { title: "Indices", keys: [("enter", "edit"), ("r", "rebalance"), ("n", "new"), ("d", "delete")] }
     let i = std.num.min(a.screens[a.top()].cursor, a.indices.len() - 1)
     for k in 0..a.indices.len() {
-        p.body.push(pick_row(row(" ${a.indices[k].name}", C_TEXT), k == i))
+        p.body.push(pick_row(row(" ${a.indices[k].name}", C_TEXT), k == i && !a.bar).tapping("row:$k"))
         if k != i { continue }
         p.follow = .Some(p.body.len() - 1)
         let list: Option<Vec<Allocation>> = try { parse_allocations(a.indices[k].allocations)? }
         for x in list ?? [] {
             let l = Line.new()
             l.add("   ", C_TEXT)
-            let w = weight_line(x.stock.symbol, x.stock.name, x.weight_bps, true, 25)
-            for q in w.spans { l.spans.push(q.clone()) }
-            if x.weight_bps == 0 { l.add("  exit", C_WARNING) }
+            l.append(weight_line(x.stock.symbol, x.stock.name, x.weight_bps, true, 25))
+            if x.weight_bps == 0 { l.add("  sell all", C_WARNING) }
             p.body.push(l)
         }
         if list.is_none() { p.body.push(row("   These weights can't be read: ${a.indices[k].allocations}", C_ERROR)) }
@@ -242,98 +378,131 @@ priv fn App.indices_page(a: App, _width: u64) -> Page {
     p
 }
 
-priv fn App.editor_page(a: App, _width: u64) -> Page {
+pub fn App.editor_page(a: App, _width: u64) -> Page {
     let s: view Screen = a.screens[a.top()]
-    let p = Page { title: if s.existing { "Edit index" } else { "New index" }, follow: .Some(s.cursor), keys: [("space", "add/remove"), ("←→", "±1%"), ("enter", "type %"), ("f", "fill"), ("e", "equal"), ("s", "save"), ("r", "rebalance"), ("esc", "back")] }
+    let p = Page { title: if s.existing { "Edit index" } else { "New index" }, follow: .Some(s.cursor), keys: [("space", "add or remove"), ("←→", "±1%"), ("e", "split evenly"), ("s", "save"), ("r", "save and trade")] }
     let name = Line.new()
     name.add("${fit("Name", 9)} ", C_MUTED)
-    name.add(if s.name.is_empty() { "press Enter to name it" } else { s.name }, if s.name.is_empty() { C_MUTED } else { C_TEXT })
-    p.body.push(pick_row(name, s.cursor == 0))
+    name.add(if s.name.is_empty() { "enter to name it" } else { s.name }, if s.name.is_empty() { C_MUTED } else { C_TEXT })
+    p.body.push(pick_row(name, !a.bar && s.cursor == 0).tapping("row:0"))
     let all = stock_catalog()
     for i in 0..all.len() {
         let l = weight_line(all[i].symbol, all[i].name, s.weights[i] ?? 0, s.weights[i].is_some(), 20)
         if s.weights[i] is .Some(0) { l.add("  exit", C_WARNING) }
-        p.body.push(pick_row(l, s.cursor == i + 1))
+        p.body.push(pick_row(l, !a.bar && s.cursor == i + 1).tapping("row:${i + 1}"))
     }
     let n = s.allocated()
     p.body.push(Line.new())
     let left = if n < 10_000 { "${fixed((10_000 - n).to_f64() / 100.0, 2)}% left" } else if n > 10_000 { "${fixed((n - 10_000).to_f64() / 100.0, 2)}% too much" } else { "ready to save" }
     p.body.push(row("Allocated ${fixed(n.to_f64() / 100.0, 2)}% of 100%, $left", if n == 10_000 { C_SUCCESS } else { C_WARNING }))
+    if !s.error.is_empty() { p.body.push(row(s.error, C_ERROR)) }
     p
 }
 
-priv fn App.wallet_page(a: App, width: u64) -> Page {
+// Wallet
+
+pub fn App.wallet_page(a: App, width: u64) -> Page {
+    let s: view Screen = a.screens[a.top()]
     if a.connecting > 0 {
-        let p = Page { title: "Connect a wallet", keys: [("↑↓", "scroll"), ("esc", "cancel")] }
-        p.head.push(a.spinner("Waiting for the wallet's approval"))
+        let p = Page { title: "", keys: [("↑↓", "scroll"), ("esc", "cancel")] }
+        p.head.push(a.spinner("Waiting for your approval in the wallet"))
         p.head.push(Line.new())
         for l in a.connect_log { p.body.push(row(l, C_TEXT)) }
         return p
     }
-    let p = Page { title: "Wallet", keys: [("↑↓", "move"), ("enter", "select"), ("esc", "back")] }
-    let card: Vec<Line> = []
-    if a.wallet is .Some(w) {
-        let l = Line.new()
-        l.add("● ", C_SUCCESS)
-        l.add_bold(w.address().text(), C_TEXT)
-        card.push(l)
-        card.push(row(match w {
-            .Local(_) => "Encrypted on this computer. It signs after you enter the passphrase."
-            .Browser { peer, .. } => "$peer. Approve transactions in the browser."
-            .WalletConnect { peer, .. } => "WalletConnect: ${if peer.is_empty() { "unknown wallet" } else { peer }}"
-        }, C_MUTED))
-        if !(w is .Local(_)) { if a.local is .Some(x) { card.push(row("Also stored: local wallet ${short_address(x)}", C_MUTED)) } }
-    } else { card.push(row("No wallet yet. Connect or create one to sign plans.", C_MUTED)) }
-    if !a.wallet_error.is_empty() { for l in wrap(a.wallet_error, std.num.min(width, 84) - 6) { card.push(row(l, C_ERROR)) } }
-    p.head = panel("Active wallet", "", C_MUTED, card, std.num.min(width, 84))
-    p.head.push(Line.new())
+    let p = Page { title: "", keys: [("↑↓", "choose"), ("enter", "select")], most: 110 }
+    let menu = Page { title: "" }
+    a.action_rows(mut menu, if width >= 100 { 50 } else { width })
     if a.sealing { p.head.push(a.spinner("Encrypting the wallet")) }
-    let items = a.wallet_menu()
-    let i = std.num.min(a.screens[a.top()].cursor, items.len() - 1)
-    for k in 0..items.len() {
-        let l = Line.new()
-        l.add(" ${fit(items[k].label, 24)}", C_TEXT)
-        l.add(items[k].detail, C_MUTED)
-        p.body.push(pick_row(l, k == i))
+    let .Some(w) = a.wallet else {
+        for l in wrap(if a.return_tab.is_some() { "Choose a wallet to continue. You approve every transaction yourself." } else { "Choose a wallet to trade and add liquidity. Prices and pools work without one." }, width) { p.body.push(row(l, C_TEXT)) }
+        if !a.wallet_error.is_empty() { for l in wrap(a.wallet_error, width) { p.body.push(row(l, C_ERROR)) } }
+        p.body.push(Line.new())
+        let base = p.body.len()
+        for l in menu.body { p.body.push(l.clone()) }
+        if menu.follow is .Some(i) { p.follow = .Some(base + i) }
+        p.body.push(Line.new())
+        for l in wrap("Early software with unaudited cryptography. Don't keep real funds in a wallet created here.", width) { p.body.push(row(l, C_WARNING)) }
+        return p
     }
-    p.follow = .Some(i)
+    p.keys.push(("y", "copy address"))
+    p.keys.push(("r", "refresh"))
+    let f: view Feed<HeldInfo> = a.holdings
+    let total = 0.0
+    for h in f.items { total += h.usd }
+    let top = Line.new()
+    top.add_tap(w.address().text(), C_TEXT, "key:y")
+    p.head.push(top)
+    p.head.push(row(match w {
+        .Local(_) => "Encrypted on this computer. Your passphrase signs."
+        .Browser { peer, .. } => "$peer. You approve in the browser."
+        .WalletConnect { peer, .. } => "${if peer.is_empty() { "Phone wallet" } else { peer }}. You approve on the phone."
+    }, C_MUTED))
+    if !a.wallet_error.is_empty() { for l in wrap(a.wallet_error, width) { p.head.push(row(l, C_ERROR)) } }
+    p.head.push(Line.new())
+    let held: Vec<Line> = []
+    if f.loaded {
+        let l = Line.new()
+        l.add_bold(dollars(total), C_TEXT)
+        l.add(" on ${chain_title(a.chain)}", C_MUTED)
+        held.push(l)
+    }
+    if a.feed_note(f.saved_ms, f.live_ms, f.busy, f.error) is .Some(l) { held.push(l.clone()) }
+    let wide = width >= 100
+    let limit: u64 = if wide { 30 } else { 8 }
+    for i in 0..std.num.min(f.items.len(), limit) { held.push(row("${fit(f.items[i].symbol, 10)} ${fit(held_text(f.items[i].amount), 18)} ${if f.items[i].usd >= 0.01 { dollars(f.items[i].usd) } else { "" }}", C_TEXT)) }
+    if f.items.len() > limit { held.push(row("and ${f.items.len() - limit} more", C_MUTED)) }
+    if f.loaded && f.items.is_empty() { held.push(row("No listed tokens here yet.", C_MUTED)) }
+    if wide {
+        p.body = beside(held, menu.body, 54, 2)
+        for i in 0..std.num.min(menu.body.len(), p.body.len()) { p.body[i].tap = menu.body[i].tap.clone() }
+        p.follow = menu.follow
+        return p
+    }
+    for l in held { p.body.push(l.clone()) }
     p.body.push(Line.new())
-    p.body.push(row("Pre-alpha software: its cryptography is unaudited. Don't keep funds in this wallet.", C_WARNING))
+    let base = p.body.len()
+    for l in menu.body { p.body.push(l.clone()) }
+    if menu.follow is .Some(i) { p.follow = .Some(base + i) }
     p
 }
 
 // Forms
 
-priv fn App.form_page(a: App, width: u64) -> Page {
+const LABEL: u64 = 18
+
+pub fn App.form_page(a: App, width: u64) -> Page {
     let s: view Screen = a.screens[a.top()]
-    let spec = s.action.spec()
-    let p = Page { title: spec.title.clone() }
+    let p = Page { title: s.title.clone(), most: 96 }
     match s.stage {
         .Running => {
-            p.body.push(a.spinner(if s.action.is_tx() { "Building the transaction plan" } else { "Fetching" }))
+            p.body.push(a.spinner(match s.action { .Swap => "Building your swap at the latest price", _ => "Building your transaction" }))
             p.keys = [("esc", "cancel")]
         }
         .Sending => {
-            p.body.push(a.spinner("Sending. Keep this window open."))
+            p.body.push(a.spinner(if a.wallet is .Some(.Local(_)) { "Sending. Keep this window open." } else { "Approve in your wallet. Keep this window open." }))
             p.body.push(Line.new())
             for l in s.log { p.body.push(row(l, C_TEXT)) }
-            if p.body.len() > 0 { p.follow = .Some(p.body.len() - 1) }
+            p.follow = .Some(p.body.len() - 1)
         }
         .Sent => {
-            p.body.push(row("Confirmed ${s.hashes.len()} transaction${if s.hashes.len() == 1 { "" } else { "s" }} on ${chain_title(a.chain)}", C_SUCCESS))
+            let l = Line.new()
+            l.add_bold("Done. ", C_SUCCESS)
+            l.add("${chain_title(a.chain)} confirmed ${s.hashes.len()} transaction${if s.hashes.len() == 1 { "" } else { "s" }}.", C_TEXT)
+            p.body.push(l)
             p.body.push(Line.new())
-            for h in s.hashes { p.body.push(row(h, C_TEXT)) }
-            p.keys = [("enter", "done")]
+            if s.result is .Some(v) { for f in v.facts { if f.main { p.body.push(fact_line(f.label, f.value, C_TEXT)) } } }
+            p.body.push(Line.new())
+            for i in 0..s.hashes.len() { let link = explorer_link(a.chain, s.hashes[i]); p.body.push(row(link, C_MUTED)) }
+            p.body.push(Line.new())
+            let b = Line.new()
+            b.add_button("Done", !a.bar, "key:enter")
+            p.body.push(b)
+            p.keys = [("enter", "done"), ("y", "copy link")]
         }
-        .Result => {
-            p.keys = [("↑↓", "scroll"), ("j", if s.raw { "readable" } else { "JSON" }), ("enter", "run again"), ("esc", "back to form")]
-            if s.result is .Some(v) {
-                if s.raw { for l in v.json.lines() { for part in wrap_json(l, width) { p.body.push(row(part, C_TEXT)) } } }
-                else { for i in 0..v.lines.len() { p.body.push(row(v.lines[i], if i == 0 && v.header { C_MUTED } else if i == 0 { C_PRIMARY } else { C_TEXT })) } }
-            }
-        }
+        .Result => { p.body.push(row("Nothing to do. Your holdings already match.", C_TEXT)); p.keys = [("enter", "back")] }
         .Plan => a.plan_page(s, mut p, width)
-        .Edit => a.fields_page(s, spec, mut p, width)
+        .Edit => a.fields_page(s, mut p, width)
     }
     p
 }
@@ -351,23 +520,47 @@ priv fn wrap_json(l: str, width: u64) -> Vec<str> {
     out
 }
 
-/// Everything that will be signed: the summary, then every step with its target, value and call.
-priv fn App.plan_page(a: App, s: Screen, mut p: Page, width: u64) {
+/// Everything that will be signed: what leaves and arrives first, then every transaction on request.
+pub fn App.plan_page(a: App, s: Screen, mut p: Page, width: u64) {
     let .Some(v) = s.result else { return }
     let .Some(plan) = v.plan else { return }
-    p.keys = [("enter", "sign and send"), ("j", if s.raw { "summary" } else { "JSON" }), ("↑↓", "scroll"), ("esc", if s.raw { "summary" } else { "back to form" })]
-    if s.raw { for l in v.json.lines() { for part in wrap_json(l, width) { p.body.push(row(part, C_TEXT)) } }; return }
+    if s.title.is_empty() { p.title = "Review swap" } else { p.title = "Review: ${s.title}" }
+    p.keys = [("←→", "choose"), ("enter", "select"), ("d", if s.details { "hide details" } else { "details" })]
+    if s.details || s.raw { p.keys.push(("↑↓", "scroll")); p.keys.push(("j", if s.raw { "readable" } else { "JSON" })) }
     let left = if plan.expires_ms > a.now { (plan.expires_ms - a.now) / 1000 } else { 0 }
-    let card: Vec<Line> = []
-    card.push(row("${s.action.spec().title} on ${chain_title(plan.chain_id)}", C_PRIMARY))
-    card.push(row("From ${plan.sender.text()}", C_TEXT))
-    let inner = std.num.min(width, 100) - 4
-    let summary = v.summary.clone()
-    for l in summary { for part in wrap(l, inner) { card.push(row(part, C_TEXT)) } }
-    for l in panel("Review", if left == 0 { "expired, build it again" } else { "expires in ${left / 60}m ${left % 60}s" }, if left < 60 { C_WARNING } else { C_MUTED }, card, std.num.min(width, 100)) { p.body.push(l.clone()) }
-    p.body.push(Line.new())
     let count = plan.steps.len()
-    p.body.push(row("$count transaction${if count == 1 { "" } else { "s, in this order" }}", C_TEXT))
+    let buttons = Line.new()
+    buttons.add_button(if a.wallet is .Some(.Local(_)) { "Sign and send" } else { "Send to wallet" }, s.button == 0 && !a.bar, "button:0")
+    buttons.add_button(if s.details { "Hide details" } else { "Details" }, s.button == 1 && !a.bar, "button:1")
+    buttons.add_button("Back", s.button == 2 && !a.bar, "button:2")
+    p.foot.push(Line.new())
+    if !s.error.is_empty() { for l in wrap(s.error, width) { p.foot.push(row(l, C_ERROR)) } }
+    else { for l in wrap("This moves real funds with early, unaudited software. Review every step.", width) { p.foot.push(row(l, C_WARNING)) } }
+    p.foot.push(buttons)
+    if s.raw { for l in v.json.lines() { for part in wrap_json(l, width) { p.body.push(row(part, C_TEXT)) } }; return }
+    for f in v.facts {
+        let l = Line.new()
+        l.add(fit(f.label, LABEL), C_MUTED)
+        if f.main { l.add_bold(f.value, C_TEXT) } else { l.add(f.value, C_TEXT) }
+        if !f.note.is_empty() { if l.width() + 2 + text_cols(f.note) <= width { l.add("  ${f.note}", C_MUTED) } }
+        p.body.push(l)
+    }
+    if v.facts.is_empty() { for l in v.summary { for part in wrap(l.trim(), width) { p.body.push(row(part, C_TEXT)) } } }
+    p.body.push(Line.new())
+    let approvals: u64 = 0
+    for x in plan.steps { if x.approval { approvals += 1 } }
+    p.body.push(review_line("Transactions", "$count on ${chain_title(plan.chain_id)}${if approvals > 0 { ", $approvals to allow the token first" } else { "" }}", C_TEXT))
+    p.body.push(review_line("Valid for", if left == 0 { "Expired. Go back and build it again." } else { "${left / 60}m ${left % 60}s" }, if left < 60 { C_WARNING } else { C_TEXT }))
+    if !s.details { return }
+    p.body.push(Line.new())
+    p.body.push(row("From ${plan.sender.text()}", C_TEXT))
+    for l in v.summary {
+        let t = l.trim()
+        // These are in the summary above, in words.
+        if !v.facts.is_empty() && (t.starts_with("swap:") || t.starts_with("min out:") || t.starts_with("price impact:")) { continue }
+        for part in wrap(t, width) { p.body.push(row(part, C_MUTED)) }
+    }
+    p.body.push(Line.new())
     for i in 0..count {
         let step: view PlanStep = plan.steps[i]
         let l = Line.new()
@@ -376,484 +569,323 @@ priv fn App.plan_page(a: App, s: Screen, mut p: Page, width: u64) {
         l.add("→ ${step.tx.to.text()}", C_TEXT)
         p.body.push(l)
         let d = Line.new()
-        if !step.tx.value.is_zero() { d.add("   sends ${format_units(step.tx.value, 18)} native tokens  ", C_WARNING) } else { d.add("   sends no native tokens  ", C_MUTED) }
+        if !step.tx.value.is_zero() { d.add("   sends ${format_units(step.tx.value, 18)} ${native_of(plan.chain_id)}  ", C_WARNING) } else { d.add("   sends no ${native_of(plan.chain_id)}  ", C_MUTED) }
         let data = step.tx.data.view_of()
         d.add("call ${hex(data[0..std.num.min(data.len, 4)])}, ${data.len} bytes", C_MUTED)
         p.body.push(d)
     }
-    p.body.push(Line.new())
-    p.body.push(row("Signing sends real transactions on ${chain_title(plan.chain_id)}. Pre-alpha software with", C_WARNING))
-    p.body.push(row("unaudited cryptography: review every step, and don't use a wallet that holds funds.", C_WARNING))
 }
 
-priv fn App.token_name(a: App, id: str) -> str {
-    for t in a.tokens { if t.id_text() == id { return t.symbol.clone() } }
-    ""
+priv fn review_line(label: str, value: str, color: u32) -> Line {
+    let l = Line.new()
+    l.add(fit(label, LABEL), C_MUTED)
+    l.add(value, color)
+    l
 }
 
-priv fn App.fields_page(a: App, s: Screen, spec: ActionSpec, mut p: Page, width: u64) {
-    p.head.push(row(spec.description, C_MUTED))
-    if s.action.is_tx() && a.wallet.is_none() { p.head.push(row("No wallet yet, so this can't build a plan. Open Wallet with ctrl+k.", C_WARNING)) }
-    p.head.push(Line.new())
+/// A box to type in, `width` columns wide. A long value shows the end where typing happens.
+priv fn typing_box(f: Field, focused: bool, hint: str, width: u64, tap: str, mut l: Line) {
+    let start = l.spans.len()
+    let inner = width - 2
+    l.add(" ", C_TEXT)
+    if f.text.is_empty() { if focused { l.add("▏", C_PRIMARY); l.add(fit(hint, inner - 1), C_MUTED) } else { l.add(fit(hint, inner), C_MUTED) } }
+    else {
+        let shown = Line.new()
+        if focused { show_field(f, mut shown) } else { shown.add(f.text, C_TEXT) }
+        if shown.width() > inner {
+            let from = f.text.len() - std.num.min(f.text.len(), inner - 2)
+            shown = Line.new()
+            shown.add("…", C_MUTED)
+            shown.add(cut(f.text, from, f.text.len()), C_TEXT)
+        }
+        l.append(shown)
+        if shown.width() < inner { l.add(spaces(inner - shown.width()), C_TEXT) }
+    }
+    l.add(" ", C_TEXT)
+    for i in start..l.spans.len() { l.spans[i].bg = C_ELEMENT; l.spans[i].tap = tap.clone() }
+}
+
+/// One dim line of remarks under a field.
+priv fn below(text: str, color: u32) -> Line {
+    let l = Line.new()
+    l.add(spaces(LABEL + 2), C_TEXT)
+    l.add(text, color)
+    l
+}
+
+/// What a typed amount is worth, going by the wallet's or the pool's prices.
+pub fn App.amount_usd(a: App, s: Screen, x: Input) -> f64 {
+    let n = js_number(x.value.text)
+    if !n.is_finite() || n <= 0.0 { return 0.0 }
+    if s.action is .Swap { if s.quote is .Some(q) { return if q.amount_in > 0.0 { q.usd_in / q.amount_in * n } else { 0.0 } }; return 0.0 }
+    if s.pool is .Some(p) { if x.name == "amount0" { return n * p.usd0 }; if x.name == "amount1" { return n * p.usd1 } }
+    if x.name == "cash" || s.action is .StockBuy { return n }
+    0.0
+}
+
+pub fn App.fields_page(a: App, s: Screen, mut p: Page, width: u64) {
     let rows = s.rows()
     let cursor = std.num.min(s.cursor, rows.len() - 1)
+    let stale = s.quote_task > 0 || s.due_ms > 0 || s.answered != s.asked
     let help = ""
-    let keys: Vec<(str, str)> = [("↑↓", "move")]
-    for k in 0..rows.len() {
-        let on = k == cursor
+    if s.action is .CreateVenft { for l in wrap("$VOTING_MOVED A lock made here gives no votes there.", width) { p.head.push(row(l, C_WARNING)) }; p.head.push(Line.new()) }
+    if s.action is .Deposit { if s.pool is .Some(x) { if !x.lp.is_empty() {
         let l = Line.new()
-        l.add(if on { "› " } else { "  " }, C_PRIMARY)
-        if rows[k] == s.params.len() {
-            l.add(fit("More options", 18), if on { C_TEXT } else { C_MUTED })
-            l.add(if s.more { "[x]" } else { "[ ]" }, C_TEXT)
-            if on { help = "Slippage, deadline and range fields"; keys.push(("space", "toggle")) }
+        l.add("${x.type_name()}, ${x.fee_text()} fee", C_MUTED)
+        if x.price > 0.0 { l.add("   ${x.price_text()}", C_TEXT) }
+        p.head.push(l)
+        p.head.push(Line.new())
+    } } }
+    for k in 0..rows.len() {
+        let i = rows[k]
+        let x: view Input = s.inputs[i]
+        let on = k == cursor && !a.bar
+        // Fields stand apart where there's room.
+        if a.airy && k > 0 && !(x.ask is .Go) { p.body.push(Line.new()) }
+        if on { p.follow = .Some(p.body.len() + 1) }
+        if x.ask is .Go {
+            a.before_button(s, stale, width, mut p)
+            let l = Line.new()
+            l.add("  ", C_TEXT)
+            let label = if a.wallet.is_none() { "Connect a wallet" } else { x.label }
+            l.add_button(label, on, "in:$i")
             p.body.push(l)
+            if on { p.follow = .Some(p.body.len() - 1) }
             continue
         }
-        let i = rows[k]
-        let f: view Param = s.params[i]
-        l.add(fit("${f.label}${if f.required { " *" } else { "" }}", 18), if on { C_TEXT } else { C_MUTED })
-        let v: view Field = s.values[i]
-        if f.kind is .Boolean { l.add(if s.flags[i] { "[x]" } else { "[ ]" }, C_TEXT) }
-        else if !f.choices.is_empty() { l.add("‹ ${if v.text.is_empty() { "any" } else { v.text }} ›", C_TEXT) }
-        else if on { if v.text.is_empty() { l.add("▏", C_PRIMARY); l.add(f.placeholder, C_BORDER_ACTIVE) } else { show_field(v, mut l) } }
-        else if v.text.is_empty() { l.add(if f.placeholder.is_empty() { "—" } else { f.placeholder }, C_BORDER_ACTIVE) }
-        else { l.add(v.text, C_TEXT) }
-        if f.kind is .Token { let name = a.token_name(v.text); if !name.is_empty() && name != v.text { l.add("  $name", C_SUCCESS) } }
-        if on {
-            help = f.description.replace("(raw units, or human units with --use-decimals)", "(turn Human units off to type the token's smallest units)")
-            if f.kind is .Token || !(f.picker is .None) { keys.push(("enter", "choose from a list")) }
-            else if f.kind is .Boolean || !f.choices.is_empty() { keys.push(("←→", "change")) }
-            else { keys.push(("enter", if k + 1 == rows.len() || rows[k + 1] == s.params.len() { "submit" } else { "accept" })) }
-        }
-        p.body.push(l)
-    }
-    p.follow = .Some(cursor)
-    p.body.push(Line.new())
-    for l in wrap(help, width) { p.body.push(row(l, C_MUTED)) }
-    keys.push(("ctrl+r", if s.action.is_tx() { "build plan" } else { "run" }))
-    keys.push(("esc", "back"))
-    p.keys = keys
-}
-
-// Home
-
-const MARK: [str; 6] = [
-    " █████╗ ███████╗██████╗  ██████╗ ", "██╔══██╗██╔════╝██╔══██╗██╔═══██╗", "███████║█████╗  ██████╔╝██║   ██║",
-    "██╔══██║██╔══╝  ██╔══██╗██║   ██║", "██║  ██║███████╗██║  ██║╚██████╔╝", "╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝ ╚═════╝ ",
-]
-const MARK_COLORS: [u32; 6] = [0x5b6b9c, 0x2f5ee6, 0x7fb2ff, 0xeef0f5, 0xef4a2f, 0xb8352a]
-
-priv fn centered(l: Line, width: u64) -> Line {
-    let w = l.width()
-    let out = Line { bg: l.bg }
-    if w < width { out.add(spaces((width - w) / 2), C_TEXT) }
-    for s in l.spans { out.spans.push(s.clone()) }
-    out
-}
-
-priv fn App.home_page(a: App, width: u64, height: u64) -> Page {
-    let p = Page { title: "", keys: [("↑↓", "move"), ("enter", "open"), ("c", "chain"), ("ctrl+k", "commands"), ("q", "quit")] }
-    let menu = std.num.min(width, 64)
-    let left = (width - menu) / 2
-    if height >= 24 && width >= 60 {
-        p.head.push(Line.new())
-        for i in 0..6 { p.head.push(centered(row(MARK[i], MARK_COLORS[i]), width)) }
-    } else {
         let l = Line.new()
-        l.add_bold("AERO", C_PRIMARY)
-        p.head.push(centered(l, width))
-    }
-    p.head.push(centered(row("Unofficial client for Aerodrome and Velodrome", C_MUTED), width))
-    if a.llama is .Some(x) {
-        let l = Line.new()
-        for f in [("TVL", x.tvl), ("24h volume", x.volume_24h), ("24h fees", x.fees_24h)] {
-            if f.1 is .Some(v) { l.add("${f.0} ", C_MUTED); l.add("${format_usd(v)}   ", C_TEXT) }
-        }
-        l.add("all of Aero, DefiLlama", C_BORDER_ACTIVE)
-        p.head.push(centered(l, width))
-    } else { p.head.push(Line.new()) }
-    p.head.push(Line.new())
-    let at = a.screens[a.top()].cursor
-    for i in 0..MENU.len {
-        let l = Line.new()
-        l.add("  ${fit(MENU[i].0, 16)}", C_TEXT)
-        l.add(fit(MENU[i].1, menu - 20), C_MUTED)
-        let shown = pick_row(l, i == at)
-        // The highlight covers the menu, not the whole row.
-        let out = Line.new()
-        out.add(spaces(left), C_TEXT)
-        for s in shown.spans { out.spans.push(s.clone()) }
-        p.body.push(out)
-        if i == at { p.follow = .Some(i) }
-    }
-    p
-}
-
-// Analytics
-
-const S_SUGAR: u32 = 0x4f8ef7
-const S_DUNE: u32 = 0x9d7cd8
-// DefiLlama merged Aerodrome and Velodrome into Aero, so its figures cover every chain.
-const S_LLAMA: u32 = 0x56b6c2
-
-priv fn waiting(busy: bool, error: str) -> Vec<Line> {
-    [if busy { row("Loading…", C_MUTED) } else if error.is_empty() { row("No data for this chain", C_MUTED) } else { row(error, C_WARNING) }]
-}
-
-priv fn week_label(ts: u64) -> str {
-    let date = iso_date(ts)
-    cut(date, 5, 10)
-}
-
-/// The first and last week under a chart.
-priv fn week_axis(weeks: [Week], width: u64) -> Line {
-    if weeks.is_empty() || width < 24 { return Line.new() }
-    row("       ${week_label(weeks[0].ts)}${spaces(width - 17)}${week_label(weeks[weeks.len - 1].ts)}", C_MUTED)
-}
-
-priv fn turns(x: f64) -> str { if x <= 0.0 { "—" } else { "${fixed(x, if x >= 10.0 { 0 } else { 2 })}x" } }
-
-priv fn ratio_color(x: f64) -> u32 { if x < 1.0 { C_SUCCESS } else if x < 1.5 { C_WARNING } else { C_ERROR } }
-
-priv fn volumes(weeks: [Week]) -> Vec<f64> { let out: Vec<f64> = []; for w in weeks { out.push(w.volume) }; out }
-
-/// Weekly volume from Dune, or from DefiLlama when Dune has none.
-priv fn App.volume_weeks(a: App) -> (Vec<Week>, str, u32) {
-    if a.dune is .Some(d) { if max_of(volumes(d.weeks)) > 0.0 { return (d.weeks.clone(), "Dune", S_DUNE) } }
-    if a.llama is .Some(l) { if max_of(volumes(l.weeks)) > 0.0 { return (l.weeks.clone(), "DefiLlama, all of Aero", S_LLAMA) } }
-    ([], "", C_MUTED)
-}
-
-priv fn money(x: Option<f64>) -> str { if x is .Some(v) { format_usd(v) } else { "—" } }
-
-/// Small boxes in a row, each with a figure, its name and where it comes from.
-priv fn figures(items: [(str, str, str, u32)], width: u64) -> Vec<Line> {
-    let each = (width - (items.len - 1)) / items.len
-    let inner = each - 4
-    let top = Line.new()
-    let name = Line.new()
-    let value = Line.new()
-    let source = Line.new()
-    let bottom = Line.new()
-    for i in 0..items.len {
-        let x: view (str, str, str, u32) = items[i]
-        let gap = if i == 0 { "" } else { " " }
-        top.add("$gap╭${repeat("─", inner + 2)}╮", C_BORDER)
-        name.add("$gap│ ", C_BORDER); name.add(fit(x.0, inner), C_MUTED); name.add(" │", C_BORDER)
-        value.add("$gap│ ", C_BORDER); value.add_bold(fit(x.1, inner), x.3); value.add(" │", C_BORDER)
-        source.add("$gap│ ", C_BORDER); source.add(fit(x.2, inner), C_BORDER_ACTIVE); source.add(" │", C_BORDER)
-        bottom.add("$gap╰${repeat("─", inner + 2)}╯", C_BORDER)
-    }
-    [top, name, value, source, bottom]
-}
-
-priv fn put(mut out: Vec<Line>, move more: Vec<Line>) { for l in more { out.push(l.clone()) } }
-
-/// Two panels side by side when there's room, else one under the other.
-priv fn put_pair(mut out: Vec<Line>, a: [Line], b: [Line], wide: bool, width: u64) {
-    if wide { put(mut out, beside(a, b, (width - 1) / 2, 1)) } else { for l in a { out.push(l.clone()) }; for l in b { out.push(l.clone()) } }
-}
-
-priv fn App.health_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
-    let out: Vec<Line> = []
-    let tvl: (Option<f64>, str) = if a.onchain is .Some(o) { (.Some(o.tvl), if a.chain == 8453 || a.chain == 10 { "legacy contracts" } else { "on-chain" }) } else if a.llama is .Some(l) { (l.tvl, "all of Aero") } else { (.None, "") }
-    let aero = 0.0
-    let base = 0.0
-    if a.dune is .Some(d) { for r in d.rivals { base += r.volume; if std.text.lower(r.name).contains("aerodrome") { aero += r.volume } } }
-    let volume: (Option<f64>, str) = if aero > 0.0 { (.Some(aero), "Dune") } else if a.llama is .Some(l) { (l.volume_24h, "all of Aero") } else { (.None, "") }
-    let fees: Option<f64> = if a.llama is .Some(l) { l.fees_24h } else { .None }
-    let er: Option<f64> = if a.onchain is .Some(o) { if o.revenue() > 1_000.0 { .Some(o.emissions / o.revenue()) } else { .None } } else { .None }
-    put(mut out, figures([
-        ("TVL", money(tvl.0), tvl.1, C_TEXT), ("Volume 24h", money(volume.0), volume.1, C_TEXT), ("Fees 24h", money(fees), if fees.is_some() { "all of Aero" } else { "" }, C_TEXT),
-        ("Share of Base", if aero > 0.0 { format_percent(aero / base) } else { "—" }, if aero > 0.0 { "Dune" } else { "" }, C_PRIMARY),
-        ("Emissions/income", if er is .Some(x) { fixed(x, 2) } else { "—" }, if er.is_some() { "on-chain" } else { "" }, if er is .Some(x) { ratio_color(x) } else { C_MUTED }),
-    ], width))
-    let source = a.volume_weeks()
-    let inner = w - 4
-    let chart: Vec<Line> = []
-    if source.0.is_empty() { chart = waiting(a.dune_busy || a.llama_busy, if a.llama_error.is_empty() { a.dune_error } else { a.llama_error }) }
-    else { chart = line_chart([Series { color: C_PRIMARY, values: volumes(source.0) }], inner, 7); chart.push(week_axis(source.0, inner)) }
-    let share: Vec<Line> = []
-    if a.dune is .Some(d) {
-        for i in 0..std.num.min(d.rivals.len(), 6) {
-            let own = std.text.lower(d.rivals[i].name).contains("aerodrome")
-            let l = Line.new()
-            l.add("${fit(d.rivals[i].name, 13)} ", if own { C_PRIMARY } else { C_TEXT })
-            l.spans.push(bar(d.rivals[i].volume, d.rivals[0].volume, std.num.max(inner, 38) - 26, if own { C_SUCCESS } else { C_MUTED }, i))
-            l.add(" ${format_usd(d.rivals[i].volume)}", C_MUTED)
-            share.push(l)
-        }
-    }
-    if share.is_empty() { share = waiting(a.dune_busy, a.dune_error) }
-    put_pair(mut out, panel("Weekly volume", source.1, source.2, chart, w), panel("Base volume, 24h", "Dune", S_DUNE, share, w), wide, width)
-    let mix: Vec<Line> = []
-    if a.onchain is .Some(o) {
-        let ring = donut([Slice { value: o.by_type[0], color: C_SUCCESS }, Slice { value: o.by_type[1], color: C_PRIMARY }, Slice { value: o.by_type[2], color: C_MUTED }], 9)
-        let legend: Vec<Line> = [Line.new()]
-        let names = [("Slipstream", C_SUCCESS), ("vAMM", C_PRIMARY), ("sAMM", C_MUTED)]
-        for i in 0..3 { let l = Line.new(); l.add("■ ", names[i].1); l.add("${fit(names[i].0, 11)} ${format_percent(o.by_type[i] / std.num.max(o.tvl, 1.0))}", C_TEXT); legend.push(l) }
-        legend.push(Line.new())
-        for i in 0..5 { if o.by_lane[i] > 0.0 { legend.push(row("${fit(LANES[i], 11)} ${format_percent(o.by_lane[i] / std.num.max(o.tvl, 1.0))}", C_MUTED)) } }
-        mix = beside(ring, legend, 18, 2)
-    } else { mix = waiting(a.onchain_busy, a.onchain_error) }
-    let second: Vec<Line> = []
-    let has_fees = if a.llama is .Some(l) { (for x in l.weeks { if x.fees > 0.0 { break true } } else { false }) } else { false }
-    if has_fees {
-        let cl: Vec<f64> = []
-        let basic: Vec<f64> = []
-        let weeks: Vec<Week> = if a.llama is .Some(l) { l.weeks.clone() } else { [] }
-        for x in weeks { cl.push(x.cl_fees); basic.push(x.basic_fees) }
-        second = line_chart([Series { color: C_WARNING, values: basic }, Series { color: C_SUCCESS, values: cl }], inner, 7)
-        second.push(week_axis(weeks, inner))
-        let l = Line.new()
-        l.add("■ Slipstream  ", C_SUCCESS)
-        l.add("■ vAMM and sAMM", C_WARNING)
-        second.push(l)
-        second = panel("Weekly fees", "DefiLlama, all of Aero", S_LLAMA, second, w)
-    } else {
-        if a.onchain is .Some(o) {
-            second.push(row("all ${turns(o.turnover[0])}   Slipstream ${turns(o.turnover[1])}   basic ${turns(o.turnover[2])}", C_TEXT))
-            let list: Vec<Score> = []
-            for x in o.pools { if sane_turnover(x.tvl, x.volume) { list.push(x.clone()) } }
-            list.sort_by { x, y => descending(x.turnover(), y.turnover()) }
-            for i in 0..std.num.min(list.len(), 6) {
-                let l = Line.new()
-                l.add("${fit(short_pool(list[i].symbol), 18)} ", C_TEXT)
-                l.spans.push(bar(list[i].turnover(), list[0].turnover(), std.num.max(inner, 40) - 28, if list[i].is_cl { C_SUCCESS } else { C_PRIMARY }, i))
-                l.add(" ${turns(list[i].turnover())}", C_MUTED)
-                second.push(l)
+        l.add(if on { "› " } else { "  " }, C_PRIMARY)
+        if on { help = x.help.clone() }
+        match x.ask {
+            .Flip => {
+                l.add(spaces(LABEL), C_TEXT)
+                l.spans.push(Span { text: " ⇅ ${x.label}", fg: if on { C_PRIMARY } else { C_MUTED }, bold: on, tap: "in:$i" })
+                p.body.push(l)
             }
-        } else { second = waiting(a.onchain_busy, a.onchain_error) }
-        second = panel("Weekly volume / TVL", "on-chain", S_SUGAR, second, w)
-    }
-    put_pair(mut out, panel("TVL mix", "on-chain", S_SUGAR, mix, w), second, wide, width)
-    if !source.0.is_empty() {
-        let cell = std.num.clamp((width - 4) / source.0.len(), 2, 5) - 1
-        let heat = heat_row(volumes(source.0), cell, C_PRIMARY)
-        put(mut out, panel("16 weeks of volume", source.1, source.2, [heat, row("oldest to newest, one block per week", C_MUTED)], width))
-    }
-    out
-}
-
-priv fn App.flywheel_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
-    let out: Vec<Line> = []
-    let .Some(o) = a.onchain else { return panel("Votes", "on-chain", S_SUGAR, waiting(a.onchain_busy, a.onchain_error), width) }
-    let rows = a.ranked()
-    let inner = w - 4
-    let cursor = std.num.min(a.screens[a.top()].cursor, if rows.is_empty() { 0 } else { rows.len() - 1 })
-    let vote: Vec<Line> = [row("${fit("POOL", 20)} ${fit("PER 10K", 9)} ${fit("FEES", 9)} INCENTIVES", C_MUTED)]
-    for i in 0..rows.len() {
-        let text = "${fit(short_pool(rows[i].symbol), 20)} ${fit(format_usd(rows[i].rpv()), 9)} ${fit(format_usd(rows[i].fees), 9)} ${format_usd(rows[i].incentives)}"
-        vote.push(if i == cursor { row("${fit(text, inner)}", C_PRIMARY) } else { row(text, C_TEXT) })
-    }
-    if rows.is_empty() { vote.push(row("No pool has 10,000 votes and income this epoch", C_MUTED)) }
-    let epoch: Vec<Line> = []
-    if o.revenue() > 1_000.0 || o.emissions > 1_000.0 {
-        epoch = waterfall([FlowStep { delta: o.fees, color: C_PRIMARY }, FlowStep { delta: o.incentives, color: C_ACCENT }, FlowStep { delta: 0.0 - o.emissions, color: C_ERROR }], inner)
-        let l = Line.new()
-        l.add("■ fees ${format_usd(o.fees)}  ", C_PRIMARY)
-        l.add("■ incentives ${format_usd(o.incentives)}  ", C_ACCENT)
-        l.add("■ emissions ${format_usd(o.emissions)}", C_ERROR)
-        epoch.push(l)
-        let net = o.revenue() - o.emissions
-        epoch.push(row("net ${if net < 0.0 { "-" } else { "+" }}${format_usd(if net < 0.0 { 0.0 - net } else { net })}", if net >= 0.0 { C_SUCCESS } else { C_WARNING }))
-        let names: Vec<str> = []
-        for x in o.most_voted { names.push(short_pool(x)) }
-        epoch.push(row("most votes: ${join(names, ", ")}", C_MUTED))
-    } else {
-        epoch.push(row("The latest epoch has no income.", C_MUTED))
-        for l in wrap(VOTING_MOVED, inner) { epoch.push(row(l, C_WARNING)) }
-    }
-    let doors: Vec<Line> = []
-    let lp = 10_000.0 * o.lp_apr / 100.0 / 52.0
-    let top = std.num.max(std.num.max(lp, o.vote_weekly), 1.0)
-    let earning = lp > 0.0 || o.vote_weekly > 0.0
-    let entries = [("LP ${short_pool(o.lp_pool)}", lp, C_MUTED), ("Vote ${short_pool(o.vote_pool)}", o.vote_weekly, C_SUCCESS)]
-    if !earning { doors.push(row("No income to compare this epoch", C_MUTED)) }
-    for i in 0..2 {
-        if !earning { break }
-        let l = Line.new()
-        l.add("${fit(entries[i].0, 20)} ", C_TEXT)
-        l.spans.push(bar(entries[i].1, top, std.num.max(inner, 44) - 34, entries[i].2, i))
-        l.add(" ${format_usd(entries[i].1)}/week", C_MUTED)
-        doors.push(l)
-    }
-    if earning { doors.push(row("Holding earns nothing. LP ${fixed(o.lp_apr, 1)}% a year, voting ${fixed(o.vote_weekly * 52.0 / 100.0, 1)}%.", C_MUTED)) }
-    let right: Vec<Line> = []
-    put(mut right, panel("This epoch", "on-chain", S_SUGAR, epoch, w))
-    put(mut right, panel("What $$10,000 earned", "on-chain", S_SUGAR, doors, w))
-    let voters: Vec<Line> = []
-    if a.dune is .Some(d) { for i in 0..std.num.min(d.voters.len(), 6) { voters.push(row("${fit(d.voters[i].name, 18)} ${fit(format_usd(d.voters[i].rpv), 9)} ${format_number_with(d.voters[i].votes, 0)} votes", C_TEXT)) } }
-    if !voters.is_empty() { put(mut right, panel("Best voters, income per 10k", "Dune #7907454", S_DUNE, voters, w)) }
-    put_pair(mut out, panel("Best pools to vote for", "on-chain", S_SUGAR, vote, w), right, wide, width)
-    out
-}
-
-priv fn App.trade_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
-    let out: Vec<Line> = []
-    let .Some(o) = a.onchain else { return panel("Pools", "on-chain", S_SUGAR, waiting(a.onchain_busy, a.onchain_error), width) }
-    let rows = a.ranked()
-    let s: view Screen = a.screens[a.top()]
-    let cursor = std.num.min(s.cursor, if rows.is_empty() { 0 } else { rows.len() - 1 })
-    let extra = s.lens == 1 || s.lens == 3 || s.lens == 4
-    let table: Vec<Line> = [row("${fit("POOL", 22)} ${fit("TYPE", 5)} ${fit("TVL", 9)} ${fit("FEES", 9)} ${fit("LANE", 11)}${if extra { std.text.upper(LENSES[s.lens]) } else { "" }}", C_MUTED)]
-    for i in 0..rows.len() {
-        let r: view Score = rows[i]
-        let last = if s.lens == 1 { format_usd(r.volume) } else if s.lens == 3 { turns(r.turnover()) } else if s.lens == 4 { format_usd(r.rpv()) } else { "" }
-        let text = "${fit(short_pool(r.symbol), 22)} ${fit(r.kind, 5)} ${fit(format_usd(r.tvl), 9)} ${fit(if r.fees > 0.0 { format_usd(r.fees) } else { "—" }, 9)} ${fit(LANES[r.lane], 11)}$last"
-        table.push(row(text, if i == cursor { C_PRIMARY } else { C_TEXT }))
-    }
-    if rows.is_empty() { table.push(row("No pools above $$100k TVL", C_MUTED)) }
-    put(mut out, panel("Pools by ${LENSES[s.lens]}", "on-chain", S_SUGAR, table, width))
-    let dots: Vec<Dot> = []
-    let list: Vec<Score> = []
-    for x in o.pools { if sane_turnover(x.tvl, x.volume) { list.push(x.clone()) } }
-    list.sort_by { x, y => descending(x.tvl, y.tvl) }
-    for i in 0..std.num.min(list.len(), 40) { dots.push(Dot { x: list[i].turnover(), y: list[i].tvl, color: if list[i].is_cl { C_SUCCESS } else { C_PRIMARY } }) }
-    let map: Vec<Line> = []
-    if dots.is_empty() { map.push(row("No pools with a readable turnover", C_MUTED)) } else {
-        map = scatter(dots, w - 4, 9)
-        let l = Line.new()
-        l.add("       higher turnover →   ", C_MUTED)
-        l.add("● Slipstream  ", C_SUCCESS)
-        l.add("● basic", C_PRIMARY)
-        map.push(l)
-    }
-    let source = a.volume_weeks()
-    let columns: Vec<Line> = if source.0.is_empty() { waiting(a.dune_busy || a.llama_busy, if a.llama_error.is_empty() { a.dune_error } else { a.llama_error }) } else { column_chart(volumes(source.0), w - 4, 9, C_PRIMARY) }
-    if !source.0.is_empty() { columns.push(week_axis(source.0, w - 4)) }
-    put_pair(mut out, panel("TVL against turnover", "on-chain", S_SUGAR, map, w), panel("Weekly volume", source.1, source.2, columns, w), wide, width)
-    out
-}
-
-priv fn App.token_tab(a: App, wide: bool, width: u64, w: u64) -> Vec<Line> {
-    let out: Vec<Line> = []
-    let locks: Vec<Line> = []
-    let ve: Option<VeStats> = if a.onchain is .Some(o) { o.ve.clone() } else { .None }
-    let revenue = if a.onchain is .Some(o) { o.revenue() } else { 0.0 }
-    if ve is .Some(v) {
-        let rate = if v.supply > 0.0 { v.locked / v.supply } else { 0.0 }
-        let ring = donut([Slice { value: v.locked, color: C_ACCENT }, Slice { value: std.num.max(v.supply - v.locked, 0.0), color: C_MUTED }], 9)
-        let side: Vec<Line> = [Line.new(), Line.new(), row("■ locked ${format_percent(rate)}", C_ACCENT), row("■ liquid ${format_percent(1.0 - rate)}", C_MUTED), Line.new(),
-            row("price ${if v.price > 0.0 { format_usd(v.price) } else { "—" }}", C_TEXT), row("${format_number(v.nfts)} veNFTs", C_MUTED)]
-        locks = beside(ring, side, 18, 2)
-        locks.push(row("${format_number(v.locked)} locked, ${format_number(v.votes)} votes", C_TEXT))
-        locks.push(row(if v.votes > 0.0 && revenue > 1_000.0 { "10,000 votes earn ${format_usd(revenue / v.votes * 520_000.0)} a year at this epoch's rate" } else { "No voter income this epoch" }, C_MUTED))
-    } else { locks = if a.onchain.is_some() { [row("No veNFT contracts on this chain", C_MUTED)] } else { waiting(a.onchain_busy, a.onchain_error) } }
-    let value: Vec<Line> = []
-    let mcap: Option<f64> = if a.llama is .Some(l) { if l.mcap.is_some() { l.mcap } else if ve is .Some(v) { if v.price > 0.0 && v.supply > 0.0 { .Some(v.supply * v.price) } else { .None } } else { .None } } else { .None }
-    if a.llama is .Some(l) {
-        value.push(row("market cap    ${money(mcap)}", C_TEXT))
-        value.push(row("fees 24h      ${money(l.fees_24h)}", C_TEXT))
-        value.push(row("fees 30 days  ${money(l.fees_30d)}", C_TEXT))
-        let pf = if mcap is .Some(m) { if l.fees_30d is .Some(f) { if f > 0.0 && m > 0.0 { "${fixed(m / (f * 12.0), 1)}x" } else { "—" } } else { "—" } } else { "—" }
-        value.push(row("price / fees  $pf  (30 days, times 12)", C_MUTED))
-    } else { value = waiting(a.llama_busy, a.llama_error) }
-    put_pair(mut out, panel("Supply and locks", "on-chain", S_SUGAR, locks, w), panel("Valuation", "DefiLlama, all of Aero", S_LLAMA, value, w), wide, width)
-    out
-}
-
-priv fn App.arena_tab(a: App, width: u64) -> Vec<Line> {
-    let body: Vec<Line> = []
-    if a.dune is .Some(d) {
-        let total = 0.0
-        for r in d.rivals { total += r.volume }
-        if !d.rivals.is_empty() { body.push(row("${fit("PROTOCOL", 18)} ${fit("VOLUME 24H", 12)} SHARE", C_MUTED)) }
-        for i in 0..d.rivals.len() {
-            let own = std.text.lower(d.rivals[i].name).contains("aerodrome")
-            let l = Line.new()
-            l.add("${fit(d.rivals[i].name, 18)} ${fit(format_usd(d.rivals[i].volume), 12)} ${fit(format_percent(d.rivals[i].volume / std.num.max(total, 1.0)), 7)} ", if own { C_PRIMARY } else { C_TEXT })
-            l.spans.push(bar(d.rivals[i].volume, d.rivals[0].volume, std.num.min(less(width, 46, 4), 40), if own { C_SUCCESS } else { C_MUTED }, i))
-            body.push(l)
+            .Token => {
+                l.add(fit(x.label, LABEL), if on { C_TEXT } else { C_MUTED })
+                let id = x.value.text.clone()
+                let name = " ${if id.is_empty() { "Choose a token" } else { a.symbol_of(id) }} ▾ "
+                l.spans.push(if on { Span { text: name, fg: C_PAGE, bold: true, bg: C_PRIMARY, tap: "in:$i" } } else { Span { text: name, fg: C_TEXT, bold: true, bg: C_ELEMENT, tap: "in:$i" } })
+                if x.name == "to" && s.action is .Swap {
+                    if s.quote is .Some(q) {
+                        l.add("  ", C_TEXT)
+                        l.add_bold(plain(q.amount_out), if stale { C_MUTED } else { C_TEXT })
+                        if q.usd_out > 0.0 { l.add("  ${dollars(q.usd_out)}", C_MUTED) }
+                    }
+                }
+                p.body.push(l)
+            }
+            .Amount | .Price => {
+                // A pool's amounts go by their tokens, which depend on what pays.
+                let name = if s.action is .Deposit && x.ask is .Amount && s.input("type").is_none() { a.symbol_of(a.token_of(s, x.name)) } else { x.label.clone() }
+                l.add(fit(name, LABEL), if on { C_TEXT } else { C_MUTED })
+                typing_box(x.value, on, if x.ask is .Amount { "0" } else { "" }, 24, "in:$i", mut l)
+                if x.ask is .Amount && !(x.name == "amount0" || x.name == "amount1") || s.input("type").is_some() && x.ask is .Amount { let id = a.token_of(s, x.name); if !id.is_empty() { l.add(" ${a.symbol_of(id)}", C_TEXT) } }
+                if !x.unit.is_empty() { l.add(" ${x.unit}", C_MUTED) }
+                let usd = a.amount_usd(s, x)
+                if usd > 0.0 { l.add("  ${dollars(usd)}", C_MUTED) }
+                p.body.push(l)
+                if x.ask is .Amount && a.wallet.is_some() { a.balance_line(s, x, i, mut p) }
+            }
+            .Choice => {
+                l.add(fit(x.label, LABEL), if on { C_TEXT } else { C_MUTED })
+                for c in 0..x.choices.len() {
+                    if x.is_custom() && c == x.at { typing_box(x.value, on, "", 8, "pick:$i:$c", mut l); l.add("${x.unit} ", C_TEXT) }
+                    else { l.add_chip(x.choices[c], c == x.at, on, "pick:$i:$c") }
+                }
+                p.body.push(l)
+                if x.name == "range" { if s.range_pool() is .Some(pool) { if s.ticks() is .Some(t) { p.body.push(below(range_text(pool, t), C_MUTED)) } else if pool.price <= 0.0 { p.body.push(a.spinner("Reading the pool's price")) } } }
+                if x.name == "share" { if s.position is .Some(q) {
+                    let part = js_number(s.text_of("share")) / 100.0
+                    if part > 0.0 && part <= 1.0 {
+                        // Only the unstaked part can be taken out, and for one position that's all or nothing.
+                        p.body.push(below("${plain(q.amount0 * part)} ${q.pool.t0} and ${plain(q.amount1 * part)} ${q.pool.t1}${if q.pool.is_cl() { ", plus fees earned" } else { "" }}", C_TEXT))
+                    }
+                } }
+                if x.name == "slippage" { if s.slippage() is .Some(v) { if v > 0.05 { p.body.push(below("High. Someone could make you pay up to ${percent_text(v)} more.", C_WARNING)) } } }
+            }
+            .Toggle => {
+                l.add(fit(x.label, LABEL), if on { C_TEXT } else { C_MUTED })
+                l.spans.push(Span { text: if x.on { "[x] Yes" } else { "[ ] No" }, fg: C_TEXT, tap: "in:$i" })
+                p.body.push(l)
+            }
+            .Go => {}
         }
+        // The balance line already says when there isn't enough.
+        let said = x.ask is .Amount && a.wallet.is_some() && a.shortfall(a.token_of(s, x.name), x.value.text).is_some()
+        if !x.error.is_empty() && !said { p.body.push(below(x.error, C_ERROR)) }
     }
-    if body.is_empty() { body = waiting(a.dune_busy, a.dune_error) }
-    panel("Exchanges on Base", "Dune", S_DUNE, body, width)
+    if !help.is_empty() { p.body.push(Line.new()); for l in wrap(help, width - 2) { p.body.push(row("  $l", C_MUTED)) } }
+    let x: view Input = s.inputs[rows[cursor]]
+    p.keys = match x.ask {
+        .Token => [("enter", "choose"), ("a-z", "search"), ("↑↓", "move")]
+        .Amount => if a.wallet.is_some() { [("↑↓", "move"), ("m", "max"), ("enter", "continue")] } else { [("↑↓", "move"), ("enter", "continue")] }
+        .Choice => [("←→", "change"), ("↑↓", "move")]
+        .Toggle => [("space", "change"), ("↑↓", "move")]
+        .Flip => [("enter", "switch"), ("↑↓", "move")]
+        _ => [("↑↓", "move"), ("enter", "continue")]
+    }
 }
 
-priv fn App.analytics_page(a: App, width: u64) -> Page {
-    let s: view Screen = a.screens[a.top()]
-    let p = Page { title: "Analytics", keys: [("←→", "tab"), ("↑↓", "move"), ("pgdn", "scroll"), ("ctrl+r", "refresh"), ("esc", "back")] }
-    let tabs = Line.new()
-    for i in 0..5 {
-        if i == s.tab { tabs.add_bold("[${i + 1} ${TABS[i]}] ", C_PRIMARY) } else { tabs.add(" ${i + 1} ${TABS[i]}  ", C_MUTED) }
+pub fn App.balance_line(a: App, s: Screen, x: Input, i: u64, mut p: Page) {
+    let id = a.token_of(s, x.name)
+    let .Some(h) = a.balance(id) else {
+        if a.holdings.busy { let l = Line.new(); l.add(spaces(LABEL + 2), C_TEXT); l.append(a.spinner("Checking your balance")); p.body.push(l) }
+        return
     }
-    p.head.push(tabs)
-    if s.tab == 2 { p.keys.push(("o", "sort: ${LENSES[s.lens]}")) }
-    if s.tab == 1 || s.tab == 2 { p.keys.push(("enter", "epochs")) }
-    let wide = width >= 106
-    let w = if wide { (width - 1) / 2 } else { width }
-    p.body = match s.tab {
-        0 => a.health_tab(wide, width, w)
-        1 => a.flywheel_tab(wide, width, w)
-        2 => a.trade_tab(wide, width, w)
-        3 => a.token_tab(wide, width, w)
-        _ => a.arena_tab(width)
-    }
-    let l = Line.new()
-    for x in [("on-chain", a.onchain.is_some(), a.onchain_busy, S_SUGAR), ("Dune", a.dune.is_some(), a.dune_busy, S_DUNE), ("DefiLlama", a.llama.is_some(), a.llama_busy, S_LLAMA)] {
-        l.add("${if x.2 { "◌" } else if x.1 { "●" } else { "○" }} ${x.0}   ", if x.1 { x.3 } else { C_MUTED })
-    }
+    let short = a.shortfall(id, x.value.text).is_some()
+    let l = below(if short { "Not enough. You have ${held_text(h.amount)} ${h.symbol} " } else { "You have ${held_text(h.amount)} ${h.symbol} " }, if short { C_ERROR } else { C_MUTED })
+    if h.amount > 0.0 { for part in [("25%", "25"), ("50%", "50"), ("Max", "100")] { l.add_tap("  ${part.0}", C_PRIMARY, "part:${part.1}:$i") } }
     p.body.push(l)
-    for e in [a.onchain_error.clone(), a.dune_error.clone(), a.llama_error.clone()] { if !e.is_empty() { for part in wrap(e, width) { p.body.push(row(part, C_WARNING)) } } }
-    p
+}
+
+/// What stands between the last answer and the button: the price, or what's in the way.
+pub fn App.before_button(a: App, s: Screen, stale: bool, width: u64, mut p: Page) {
+    p.body.push(Line.new())
+    if s.action is .Swap {
+        let color = if stale { C_MUTED } else { C_TEXT }
+        if s.quote is .Some(q) {
+            let l = fact_at("Rate", "1 ${q.from} = ${plain(q.price)} ${q.to}", color)
+            if stale { l.add("  ", C_TEXT); l.append(a.spinner("updating")) }
+            p.body.push(l)
+            let impact = impact_text(q.impact)
+            p.body.push(fact_at("Price impact", impact.0, if stale { C_MUTED } else { impact.1 }))
+            if s.slippage() is .Some(x) { p.body.push(fact_at("At least", "${plain(q.amount_out * (1.0 - x))} ${q.to}, or the swap fails", color)) }
+            p.body.push(fact_at("Route", fit(join(q.route, " → "), width - LABEL - 2).trim_end(), color))
+        } else if !s.quote_error.is_empty() { for l in wrap(s.quote_error, width - 2) { p.body.push(row("  $l", C_WARNING)) } }
+        else if s.quote_task > 0 || s.due_ms > 0 { let l = row("  ", C_TEXT); l.append(a.spinner("Finding the best price")); p.body.push(l) }
+        else if s.text_of("from") == s.text_of("to") { p.body.push(row("  Choose two different tokens.", C_WARNING)) }
+        else { p.body.push(row("  Enter an amount to see the price.", C_MUTED)) }
+        p.body.push(Line.new())
+    }
+    if s.action is .StockBuy | .StockSell {
+        if a.stock_row(s.name) is .Some(r) { if r.price is .Some(price) {
+            let n = js_number(s.text_of("amount"))
+            p.body.push(fact_at("Price", "${dollars(price)} for one ${s.name}", C_TEXT))
+            if n.is_finite() && n > 0.0 && price > 0.0 { p.body.push(fact_at("You receive", if s.action is .StockBuy { "about ${plain(n / price)} ${s.name}" } else { "about ${dollars(n * price)} in USDC" }, C_TEXT)) }
+            p.body.push(Line.new())
+        } }
+    }
+    if s.only_side() is .Some(side) { if s.pool is .Some(x) {
+        for l in wrap("The price is outside this range, so it takes only ${if side == 0 { x.t0 } else { x.t1 }} and earns nothing until the price moves in.", width - 2) { p.body.push(row("  $l", C_WARNING)) }
+        p.body.push(Line.new())
+    } }
+    if !s.error.is_empty() { for l in wrap(s.error, width - 2) { p.body.push(row("  $l", C_ERROR)) }; p.body.push(Line.new()) }
+}
+
+priv fn fact_at(label: str, value: str, color: u32) -> Line {
+    let l = Line.new()
+    l.add("  ${fit(label, LABEL)}", C_MUTED)
+    l.add(value, color)
+    l
 }
 
 // The frame
 
-priv fn App.status_lines(a: App, keys: [(str, str)], width: u64) -> Vec<Line> {
-    let left = Line.new()
-    for k in keys { left.add_bold(k.0, C_TEXT); left.add(" ${k.1}  ", C_MUTED) }
+/// The tabs, with the network and the wallet at the end.
+pub fn App.tab_bar(a: App, width: u64) -> (Line, Line) {
     let right = Line.new()
-    right.add("◆ ${chain_title(a.chain)}  ", C_SECONDARY)
-    if a.wallet is .Some(w) {
-        right.add("● ", C_SUCCESS)
-        right.add(short_address(w.address()), C_TEXT)
-    } else { right.add("○ no wallet", C_MUTED) }
-    let used = left.width() + right.width()
-    if used + 2 <= width {
-        left.add(spaces(width - used), C_TEXT)
-        for s in right.spans { left.spans.push(s.clone()) }
-        return [left]
+    right.add_tap(" ${chain_title(a.chain)} ", C_SECONDARY, "chain")
+    right.add(" ", C_TEXT)
+    if a.wallet is .Some(w) { right.add_tap("● ", C_SUCCESS, "wallet"); right.add_tap(short_address(w.address()), C_TEXT, "wallet") } else { right.add_tap(if width >= 90 { "No wallet" } else { "○" }, C_MUTED, "wallet") }
+    let left = Line.new()
+    let rule = Line.new()
+    let numbers = width >= 100
+    let full: u64 = 0
+    for i in 0..TABS.len { full += TABS[i].len() + (if numbers { 4 } else { 2 }) }
+    if full + right.width() + 1 > width {
+        // No room for all of them: the open one, with arrows to the others.
+        left.add_tap("‹ ", C_MUTED, "tab:${turned(a.tab, TABS.len, false)}")
+        left.spans.push(Span { text: " ${TABS[a.tab]} ", fg: if a.bar { C_PAGE } else { C_PRIMARY }, bold: true, bg: if a.bar { C_PRIMARY } else { NO_BG } })
+        left.add_tap(" ›", C_MUTED, "tab:${turned(a.tab, TABS.len, true)}")
+        rule.add(repeat("─", width), C_BORDER)
+    } else {
+        for i in 0..TABS.len {
+            let name = if numbers { " ${i + 1} ${TABS[i]} " } else { " ${TABS[i]} " }
+            let on = i == a.tab
+            left.spans.push(Span { text: name.clone(), fg: if on && a.bar { C_PAGE } else if on { C_PRIMARY } else { C_MUTED }, bold: on, bg: if on && a.bar { C_PRIMARY } else { NO_BG }, tap: "tab:$i" })
+            rule.add(repeat(if on { "━" } else { "─" }, name.len()), if on { C_PRIMARY } else { C_BORDER })
+        }
+        rule.add(repeat("─", width - rule.width()), C_BORDER)
     }
-    [left, right]
+    if left.width() + right.width() + 1 <= width { left.to(width - right.width()); left.append(right) }
+    (left, rule)
+}
+
+pub fn App.footer(a: App, keys: [(str, str)], width: u64) -> Line {
+    let l = Line.new()
+    let end = Line.new()
+    end.add_tap("?", C_TEXT, "key:?")
+    end.add_tap(" help", C_MUTED, "key:?")
+    for k in keys {
+        let more = text_cols(k.0) + text_cols(k.1) + 4
+        if l.width() + more + end.width() > width { break }
+        let tap = if k.0 == "enter" || k.0 == "esc" || k.0.len() == 1 { "key:${k.0}" } else { "" }
+        l.spans.push(Span { text: k.0.clone(), fg: C_TEXT, bold: true, tap: tap.clone() })
+        l.add_tap(" ${k.1}   ", C_MUTED, tap)
+    }
+    if l.width() + end.width() <= width { l.to(width - end.width()); l.append(end) }
+    l
+}
+
+/// Draws one row and remembers where its clickable parts are.
+pub fn App.show(mut a: App, mut g: terminal.Grid, x: u64, y: u64, width: u64, l: Line, under: u32) {
+    paint(mut g, x, y, width, l, under)
+    note_targets(l, x, y, width, mut a.targets)
 }
 
 /// Draws the whole screen. Scroll positions past the end are pulled back.
 pub fn App.draw(mut a: App, mut g: terminal.Grid) {
     fill(mut g, 0, 0, g.cols, g.rows, C_PAGE)
     terminal.hide_cursor(mut g)
+    a.targets.clear()
+    a.animated = false
+    a.airy = g.rows >= 30
     if g.cols < 40 || g.rows < 12 { paint(mut g, 0, 0, g.cols, row("Make the window larger", C_WARNING), C_PAGE); return }
     let width = g.cols - 4
     let at = a.top()
-    let home = a.screens[at].route is .Home
+    let bar = a.tab_bar(width)
+    a.show(mut g, 2, 0, width, bar.0, C_PAGE)
+    paint(mut g, 2, 1, width, bar.1, C_PAGE)
+    let roomy = g.rows >= 20
+    let y: u64 = if roomy { 3 } else { 2 }
+    // Forms read badly when they stretch, so a wide window centres them.
+    let form = a.screens[at].route is .Form | .Pool | .Position
+    let inner = if form { std.num.min(width, 96) } else { width }
     let p = match a.screens[at].route {
-        .Home => a.home_page(width, g.rows - 4)
-        .Pools => a.pools_page(width)
-        .Positions => a.positions_page(width)
-        .Epochs => a.epochs_page(width)
-        .Stocks => a.stocks_page(width)
-        .Indices => a.indices_page(width)
-        .Editor => a.editor_page(width)
-        .Analytics => a.analytics_page(width)
-        .Wallet => a.wallet_page(width)
-        .Form => a.form_page(width)
+        .Form => a.form_page(inner)
+        .Pools => a.pools_page(inner)
+        .Pool => a.pool_page(inner)
+        .Positions => a.positions_page(inner)
+        .Position => a.position_page(inner)
+        .Stocks => a.stocks_page(inner)
+        .Indices => a.indices_page(inner)
+        .Editor => a.editor_page(inner)
+        .Votes => a.votes_page(inner)
+        .History => a.history_page(inner)
+        .Analytics => a.analytics_page(inner)
+        .Wallet => a.wallet_page(inner)
     }
-    let y: u64 = 0
-    if !home {
+    let left = 2 + (width - inner) / 2
+    if a.depth() > 1 || (a.screens[at].route is .Form && !(a.screens[at].stage is .Edit) && !p.title.is_empty()) {
         let title = Line.new()
+        if !(a.screens[at].stage is .Sending) { title.add_tap("‹ esc  ", C_MUTED, "back") }
         title.add_bold(p.title, C_PRIMARY)
-        paint(mut g, 2, 0, width, title, C_PAGE)
-        paint(mut g, g.cols - 6, 0, 4, row("aero", C_BORDER_ACTIVE), C_PAGE)
-        y = 2
+        a.show(mut g, left, y, inner, title, C_PAGE)
+        y += if roomy { 2 } else { 1 }
     }
-    let status = a.status_lines(p.keys, width)
-    let bottom = g.rows - status.len() - 1
-    paint_all(mut g, 2, y, width, bottom - std.num.min(y, bottom), p.head, 0, C_PAGE)
-    y += p.head.len()
-    if y < bottom {
-        let room = bottom - y
+    let bottom = g.rows - 1
+    if roomy { bottom -= 1 }
+    if a.bar { p.keys = [("←→", "switch tab"), ("↓", "go in"), ("c", "network"), ("q", "quit")] }
+    a.show(mut g, 2, g.rows - 1, width, a.footer(p.keys, width), C_PAGE)
+    for l in p.head { if y < bottom { a.show(mut g, left, y, inner, l, C_PAGE); y += 1 } }
+    let foot = std.num.min(p.foot.len(), bottom - std.num.min(y, bottom))
+    let end = bottom - foot
+    // Buttons follow the text. They only stick to the bottom when the text is longer than the window.
+    let after = std.num.min(end, y + p.body.len())
+    if y < end {
+        let room = end - y
         let past = if p.body.len() > room { p.body.len() - room } else { 0 }
         let scroll = std.num.min(a.screens[at].scroll, past)
         a.screens[at].scroll = scroll
@@ -865,30 +897,72 @@ pub fn App.draw(mut a: App, mut g: terminal.Grid) {
             if line < scroll + 2 { scroll = line - 2 } else if line >= scroll + room { scroll = std.num.min(line + 1 - room, past) }
             a.screens[at].scroll = scroll
         }
-        paint_all(mut g, 2, y, width, room, p.body, scroll, C_PAGE)
+        let wide = if p.aside.is_empty() { inner } else { p.aside_at - 4 }
+        for i in 0..room { if scroll + i < p.body.len() { a.show(mut g, left, y + i, wide, p.body[scroll + i], C_PAGE) } }
+        if !p.aside.is_empty() { paint_all(mut g, left + p.aside_at, y, inner - p.aside_at, room, p.aside, 0, C_PAGE) }
         if past > 0 {
             let size = std.num.max(room * room / p.body.len(), 1)
             let from = (room - size) * scroll / past
             for i in 0..size { paint(mut g, g.cols - 1, y + from + i, 1, row("▐", C_BORDER_ACTIVE), C_PAGE) }
         }
     }
-    for i in 0..status.len() { paint(mut g, 2, bottom + 1 + i, width, status[i], C_PAGE) }
-    if !a.dialogs.is_empty() { a.draw_dialog(mut g) }
+    for i in 0..foot { a.show(mut g, left, after + i, inner, p.foot[p.foot.len() - foot + i], C_PAGE) }
+    a.animated = moves(p.head) || moves(p.body)
+    if a.help { a.targets.clear(); a.draw_help(mut g) }
+    else if !a.dialogs.is_empty() { a.targets.clear(); a.draw_dialog(mut g) }
     a.draw_toasts(mut g)
 }
 
-priv fn App.draw_dialog(a: App, mut g: terminal.Grid) {
-    let d: view Dialog = a.dialogs[a.dialogs.len() - 1]
+/// Whether any row has a spinner.
+priv fn moves(lines: [Line]) -> bool {
+    if lines.len > 300 { return false }
+    for l in lines { for s in l.spans { if s.text.len() == 3 && s.fg == C_PRIMARY { for f in SPINNER { if f == s.text { return true } } } } }
+    false
+}
+
+pub fn App.draw_help(a: App, mut g: terminal.Grid) {
+    let s: view Screen = a.screens[a.top()]
+    let here: Vec<(str, str)> = match s.route {
+        .Form => if s.stage is .Plan { [("←→  enter", "choose a button, press it"), ("d", "show every transaction"), ("j", "the plan as JSON"), ("↑↓", "scroll")] }
+            else { [("↑↓  tab", "move between fields"), ("a-z", "on a token, search for another"), ("m", "on an amount, use your whole balance"), ("←→", "change a choice"), ("enter", "go on")] }
+        .Pools => [("/", "search by token or address"), ("t", "concentrated, volatile or stable"), ("s", "sort by TVL, rewards, fee or name"), ("n", "create a pool"), ("enter", "open the pool"), ("r", "refresh")]
+        .Positions => [("enter", "withdraw, stake or claim"), ("/", "search"), ("r", "refresh")]
+        .Stocks => [("b  s", "buy or sell"), ("h", "only what you hold"), ("i", "baskets of stocks"), ("/", "search"), ("r", "refresh prices")]
+        .Indices => [("n", "new index"), ("enter", "edit"), ("r", "trade towards the weights"), ("d", "delete")]
+        .Editor => [("space", "add or remove a stock"), ("←→  0-9", "change its weight"), ("f", "give it what is left"), ("e", "split evenly"), ("s", "save"), ("r", "save and trade")]
+        .Votes => [("enter", "a pool's past epochs"), ("l", "lock tokens for votes"), ("/", "search"), ("r", "refresh")]
+        .Analytics => [("←→", "switch charts"), ("↑↓", "choose a pool or scroll"), ("s", "sort pools"), ("enter", "a pool's past epochs"), ("r", "refresh")]
+        .Wallet => [("enter", "select"), ("y", "copy your address"), ("r", "refresh balances")]
+        _ => [("enter", "select"), ("y", "copy the address")]
+    }
+    let everywhere = [("1-7", "switch tabs, when you aren't typing"), ("esc", "back, then up to the tabs"), ("c", "switch network"), ("ctrl+k", "go to anything"), ("q", "quit"), ("mouse", "click anything, scroll with the wheel"), ("shift+drag", "select text to copy")]
+    let lines: Vec<Line> = []
+    for x in here { let l = Line.new(); l.add_bold(fit(x.0, 13), C_TEXT); l.add(x.1, C_MUTED); lines.push(l) }
+    lines.push(Line.new())
+    for x in everywhere { let l = Line.new(); l.add_bold(fit(x.0, 13), C_TEXT); l.add(x.1, C_MUTED); lines.push(l) }
+    let width = std.num.min(60, g.cols - 4)
+    let height = std.num.min(lines.len() + 2, g.rows - 1)
+    let x = (g.cols - width) / 2
+    let y = (g.rows - height) / 2
+    fill(mut g, x, y, width, height, C_PANEL)
+    paint_all(mut g, x + 3, y + 1, width - 6, height - 2, lines, 0, C_PANEL)
+}
+
+pub fn App.draw_dialog(mut a: App, mut g: terminal.Grid) {
+    let d = a.dialogs[a.dialogs.len() - 1].clone()
     let width = std.num.min(if d.kind is .Select { 76 } else { 64 }, g.cols - 4)
     let inner = width - 4
     let body: Vec<Line> = []
     match d.kind {
         .Select => {
+            // A short menu needs no search line.
             let l = Line.new()
+            if d.items.len() > 6 || !d.field.text.is_empty() || d.purpose is .PickToken(_) {
             l.add("› ", C_PRIMARY)
-            if d.field.text.is_empty() { l.add("Type to filter", C_MUTED) } else { show_field(d.field, mut l) }
+            if d.field.text.is_empty() { l.add(if d.purpose is .PickToken(_) { "Type a symbol or paste an address" } else { "Type to filter" }, C_MUTED) } else { show_field(d.field, mut l) }
             body.push(l)
             body.push(Line.new())
+            }
             let room = std.num.min(12, g.rows - 10)
             let from = if d.cursor < room { 0 } else { d.cursor + 1 - room }
             let name: u64 = 0
@@ -900,10 +974,11 @@ priv fn App.draw_dialog(a: App, mut g: terminal.Grid) {
                 r.add("${fit(x.label, name)}  ", C_TEXT)
                 r.add(fit(x.detail, inner - name - 2 - (if hint > 0 { hint + 1 } else { 0 })), C_MUTED)
                 if hint > 0 { r.add(" ${x.hint}", C_SECONDARY) }
-                body.push(pick_row(r, i == d.cursor))
+                body.push(pick_row(r, i == d.cursor).tapping("item:$i"))
             }
-            if d.shown.is_empty() { body.push(row("Nothing matches", C_MUTED)) }
-            else if d.shown.len() > room { body.push(row("${d.cursor + 1} of ${d.shown.len()}", C_BORDER_ACTIVE)) }
+            if d.purpose is .PickToken(_) && a.tokens.is_empty() { body.push(if a.tokens_error.is_empty() { a.spinner("Loading tokens") } else { row(a.tokens_error, C_WARNING) }); a.animated = true }
+            else if d.shown.is_empty() { body.push(row(if d.purpose is .PickToken(_) { "No listed token matches. Paste an address to use another one." } else { "Nothing matches" }, C_MUTED)) }
+            else if d.shown.len() > room { body.push(row("${d.shown.len()} in all, scroll for more", C_MUTED)) }
         }
         .Prompt => {
             if !d.message.is_empty() { for l in wrap(d.message, inner) { body.push(row(l, C_MUTED)) } }
@@ -918,17 +993,17 @@ priv fn App.draw_dialog(a: App, mut g: terminal.Grid) {
             }
             body.push(l)
             body.push(Line.new())
-            body.push(row("enter accept   esc cancel", C_BORDER_ACTIVE))
+            body.push(row("enter continue   esc cancel", C_MUTED).tapping("ok"))
         }
         .Confirm => {
             for l in wrap(d.message, inner) { body.push(row(l, C_TEXT)) }
             body.push(Line.new())
             let l = Line.new()
-            l.add_bold(if d.yes { "  Cancel  " } else { "[ Cancel ]" }, if d.yes { C_MUTED } else { C_TEXT })
-            l.add("  ", C_TEXT)
-            l.add_bold(if d.yes { "[ ${d.yes_label} ]" } else { "  ${d.yes_label}  " }, if d.danger { C_ERROR } else if d.yes { C_PRIMARY } else { C_MUTED })
+            l.add_button(d.yes_label, d.yes, "yes")
+            l.add_button("Cancel", !d.yes, "no")
             body.push(l)
-            body.push(row("←→ choose   enter accept   esc cancel", C_BORDER_ACTIVE))
+            body.push(Line.new())
+            body.push(row("←→ choose   enter accept   esc cancel", C_MUTED))
         }
         .Words => {
             for l in wrap("These words are shown once. Whoever has them controls the wallet.", inner) { body.push(row(l, C_WARNING)) }
@@ -945,22 +1020,24 @@ priv fn App.draw_dialog(a: App, mut g: terminal.Grid) {
                 body.push(l)
             }
             body.push(Line.new())
-            body.push(row("enter I wrote them down   esc cancel", C_BORDER_ACTIVE))
+            body.push(row("enter I wrote them down   esc cancel", C_MUTED).tapping("ok"))
         }
     }
     let x = (g.cols - width) / 2
     let height = body.len() + 4
     let y = std.num.min(std.num.max(1, g.rows / 5), if g.rows > height { g.rows - height } else { 0 })
+    a.targets.push(Target { x: 0, y: 0, w: g.cols, h: g.rows, tap: "outside" })
+    a.targets.push(Target { x, y, w: width, h: height, tap: "inside" })
     fill(mut g, x, y, width, height, C_PANEL)
     let title = Line.new()
     title.add_bold(fit(d.title, inner), if d.danger { C_ERROR } else { C_PRIMARY })
     paint(mut g, x + 2, y + 1, inner, title, C_PANEL)
-    paint_all(mut g, x + 2, y + 3, inner, body.len(), body, 0, C_PANEL)
+    for i in 0..body.len() { if y + 3 + i < g.rows { a.show(mut g, x + 2, y + 3 + i, inner, body[i], C_PANEL) } }
 }
 
-priv fn App.draw_toasts(a: App, mut g: terminal.Grid) {
+pub fn App.draw_toasts(a: App, mut g: terminal.Grid) {
     // They stack upward from the status bar, where they hide the least.
-    let y = g.rows - 3
+    let y = g.rows - 2
     let width = std.num.min(56, g.cols - 6)
     for t in a.toasts {
         let color = match t.tone { .Info => C_SECONDARY, .Success => C_SUCCESS, .Warning => C_WARNING, .Error => C_ERROR }

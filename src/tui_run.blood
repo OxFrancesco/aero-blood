@@ -5,6 +5,12 @@ namespace aero
 /// The TUI's name for a terminal event, or `None` for one it has no use for.
 priv fn press_of(ev: terminal.Event, input: [u8]) -> Option<Press> {
     match ev {
+        .Mouse { kind, button, col, row, .. } => {
+            if kind == terminal.MOUSE_PRESS && button == 0 { return .Some(.Click(col.to_u64(), row.to_u64())) }
+            if kind == terminal.MOUSE_SCROLL_UP { return .Some(.Wheel(false)) }
+            if kind == terminal.MOUSE_SCROLL_DOWN { return .Some(.Wheel(true)) }
+            .None
+        }
         .Paste { span } => .Some(.Paste(std.text.from_utf8_lossy(input[span.off..(span.off + span.len)])))
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return .None }
@@ -39,6 +45,11 @@ priv fn press_of(ev: terminal.Event, input: [u8]) -> Option<Press> {
     }
 }
 
+/// Which terminal multiplexer the clipboard has to pass through.
+priv fn clipboard_path() -> terminal.Mux needs { std.sys.Env } {
+    if std.sys.Env.var("TMUX").is_some() { .Tmux } else if (std.sys.Env.var("TERM") ?? "").starts_with("screen") { .Screen } else { .None }
+}
+
 /// Draws, reads keys and passes work along until the person quits. Returns whether a worker is
 /// still in the middle of something.
 priv fn pump(mut h: terminal.Host, mut a: App, one: std.sync.Channel<Task>, two: std.sync.Channel<Task>, three: std.sync.Channel<Task>, answers: std.sync.Channel<Message>, meter: std.sync.Shared<std.sync.Mutex<Meter>>) -> bool
@@ -52,6 +63,7 @@ priv fn pump(mut h: terminal.Host, mut a: App, one: std.sync.Channel<Task>, two:
     let rx = std.bytes.Bytes.new()
     let dirty = true
     let wallet_at: u64 = 0
+    let drawn_ms: u64 = 0
     a.now = now_ms()
     let _ = a.refresh_wallet()
     a.warm()
@@ -72,17 +84,21 @@ priv fn pump(mut h: terminal.Host, mut a: App, one: std.sync.Channel<Task>, two:
         a.reads = reads
         if !log.is_empty() { a.log_lines(log); dirty = true }
         if a.expire() { dirty = true }
+        if a.tick() { dirty = true; continue }
         // Another `aero` may have connected or removed a wallet.
         if a.now >= wallet_at + 2000 { wallet_at = a.now; if a.refresh_wallet() { dirty = true } }
-        if dirty || working || a.counting_down() {
+        // Only a spinner or a countdown needs new frames by itself.
+        if dirty || (a.animated && a.now >= drawn_ms + 80) || (a.counting_down() && a.now >= drawn_ms + 1000) {
+            drawn_ms = a.now
             a.draw(mut g)
             out.clear()
             let _ = terminal.diff(mut g, mut enc, mut out)
             if out.len() > 0 { if !h.write(out) { break } }
             dirty = false
         }
+        if !a.copied.is_empty() { let _ = h.write(terminal.clip_seq_for(a.copied, clipboard_path())); a.copied = "" }
         terminal.compact_input(mut keys, mut rx)
-        let tick = std.perf.now_ns() + (if working { 80_000_000 } else { 500_000_000 })
+        let tick = std.perf.now_ns() + (if working || a.animated { 80 } else { a.waiting_ms() }) * 1_000_000
         let buffer: [u8; 1024] = [0; 1024]
         h.sync_input_deadline(keys.deadline)
         let got = h.read(keys.wait_deadline(tick), mut buffer)
@@ -112,13 +128,13 @@ pub fn App.log_lines(mut a: App, lines: [str]) {
 }
 
 /// Whether the screen shows a time that changes by itself.
-pub fn App.counting_down(a: App) -> bool { a.screens[a.top()].stage is .Plan }
+pub fn App.counting_down(a: App) -> bool { a.screens[a.top()].route is .Form && a.screens[a.top()].stage is .Plan }
 
 /// Runs the full-screen interface.
 pub fn run_tui() -> u8
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, Rpc, http.Client, Curve, WalletIo } fails { Error }
 {
-    let h = terminal.Host.open_options(terminal.HostOptions { mouse: false })
+    let h = terminal.Host.open_options(terminal.HostOptions {})
     if !h.is_tty() {
         let _ = terminal.Host.close(move h)
         fail bad("aero tui needs a terminal")

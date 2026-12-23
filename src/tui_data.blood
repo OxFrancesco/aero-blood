@@ -1,9 +1,7 @@
 namespace aero
 
-// What the screens show, read from the same JSON the CLI prints.
+// Votes, stocks, saved answers and analytics.
 
-pub struct PoolRow { pub lp: str, pub symbol: str, pub kind: str, pub is_cl: bool, pub tvl: f64, pub gauge: bool }
-pub struct PositionRow { pub lp: str, pub id: str, pub symbol: str, pub is_cl: bool, pub amount0: f64, pub amount1: f64, pub staked: bool, pub earned: f64 }
 pub struct EpochRow { pub lp: str, pub symbol: str, pub is_cl: bool, pub votes: f64, pub emissions: f64, pub fees: f64, pub incentives: f64 }
 pub struct StockRow { pub symbol: str, pub price: Option<f64>, pub balance: Option<f64>, pub error: str }
 
@@ -14,36 +12,6 @@ priv fn scaled(text: str, decimals: u64) -> f64 {
     let x = parse_f64(text)
     for _ in 0..decimals { x = x / 10.0 }
     if x.is_finite() { x } else { 0.0 }
-}
-
-pub fn pool_rows(json: str) -> Vec<PoolRow> fails { std.json.Bad } {
-    let out: Vec<PoolRow> = []
-    let list = std.json.Cursor.new(std.bytes.of_str(json))
-    while list.next_elem()? is .Some(x) {
-        out.push(PoolRow {
-            lp: x.str_or("lp", "")?, symbol: x.str_or("symbol", "?")?, kind: x.str_or("type_label", "?")?,
-            is_cl: x.bool_or("is_cl", false)?, tvl: x.f64_or("tvl", 0.0)?, gauge: x.bool_or("gauge_alive", false)?,
-        })
-    }
-    out.sort_by { a, b => descending(a.tvl, b.tvl) }
-    out
-}
-
-pub fn position_rows(json: str) -> Vec<PositionRow> fails { std.json.Bad } {
-    let out: Vec<PositionRow> = []
-    let list = std.json.Cursor.new(std.bytes.of_str(json))
-    while list.next_elem()? is .Some(x) {
-        let pool = x.field("pool")?
-        let d0 = pool.field("token0")?.u64_or("decimals", 18)?
-        let d1 = pool.field("token1")?.u64_or("decimals", 18)?
-        out.push(PositionRow {
-            lp: pool.str_or("lp", "")?, id: x.str_or("id", "0")?, symbol: pool.str_or("symbol", "?")?, is_cl: pool.bool_or("is_cl", false)?,
-            amount0: scaled(x.str_or("amount_token0", "0")?, d0) + scaled(x.str_or("staked_token0", "0")?, d0),
-            amount1: scaled(x.str_or("amount_token1", "0")?, d1) + scaled(x.str_or("staked_token1", "0")?, d1),
-            staked: x.str_or("staked", "0")? != "0", earned: scaled(x.str_or("emissions_earned", "0")?, 18),
-        })
-    }
-    out
 }
 
 pub fn epoch_rows(json: str) -> Vec<EpochRow> fails { std.json.Bad } {
@@ -73,80 +41,6 @@ pub fn stock_rows(json: str) -> Vec<StockRow> fails { std.json.Bad } {
         out.push(StockRow { symbol: x.str_or("symbol", "")?, price, balance, error: x.opt_str("error")? ?? "" })
     }
     out
-}
-
-// Readable results
-
-/// A price or amount in full: thousands stay digits, since "1.56K" is no price to trade on.
-pub fn precise(x: f64) -> str { if x >= 1000.0 { fixed(x, 2) } else if x >= 1.0 { fixed(x, 4) } else { format_number(x) } }
-
-priv fn quote_lines(json: str) -> Vec<str> fails { std.json.Bad } {
-    let q = std.json.Cursor.new(std.bytes.of_str(json))
-    let from = q.field("from_token")?.str_or("symbol", "?")?
-    let to = q.field("to_token")?.str_or("symbol", "?")?
-    let amount_in = q.f64_or("amount_in_decimal", 0.0)?
-    let amount_out = q.f64_or("amount_out_decimal", 0.0)?
-    let out: Vec<str> = []
-    out.push("${precise(amount_in)} $from → ${precise(amount_out)} $to")
-    out.push("price      1 $from = ${precise(q.opt_f64("price")? ?? 0.0)} $to")
-    if q.opt_f64("price_impact_pct")? is .Some(x) { out.push("impact     ${fixed(x, 3)}%") }
-    if q.opt_f64("from_price_usd")? is .Some(a) {
-        if q.opt_f64("to_price_usd")? is .Some(b) { out.push("value      ${format_usd(amount_in * a)} in → ${format_usd(amount_out * b)} out") }
-    }
-    if q.opt_f64("min_amount_out_decimal")? is .Some(x) { out.push("min out    ${precise(x)} $to (slippage ${js_num(q.f64_or("slippage", 0.0)?)})") }
-    let hops: Vec<str> = [from.clone()]
-    if q.get_field("route")? is .Some(route) {
-        while route.next_elem()? is .Some(hop) { hops.push("${hop.str_or("symbol", "?")?} (${hop.str_or("type_label", "pool")?})") }
-    }
-    out.push("route      ${if hops.len() == 1 { "direct" } else { join(hops, " → ") }}")
-    out
-}
-
-priv fn result_rows(action: Action, json: str) -> Option<Vec<str>> fails { std.json.Bad } {
-    let out: Vec<str> = []
-    match action {
-        .Quote => return .Some(quote_lines(json)?)
-        .Positions => {
-            out.push("${fit("POOL", 28)} ${fit("ID", 7)} ${fit("AMOUNT0", 10)} ${fit("AMOUNT1", 10)} ${fit("STATE", 8)} EARNED")
-            for p in position_rows(json)? {
-                out.push("${fit(p.symbol, 28)} ${fit(p.id, 7)} ${fit(format_number(p.amount0), 10)} ${fit(format_number(p.amount1), 10)} ${fit(if p.staked { "staked" } else { "unstaked" }, 8)} ${if p.earned > 0.0 { format_number(p.earned) } else { "-" }}")
-            }
-            if out.len() == 1 { return .Some(["No positions on this chain."]) }
-        }
-        .Pools => {
-            let rows = pool_rows(json)?
-            if rows.is_empty() { return .Some(["No pools matched."]) }
-            if rows[0].symbol == "?" {
-                out.push("${fit("POOL ADDRESS", 44)} TYPE")
-                for p in rows { out.push("${fit(p.lp, 44)} ${p.kind}") }
-            } else {
-                out.push("${fit("POOL", 32)} ${fit("TYPE", 9)} ${fit("TVL", 11)} GAUGE")
-                for p in rows { out.push("${fit(p.symbol, 32)} ${fit(p.kind, 9)} ${fit(format_usd(p.tvl), 11)} ${if p.gauge { "● alive" } else { "-" }}") }
-            }
-        }
-        .Epochs | .EpochsLatest => {
-            out.push("${fit("POOL", 26)} ${fit("DATE", 10)} ${fit("VOTES", 10)} ${fit("EMISSIONS", 10)} ${fit("FEES", 9)} INCENTIVES")
-            let dates: Vec<str> = []
-            let list = std.json.Cursor.new(std.bytes.of_str(json))
-            while list.next_elem()? is .Some(x) { let d = x.str_or("epoch_date", "-")?; dates.push(cut(d, 0, std.num.min(d.len(), 10))) }
-            let rows = epoch_rows(json)?
-            for i in 0..rows.len() {
-                let e = rows[i].clone()
-                out.push("${fit(e.symbol, 26)} ${fit(dates[i], 10)} ${fit(format_number(e.votes), 10)} ${fit(format_number(e.emissions), 10)} ${fit(format_usd(e.fees), 9)} ${format_usd(e.incentives)}")
-            }
-            if out.len() == 1 { return .Some(["No epochs returned."]) }
-        }
-        _ => return .None
-    }
-    .Some(out)
-}
-
-/// A result as readable lines, and whether the first one is a table header. Actions without a
-/// readable form come back as their JSON.
-pub fn human_lines(action: Action, json: str) -> (Vec<str>, bool) {
-    let found: Option<Option<Vec<str>>> = try { result_rows(action, json)? }
-    if found is .Some(rows) { if rows is .Some(lines) { return (lines.clone(), !(action is .Quote) && lines.len() > 1) } }
-    (json.lines(), false)
 }
 
 // Snapshots: the last answer of the slow lists, kept on disk so a screen opens with data. The
@@ -324,6 +218,8 @@ pub fn build_onchain(pools: [Pool], epochs: [Epoch], ve: Option<VeStats>) -> Onc
     let best_any = -1.0
     let any_pool = ""
     for p in pools {
+        // A token nobody can sell would otherwise lead every ranking.
+        if mispriced(p) && latest.lookup(p.lp).is_none() { continue }
         let s = Score {
             lp: p.lp.text(), symbol: p.symbol.clone(), kind: if p.is_cl() { "CL" } else if p.is_stable() { "sAMM" } else { "vAMM" }, is_cl: p.is_cl(),
             lane: lane_of(p.token0.symbol, p.token1.symbol), tvl: p.tvl, volume: p.volume, fees: 0.0, incentives: 0.0, votes: 0.0, emissions: 0.0,

@@ -1,0 +1,365 @@
+namespace aero
+
+// What the screens know about pools, positions, quotes and plans, taken from the SDK's own types.
+
+/// A pool as the screens show it. `price` is token 1 per token 0.
+@derive(std.Json)
+pub struct PoolInfo {
+    pub lp: str
+    pub t0: str
+    pub t1: str
+    pub a0: str = ""
+    pub a1: str = ""
+    pub d0: u64 = 18
+    pub d1: u64 = 18
+    /// The tick spacing of a concentrated pool, 0 for a stable one, -1 for a volatile one.
+    pub kind: i64 = -1
+    /// Percent of each trade.
+    pub fee: f64 = 0.0
+    pub tvl: f64 = 0.0
+    pub price: f64 = 0.0
+    pub r0: f64 = 0.0
+    pub r1: f64 = 0.0
+    pub usd0: f64 = 0.0
+    pub usd1: f64 = 0.0
+    /// The gauge still pays rewards.
+    pub gauge: bool = false
+    pub apr: f64 = 0.0
+    /// Which token is the chain's wrapped currency: 0, 1, or 2 for neither.
+    pub wrapped: u64 = 2
+    /// Both tokens are listed and both sides hold real value, so the TVL can be believed.
+    pub sound: bool = true
+}
+
+pub fn PoolInfo.is_cl(p: PoolInfo) -> bool { p.kind > 0 }
+pub fn PoolInfo.pair(p: PoolInfo) -> str { "${p.t0} / ${p.t1}" }
+pub fn PoolInfo.type_name(p: PoolInfo) -> str { if p.kind > 0 { "Concentrated" } else if p.kind == 0 { "Stable" } else { "Volatile" } }
+pub fn PoolInfo.fee_text(p: PoolInfo) -> str { "${trimmed(p.fee, 4)}%" }
+
+priv fn near_dollar(x: f64) -> bool { x > 0.95 && x < 1.05 }
+
+/// Whether people quote this pair the other way round: dollars per coin, never coins per dollar.
+pub fn PoolInfo.turned(p: PoolInfo) -> bool {
+    // A pool that is being created goes by the order its tokens were chosen in.
+    if p.lp.is_empty() { return false }
+    if near_dollar(p.usd0) != near_dollar(p.usd1) { return near_dollar(p.usd0) }
+    p.price > 0.0 && p.price < 0.01
+}
+
+/// The coin a price is for, and what it's counted in.
+pub fn PoolInfo.base(p: PoolInfo) -> str { if p.turned() { p.t1.clone() } else { p.t0.clone() } }
+pub fn PoolInfo.counter(p: PoolInfo) -> str { if p.turned() { p.t0.clone() } else { p.t1.clone() } }
+
+/// A price of token 0 as people read it, or the other way back.
+pub fn PoolInfo.shown_price(p: PoolInfo, x: f64) -> f64 { if x <= 0.0 { 0.0 } else if p.turned() { 1.0 / x } else { x } }
+
+pub fn PoolInfo.price_text(p: PoolInfo) -> str { "1 ${p.base()} = ${plain(p.shown_price(p.price))} ${p.counter()}" }
+
+/// Two prices as a range, lower first.
+pub fn PoolInfo.between(p: PoolInfo, low: f64, high: f64) -> str {
+    let a = p.shown_price(low)
+    let b = p.shown_price(high)
+    "${plain(std.num.min(a, b))} to ${plain(std.num.max(a, b))} ${p.counter()} per ${p.base()}"
+}
+
+/// A number with at most `digits` decimals and no trailing zeros.
+pub fn trimmed(x: f64, digits: u64) -> str {
+    let t = fixed(x, digits)
+    if !t.contains(".") { return t }
+    while t.ends_with("0") { t = cut(t, 0, t.len() - 1) }
+    if t.ends_with(".") { cut(t, 0, t.len() - 1) } else { t }
+}
+
+/// An amount or price to read: six significant digits, thousands in full, tiny values not rounded away.
+pub fn plain(x: f64) -> str {
+    if !x.is_finite() { return "-" }
+    let a = if x < 0.0 { 0.0 - x } else { x }
+    if a == 0.0 { return "0" }
+    if a >= 1.0e15 { return format_number(x) }
+    if a >= 1000.0 { return grouped(fixed(x, 2)) }
+    if a >= 1.0 { return trimmed(x, 4) }
+    let digits: u64 = 5
+    let y = a
+    while y < 0.1 && digits < 18 { y = y * 10.0; digits += 1 }
+    trimmed(x, digits)
+}
+
+/// A balance to read. Dust is only "some".
+pub fn held_text(x: f64) -> str { if x > 0.0 && x < 0.000001 { "under 0.000001" } else { plain(x) } }
+
+/// `1234567.89` as `1,234,567.89`.
+priv fn grouped(t: str) -> str {
+    let minus = t.starts_with("-")
+    let body = if minus { cut(t, 1, t.len()) } else { t.clone() }
+    let at: u64 = (try body.find(".")).ok() ?? body.len()
+    let out = if minus { "-" } else { "" }
+    for i in 0..at {
+        if i > 0 && (at - i) % 3 == 0 { out.push(",") }
+        out.push(cut(body, i, i + 1))
+    }
+    out.push(cut(body, at, body.len()))
+    out
+}
+
+/// Dollars to read: cents below a thousand, short above a hundred thousand.
+pub fn dollars(x: f64) -> str {
+    if x > 0.0 && x < 0.01 { return "under $$0.01" }
+    if x >= 100_000.0 { return format_usd(x) }
+    "$$${grouped(fixed(x, 2))}"
+}
+
+priv fn stored_price(a: Option<Amount>) -> f64 { if a is .Some(x) { x.price } else { 0.0 } }
+priv fn stored_amount(a: Option<Amount>) -> f64 { if a is .Some(x) { x.decimal } else { 0.0 } }
+
+pub fn pool_info(p: Pool, s: ChainSettings) -> PoolInfo {
+    let r0 = stored_amount(p.reserve0)
+    let r1 = stored_amount(p.reserve1)
+    // A side without a price still has an amount in the raw reserve, but nothing here can value it.
+    let usd0 = stored_price(p.reserve0)
+    let usd1 = stored_price(p.reserve1)
+    let price = 0.0
+    if !p.sqrt_ratio.is_zero() {
+        let root = u256_to_f64(p.sqrt_ratio) / 79228162514264337593543950336.0
+        price = root * root * js_pow(10.0, p.token0.decimals.to_f64() - p.token1.decimals.to_f64())
+    } else if p.kind == 0 { if usd0 > 0.0 && usd1 > 0.0 { price = usd0 / usd1 } }
+    else if r0 > 0.0 { price = r1 / r0 }
+    let least = std.num.min(r0 * usd0, r1 * usd1)
+    PoolInfo {
+        lp: p.lp.text(), t0: p.token0.symbol.clone(), t1: p.token1.symbol.clone(), a0: p.token0.id_text(), a1: p.token1.id_text(),
+        d0: p.token0.decimals, d1: p.token1.decimals, kind: p.kind, fee: u256_to_f64(p.pool_fee) / (if p.kind > 0 { 10_000.0 } else { 100.0 }),
+        tvl: p.tvl, price, r0, r1, usd0, usd1, gauge: p.gauge_alive, apr: p.apr,
+        wrapped: if p.token0.address == s.wrapped_native { 0 } else if p.token1.address == s.wrapped_native { 1 } else { 2 },
+        // A volatile pool holds equal value on both sides, so a lopsided one has a wrong price.
+        sound: p.token0.listed && p.token1.listed && least > 0.0 && (if p.kind == -1 { least * 2.5 >= p.tvl * 0.5 } else { least >= p.tvl * 0.001 }),
+    }
+}
+
+/// Whether nearly all of a pool's value is a token its other side couldn't buy.
+pub fn mispriced(p: Pool) -> bool {
+    let .Some(a) = p.reserve0 else { return false }
+    let .Some(b) = p.reserve1 else { return false }
+    let least = std.num.min(a.in_stable, b.in_stable)
+    if p.kind == -1 { least < p.tvl * 0.2 } else { least < p.tvl * 0.0001 }
+}
+
+/// Pools worth listing, the believable ones first and then by TVL.
+pub fn pool_infos(pools: [Pool], s: ChainSettings) -> Vec<PoolInfo> {
+    let out: Vec<PoolInfo> = []
+    for p in pools { if p.tvl >= 10.0 || p.gauge_alive { out.push(pool_info(p, s)) } }
+    out.sort_by { a, b => if a.sound != b.sound { return if a.sound { .Less } else { .Greater } }; descending(a.tvl, b.tvl) }
+    out
+}
+
+/// A liquidity position with its worth and what can be done with it.
+@derive(std.Json)
+pub struct PositionInfo {
+    pub id: str
+    pub pool: PoolInfo
+    /// Tokens in the pool, staked or not.
+    pub amount0: f64 = 0.0
+    pub amount1: f64 = 0.0
+    pub loose: bool = false
+    pub staked: bool = false
+    pub in_range: bool = true
+    /// Prices where a concentrated position ends. Zero for the whole range.
+    pub lower: f64 = 0.0
+    pub upper: f64 = 0.0
+    pub rewards: f64 = 0.0
+    pub reward_symbol: str = ""
+    pub reward_usd: f64 = 0.0
+    pub fees0: f64 = 0.0
+    pub fees1: f64 = 0.0
+    /// Another contract manages it.
+    pub managed: bool = false
+}
+
+pub fn PositionInfo.value(p: PositionInfo) -> f64 { p.amount0 * p.pool.usd0 + p.amount1 * p.pool.usd1 }
+pub fn PositionInfo.fees_usd(p: PositionInfo) -> f64 { p.fees0 * p.pool.usd0 + p.fees1 * p.pool.usd1 }
+
+const FULL_RANGE_TICK: i64 = 880_000
+
+pub fn position_info(p: Position, s: ChainSettings) -> PositionInfo {
+    let d0 = p.pool.token0.decimals
+    let d1 = p.pool.token1.decimals
+    let whole_range = !p.pool.is_cl() || (p.tick_lower < 0 - FULL_RANGE_TICK && p.tick_upper > FULL_RANGE_TICK)
+    PositionInfo {
+        id: dec(p.id), pool: pool_info(p.pool, s),
+        amount0: units_to_f64(p.amount0, d0) + units_to_f64(p.staked0, d0), amount1: units_to_f64(p.amount1, d1) + units_to_f64(p.staked1, d1),
+        loose: !p.liquidity.is_zero(), staked: !p.staked.is_zero(), in_range: !p.pool.is_cl() || p.is_in_range(),
+        lower: if whole_range { 0.0 } else { tick_to_price(p.tick_lower, d0, d1) }, upper: if whole_range { 0.0 } else { tick_to_price(p.tick_upper, d0, d1) },
+        rewards: units_to_f64(p.emissions_earned, 18), reward_symbol: if p.pool.emissions_token is .Some(t) { t.symbol.clone() } else { "" }, reward_usd: units_to_f64(p.emissions_earned, 18) * stored_price(p.pool.emissions),
+        fees0: units_to_f64(p.unstaked_earned0, d0), fees1: units_to_f64(p.unstaked_earned1, d1), managed: p.is_alm(),
+    }
+}
+
+/// A token balance. `raw` is exact, in the token's smallest units.
+@derive(std.Json)
+pub struct HeldInfo { pub id: str, pub symbol: str, pub decimals: u64, pub raw: str, pub amount: f64, pub usd: f64 = 0.0 }
+
+pub fn held_info(h: Held) -> HeldInfo { HeldInfo { id: h.token.id_text(), symbol: h.token.symbol.clone(), decimals: h.token.decimals, raw: dec(h.raw), amount: h.amount, usd: h.value() } }
+
+/// A price for a swap, before anything is built.
+pub struct QuoteInfo {
+    pub from: str
+    pub to: str
+    pub amount_in: f64
+    pub amount_out: f64
+    /// The output in full, for the amount field's twin.
+    pub price: f64
+    pub usd_in: f64 = 0.0
+    pub usd_out: f64 = 0.0
+    pub impact: Option<f64> = .None
+    pub route: Vec<str> = []
+}
+
+pub fn read_quote(json: str) -> QuoteInfo fails { std.json.Bad } { quote_at(std.json.Cursor.new(std.bytes.of_str(json)))? }
+
+priv fn quote_at(q: std.json.Cursor) -> QuoteInfo fails { std.json.Bad } {
+    let amount_in = q.f64_or("amount_in_decimal", 0.0)?
+    let amount_out = q.f64_or("amount_out_decimal", 0.0)?
+    let from = q.field("from_token")?.str_or("symbol", "?")?
+    let route: Vec<str> = [from.clone()]
+    if q.get_field("route")? is .Some(list) { while list.next_elem()? is .Some(hop) { route.push(hop.opt_str("symbol")? ?? "?") } }
+    let to = q.field("to_token")?.str_or("symbol", "?")?
+    // The route lists the tokens in between, and sometimes the last one too.
+    if route[route.len() - 1] != to { route.push(to.clone()) }
+    QuoteInfo {
+        from, to, amount_in, amount_out, price: q.opt_f64("price")? ?? 0.0,
+        usd_in: amount_in * (q.opt_f64("from_price_usd")? ?? 0.0), usd_out: amount_out * (q.opt_f64("to_price_usd")? ?? 0.0), impact: q.opt_f64("price_impact_pct")?, route,
+    }
+}
+
+/// Price impact in words, with a colour that says whether to worry.
+pub fn impact_text(x: Option<f64>) -> (str, u32) {
+    let .Some(v) = x else { return ("Unknown, because one token has no reference price", C_WARNING) }
+    if v < 0.1 { return ("Under 0.1%", C_SUCCESS) }
+    let n = trimmed(v, 1)
+    if v < 1.0 { return ("$n%, low", C_SUCCESS) }
+    if v < 3.0 { return ("$n%, noticeable", C_WARNING) }
+    if v < 10.0 { return ("$n%, high. A smaller amount gets a better price.", C_WARNING) }
+    ("$n%, very high. You'd lose about $n% of the value.", C_ERROR)
+}
+
+/// One line of a review: what it is, the figure, and a remark.
+pub struct Fact { pub label: str, pub value: str, pub note: str = "", pub main: bool = false }
+
+priv fn fact(label: str, value: str, note: str, main: bool) -> Fact { Fact { label: label.clone(), value: value.clone(), note: note.clone(), main } }
+priv fn worth(x: f64) -> str { if x > 0.0 { "≈ ${dollars(x)}" } else { "" } }
+
+pub fn percent_text(fraction: f64) -> str { "${trimmed(fraction * 100.0, 2)}%" }
+
+/// What leaves the wallet and what comes back, from a plan's JSON.
+pub fn review_facts(action: Action, json: str, slippage: f64) -> Vec<Fact> {
+    let found: Option<Vec<Fact>> = try { facts_of(action, json, slippage)? }
+    found ?? []
+}
+
+priv fn facts_of(action: Action, json: str, slippage: f64) -> Vec<Fact> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(std.bytes.of_str(json))
+    let out: Vec<Fact> = []
+    match action {
+        .Swap => {
+            let q = doc.field("quote")?
+            let least = q.f64_or("min_amount_out_decimal", 0.0)?
+            let used = q.f64_or("slippage", 0.0)?
+            let x = quote_at(q)?
+            out.push(fact("You pay", "${plain(x.amount_in)} ${x.from}", worth(x.usd_in), true))
+            out.push(fact("You receive", "${plain(x.amount_out)} ${x.to}", worth(x.usd_out), true))
+            out.push(fact("At least", "${plain(least)} ${x.to}", "or the swap fails, with ${percent_text(used)} slippage", false))
+            out.push(fact("Price impact", impact_text(x.impact).0, "", false))
+            out.push(fact("Route", join(x.route, " → "), "", false))
+        }
+        .Deposit => {
+            let d = doc.field("deposit")?
+            let pool = d.field("pool")?
+            out.push(fact("You deposit", "${plain(d.f64_or("amount0_decimal", 0.0)?)} ${pool.str_or("token0", "?")?}", "", true))
+            out.push(fact("", "${plain(d.f64_or("amount1_decimal", 0.0)?)} ${pool.str_or("token1", "?")?}", "", true))
+            if d.bool_or("creates_pool", false)? { out.push(fact("Pool", "Creates a new pool", "", false)) }
+            out.push(fact("Slippage", percent_text(slippage), "", false))
+        }
+        .Withdraw => {
+            let w = doc.field("withdrawal")?
+            let pool = w.field("pool")?
+            out.push(fact("You receive", "${plain(w.f64_or("amount0_decimal", 0.0)?)} ${pool.str_or("token0", "?")?}", "", true))
+            out.push(fact("", "${plain(w.f64_or("amount1_decimal", 0.0)?)} ${pool.str_or("token1", "?")?}", "", true))
+            if pool.bool_or("is_cl", false)? { out.push(fact("", "plus any fees this position earned", "", false)) }
+            out.push(fact("Slippage", percent_text(slippage), "the least you accept below these amounts", false))
+            if w.bool_or("burn", false)? { out.push(fact("Position", "Closed for good", "", false)) }
+        }
+        .CreateVenft => {
+            let v = doc.field("ve_nft")?
+            let days = v.f64_or("lock_duration_seconds", 0.0)? / 86_400.0
+            out.push(fact("You lock", "${v.str_or("amount_formatted", "?")?} ${v.str_or("governance_symbol", "?")?}", "", true))
+            out.push(fact("For", "${fixed(days, 0)} days", "you can't take it back earlier", true))
+        }
+        .StockBuy | .StockSell | .IndexRebalance => {
+            let list = doc.field("trades")?
+            while list.next_elem()? is .Some(t) {
+                let to = t.str_or("to", "?")?
+                out.push(fact("You pay", "${plain(parse_f64(t.str_or("amount", "0")?))} ${t.str_or("from", "?")?}", "", true))
+                out.push(fact("You receive", "${plain(parse_f64(t.str_or("expected", "0")?))} $to", "at least ${plain(parse_f64(t.str_or("minimum", "0")?))} $to", true))
+            }
+            if out.len() > 2 { out.push(fact("", "All trades happen together, or none does.", "", false)) }
+        }
+        _ => {}
+    }
+    out
+}
+
+// Amounts
+
+/// A typed amount in the token's smallest units, or `None` when it isn't a positive number that fits.
+pub fn raw_amount(text: str, decimals: u64) -> Option<uint.U256> {
+    let value: Option<uint.U256> = try { big_to_u256(parse_units(normalize_decimal(text.trim())?, decimals)?)? }
+    if value is .Some(v) { if v.is_zero() { return .None } }
+    value
+}
+
+pub fn raw_of(text: str) -> uint.U256 { let v: Option<uint.U256> = try { big_to_u256(js_bigint(text)?)? }; v ?? U256_ZERO }
+
+/// What to leave behind for network fees when someone sends all of the chain's own currency.
+pub fn gas_reserve(chain: u64) -> uint.U256 { if chain == 42220 { u(50_000_000_000_000_000) } else { u(300_000_000_000_000) } }
+
+/// `percent` of a balance as text for an amount field. All of the native currency leaves gas.
+pub fn part_of(h: HeldInfo, percent: u64, chain: u64) -> str {
+    let raw = raw_of(h.raw)
+    let part = if percent >= 100 { raw } else { mul_div(raw, u(percent), u(100)) }
+    if !h.id.starts_with("0x") && percent >= 100 {
+        let keep = gas_reserve(chain)
+        part = if raw.gt(keep) { raw.wrapping_sub(keep) } else { U256_ZERO }
+    }
+    format_units(part, h.decimals)
+}
+
+// Ranges
+
+/// The prices `percent` around `price`.
+pub fn range_around(price: f64, percent: f64) -> (f64, f64) { (price * (1.0 - percent / 100.0), price * (1.0 + percent / 100.0)) }
+
+/// The usable ticks nearest to a price range, or the widest ones when `low` is zero.
+pub fn range_ticks(p: PoolInfo, low: f64, high: f64) -> Option<(i64, i64)> {
+    if low <= 0.0 && high <= 0.0 { let most = MAX_ABS_TICK / p.kind * p.kind; return .Some((0 - most, most)) }
+    let found: Option<(i64, i64)> = try { (nearest_tick(price_to_tick(low, p.d0, p.d1)?, p.kind)?, nearest_tick(price_to_tick(high, p.d0, p.d1)?, p.kind)?) }
+    if found is .Some(t) { if t.0 >= t.1 { return .None } }
+    found
+}
+
+/// How much of token 1 goes with one token 0 in a range, in whole tokens. `None` when the range
+/// takes only one of them: then `takes_first` says which.
+pub enum Mix { Both(f64), OnlyFirst, OnlySecond }
+
+pub fn mix_in_range(p: PoolInfo, ticks: (i64, i64)) -> Mix {
+    let low = tick_to_price(ticks.0, p.d0, p.d1)
+    let high = tick_to_price(ticks.1, p.d0, p.d1)
+    if p.price <= low { return .OnlyFirst }
+    if p.price >= high { return .OnlySecond }
+    let s = std.f64.sqrt(p.price)
+    .Both((s - std.f64.sqrt(low)) / (1.0 / s - 1.0 / std.f64.sqrt(high)))
+}
+
+/// A number as someone would type it into an amount field.
+pub fn typed_number(x: f64, decimals: u64) -> str {
+    if !x.is_finite() || x <= 0.0 { return "0" }
+    let whole = if x >= 1000.0 { 2u64 } else if x >= 1.0 { 6u64 } else { 10u64 }
+    trimmed(x, std.num.min(whole, decimals))
+}
