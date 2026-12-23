@@ -71,7 +71,7 @@ Plain words are read as below. An amount written this way is in whole tokens. An
 | `swap`, `quote` | `<amount> <from> <to>`, also `0.1 ETH to USDC` and `0.1 ETH/USDC` |
 | `pools` | `[token] [token]` or `ETH/USDC` |
 | `deposit` | `<pool> <amount> <token>`, or `ETH/USDC` to choose a pool in a terminal |
-| `withdraw` | `<position or pool> [50%]` |
+| `withdraw` | `<position or pool> [50%]`, also `half` and `all`. A share without `%` is refused. |
 | `stake`, `unstake`, `claim-fees`, `claim-emissions` | `<position or pool>` |
 | `lock` | `<amount> <time>`, with times such as `2w`, `6m`, `4y` |
 | `stocks buy`, `stocks sell` | `<amount> <stock>` in either order |
@@ -84,9 +84,11 @@ Plain words are read as below. An amount written this way is in whole tokens. An
 
 ### Deliberate differences
 
+- A switch never reads the word after it. TypeScript takes `--dry-run 0` as `--dry-run=false`, so a stray number could turn a preview into a transaction. Write `--dry-run=false` or `--no-dry-run`.
 - In a terminal, results are tables and sentences, plans are shown before the question, missing values are asked for, and `aero` alone opens the full-screen app.
 - A mistake prints what is wrong and what to write, on stderr. TypeScript prints the whole help on stdout first. The exit codes are the same.
 - Without a wallet, transaction commands say so before anything else.
+- Questions go to stderr, so a piped or `--json` result holds nothing else. With `--json`, missing values are an error instead of a question.
 
 - Negative numbers can follow a flag with a space: `--tick-lower -196000`. TypeScript only takes `--tick-lower=-196000`.
 - Failed pool reads in the ALM name the read instead of printing viem's text.

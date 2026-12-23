@@ -54,7 +54,7 @@ Results are readable in a terminal and JSON when the output is piped. `--json` p
 
 `aero` reads free public endpoints and tries another one when the first is busy. Set `SUGAR_RPC_URI_<chain ID>`, such as `SUGAR_RPC_URI_8453`, to use your own for one chain, or `SUGAR_RPC_URI` for all.
 
-The lists of pools and tokens are kept in `~/.cache/aero` for six hours. Prices, balances and quotes always come from the chain. `SUGAR_NO_CACHE=1` turns this off.
+The lists of pools and tokens are kept in `~/.cache/aero` for six hours, and read again when a token you name isn't in them. Prices, balances and quotes always come from the chain. `SUGAR_NO_CACHE=1` turns this off.
 
 Three wallet kinds can sign reviewed plans, and all wallet files live in `~/.config/sugar-ts` or `SUGAR_WALLET_DIR`:
 
@@ -138,6 +138,7 @@ Each verification tool in `tools/` runs from the repository root:
 - `tools/sdk_calls.ts` calls 48 SDK methods the CLI cannot reach and prints one line per call to diff against `AERO_SDK_CALLS=1 blood test src/sdk_calls_tests.blood --show-output`: `TS_PACKAGE=<BeeGreat>/packages/sugar bun tools/sdk_calls.ts`.
 - `tools/bench.py` measures startup, recorded commands, peak memory, sizes, build times, line counts and live reads across both CLIs, with raw results in docs/benchmarks: `TS_PACKAGE=<BeeGreat>/packages/sugar AERO=./aero python3 tools/bench.py startup out.json`.
 - `tools/alm_e2e.py` runs both CLIs' ALM with `--execute` against local `tools/alm_stub.ts` chains and compares output, exit codes, sent transactions, state and journals. Because the ALM only runs on real chain IDs, it signs Base transactions with the public Hardhat and Foundry test phrase for the local stub and requires `--sign`: `python3 tools/alm_e2e.py --sign`. Nothing reaches a network.
+- `tools/cli_e2e.py` runs the CLI in a terminal with its output piped, answers no to every question, and checks that the pipe only gets JSON: `PROXY=http://127.0.0.1:8597 python3 tools/cli_e2e.py ./aero`.
 
 Run `blood test` for the Blood test suite in `src/`, and run `bun <aero-blood>/tools/wallet_e2e.ts <aero-blood>/aero` from `BeeGreat/packages/sugar` to test browser, WalletConnect and reconcile flows against localhost stubs with Chromium and the official WalletConnect SDK.
 

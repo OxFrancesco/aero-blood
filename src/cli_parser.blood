@@ -158,19 +158,15 @@ pub fn invalid_value(f: Flag, value: str, argument: bool) -> str {
 }
 
 /// Reads the value of the option at `at`, advancing past any word it uses.
-priv fn take_value(tokens: [Tok], mut at: u64, f: Flag, negated: bool, inline: Option<str>, raw: str) -> Result<str, str> {
-    let next: Option<str> = if at < tokens.len() { if tokens[at] is .Word(w) { .Some(w.clone()) } else { .None } } else { .None }
+priv fn take_value(tokens: [Tok], mut at: u64, f: Flag, negated: bool, inline: Option<str>) -> Result<str, str> {
     if negated {
-        let bad_value = inline.clone()
-        if bad_value.is_none() { if next is .Some(w) { if is_true(w) || is_false(w) { at += 1; bad_value = .Some(w.clone()) } } }
-        if bad_value.is_some() { return .Err("Write --no-${f.name} alone, without a value.") }
+        if inline.is_some() { return .Err("Write --no-${f.name} alone, without a value.") }
         return .Ok("false")
     }
     if inline is .Some(v) { return .Ok(v.clone()) }
-    if f.kind is .Boolean {
-        if next is .Some(w) { if is_true(w) || is_false(w) { at += 1; return .Ok(w.clone()) } }
-        return .Ok("true")
-    }
+    // A switch never reads the following word: `--dry-run 0` must not turn a preview into a transaction.
+    if f.kind is .Boolean { return .Ok("true") }
+    let next: Option<str> = if at < tokens.len() { if tokens[at] is .Word(w) { .Some(w.clone()) } else { .None } } else { .None }
     if next is .Some(w) { at += 1; return .Ok(w.clone()) }
     .Err(invalid_value(f, "", false))
 }
@@ -283,17 +279,15 @@ pub fn parse_command_line(root: Command, raw: [str], columns: u64) -> Outcome {
                 args.push(w.clone())
             }
             .Opt { name, long, value } => {
-                // Errors quote a long flag as typed, value included.
-                let raw_text = if long { if value is .Some(v) { "--$name=$v" } else { "--$name" } } else { "-$name" }
                 if resolve(name, long, current.flags) is .Some(hit) {
                     let f = current.flags[hit.index].clone()
-                    match take_value(tokens, mut at, f, hit.negated, value, raw_text) {
+                    match take_value(tokens, mut at, f, hit.negated, value) {
                         .Ok(v) => { if !seen.contains(f.name) { seen.insert(f.name.clone(), v.clone()) } }
                         .Err(e) => errors.push(e.clone())
                     }
                 } else if resolve(name, long, globals) is .Some(hit) {
                     let f = globals[hit.index].clone()
-                    match take_value(tokens, mut at, f, hit.negated, value, raw_text) {
+                    match take_value(tokens, mut at, f, hit.negated, value) {
                         .Ok(v) => { if !set_globals.contains(f.name) { set_globals.insert(f.name.clone(), v.clone()) } }
                         .Err(e) => global_errors.push(e.clone())
                     }

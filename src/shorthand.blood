@@ -49,7 +49,7 @@ priv fn network_id(text: str) -> Option<str> {
 /// `33.3%` as `0.333`, without rounding.
 pub fn percent_as_fraction(text: str) -> Option<str> {
     let t = text.trim().clone()
-    if !t.ends_with("%") { return .None }
+    if !t.ends_with("%") || !(for c in t.chars() { if c >= '0' && c <= '9' { break true } } else { false }) { return .None }
     t = cut(t, 0, t.len() - 1).trim().clone()
     if t.starts_with(".") { t = "0$t" }
     if t.is_empty() || !is_decimal_text(t) || std.text.lower(t).contains("e") { return .None }
@@ -68,20 +68,26 @@ pub fn percent_as_fraction(text: str) -> Option<str> {
 /// Seconds in `1y`, `6m`, `2w` or `30d`.
 pub fn duration_seconds(text: str) -> Option<u64> {
     let t = std.text.lower(text.trim())
-    for unit in [("years", 31_536_000u64), ("year", 31_536_000u64), ("y", 31_536_000u64), ("months", 2_592_000u64), ("month", 2_592_000u64), ("m", 2_592_000u64), ("weeks", 604_800u64), ("week", 604_800u64), ("w", 604_800u64), ("days", 86_400u64), ("day", 86_400u64), ("d", 86_400u64)] {
-        if !t.ends_with(unit.0) { continue }
-        let n = cut(t, 0, t.len() - unit.0.len()).trim().clone()
-        if n.is_empty() || n.len() > 4 || !is_digits(n) { return .None }
-        return .Some(js_number(n).to_u64() * unit.1)
+    let end: u64 = 0
+    while end < t.len() && t.byte(end) >= '0' && t.byte(end) <= '9' { end += 1 }
+    if end == 0 || end > 4 { return .None }
+    let one: u64 = match cut(t, end, t.len()).trim() {
+        "y" | "year" | "years" => 31_536_000, "m" | "month" | "months" => 2_592_000, "w" | "week" | "weeks" => 604_800, "d" | "day" | "days" => 86_400
+        _ => return .None
     }
-    .None
+    .Some(js_number(cut(t, 0, end)).to_u64() * one)
 }
 
-/// A plain positive number, as people write amounts.
-priv fn is_human_amount(text: str) -> bool {
+/// A positive number as people write amounts, in the form every command reads: `.5` becomes `0.5`.
+pub fn human_amount(text: str) -> Option<str> {
     let t = if text.starts_with(".") { "0$text" } else { text.clone() }
-    is_decimal_text(t) && js_number(t) > 0.0
+    if t.ends_with(".") { t = cut(t, 0, t.len() - 1) }
+    // An exponent is more likely a token's name than an amount.
+    if std.text.lower(t).contains("e") || !is_decimal_text(t) || !(js_number(t) > 0.0) { return .None }
+    .Some(t)
 }
+
+priv fn is_human_amount(text: str) -> bool { human_amount(text).is_some() }
 
 /// Rewrites friendly values such as `base`, `1%` and `50%` to what the requests take.
 priv fn tidy_values(c: Command, mut seen: Map<str, str>, mut errors: Vec<str>) {
@@ -104,23 +110,30 @@ priv fn Words.put(mut w: Words, name: str, value: str, what: str) {
     else { w.seen.insert(name.clone(), value.clone()) }
 }
 
-/// A spoken amount: whole tokens, never the smallest units.
-priv fn Words.put_amount(mut w: Words, value: str) {
-    if w.seen.contains("use-decimals") && !is_true(w.seen.lookup("use-decimals") ?? "") { w.errors.push("\"$value\" is read as whole tokens. For the smallest units, use --amount $value.") }
-    w.put("amount", value, "the amount")
+/// Whether the person asked for amounts in the smallest unit.
+priv fn wants_raw(seen: Map<str, str>) -> bool { seen.contains("use-decimals") && !is_true(seen.lookup("use-decimals") ?? "") }
+
+/// A spoken amount is in whole tokens, never in the smallest units.
+priv fn Words.speak(mut w: Words, value: str, flag: str) {
+    if wants_raw(w.seen) { w.errors.push("\"$value\" is read as whole tokens. For the smallest units, use $flag $value.") }
     w.seen.insert("use-decimals", "true")
 }
+priv fn Words.put_amount(mut w: Words, value: str) {
+    w.speak(value, "--amount")
+    w.put("amount", human_amount(value) ?? value.clone(), "the amount")
+}
 
-/// Words with `ETH/USDC` split and, where there are more than `most`, joining words left out.
-priv fn plain_words(args: [str], most: u64) -> Vec<str> {
+priv fn joins_words(s: str) -> bool { let l = std.text.lower(s); l == "to" || l == "for" || l == "into" || l == "of" || l == "and" || l == "with" || l == "->" || l == "→" }
+
+/// Words with `ETH/USDC` split. A joining word is left out only between two others, at `slot`:
+/// anywhere else it can be a token's name.
+priv fn plain_words(args: [str], slot: u64) -> Vec<str> {
     let parts: Vec<str> = []
     for a in args {
         if a.contains("/") { for p in a.split("/") { if !p.is_empty() { parts.push(p.clone()) } } } else { parts.push(a.clone()) }
     }
-    if parts.len() <= most { return parts }
-    let out: Vec<str> = []
-    for p in parts { let l = std.text.lower(p); if !(l == "to" || l == "for" || l == "into" || l == "of" || l == "and" || l == "with" || l == "->" || l == "→") { out.push(p.clone()) } }
-    out
+    if parts.len() == slot + 2 && joins_words(parts[slot]) { let _ = try parts.remove(slot) }
+    parts
 }
 
 priv fn is_address_word(s: str) -> bool { s.starts_with("0x") && s.len() == 42 }
@@ -138,7 +151,7 @@ priv fn read_words(c: Command, args: [str], move seen: Map<str, str>, usage: str
             }
         }
         .Trade => {
-            let words = plain_words(args, 3)
+            let words = plain_words(args, if !args.is_empty() && is_human_amount(args[0]) { 2 } else { 1 })
             let at: u64 = 0
             if !words.is_empty() && is_human_amount(words[0]) { w.put_amount(words[0]); at = 1 }
             else if words.len() >= 3 || (!words.is_empty() && words[0].len() > 0 && words[0].contains(",")) { w.errors.push("\"${words[0]}\" isn't an amount. $shape"); return (w.seen.clone(), w.errors.clone()) }
@@ -147,20 +160,20 @@ priv fn read_words(c: Command, args: [str], move seen: Map<str, str>, usage: str
             if words.len() > at + 1 { w.put("to-token", words[at + 1], "the token to receive") }
         }
         .Pair => {
-            let words = plain_words(args, 2)
+            let words = plain_words(args, 1)
             if words.len() > 2 { w.errors.push("\"${words[2]}\" is one word too many. $shape") }
             if words.len() > 0 { w.put("token0", words[0], "the first token") }
             if words.len() > 1 { w.put("token1", words[1], "the second token") }
         }
         .Stock => {
-            let words = plain_words(args, 2)
+            let words = plain_words(args, 1)
             if words.len() > 2 { w.errors.push("\"${words[2]}\" is one word too many. $shape") }
             for i in 0..std.num.min(words.len(), 2) {
-                if is_human_amount(words[i]) { w.put("amount", words[i], "the amount") } else { w.put("stock", words[i], "the stock") }
+                if human_amount(words[i]) is .Some(x) { w.put("amount", x, "the amount") } else { w.put("stock", words[i], "the stock") }
             }
         }
         .Deposit => {
-            let words = plain_words(args, 3)
+            let words = plain_words(args, 1)
             let at: u64 = 0
             if !words.is_empty() && is_address_word(words[0]) { w.put("pool", words[0], "the pool"); at = 1 }
             if words.len() > at && !is_human_amount(words[at]) {
@@ -169,8 +182,8 @@ priv fn read_words(c: Command, args: [str], move seen: Map<str, str>, usage: str
             }
             if words.len() > at {
                 for name in ["amount0", "amount1"] { if w.seen.contains(name) { w.errors.push("You gave the amount twice: \"${words[at]}\" and --$name. Keep one.") } }
-                w.seen.insert("side-amount", words[at].clone())
-                w.seen.insert("use-decimals", "true")
+                w.speak(words[at], "--amount0 or --amount1")
+                w.seen.insert("side-amount", human_amount(words[at]) ?? words[at].clone())
                 if words.len() > at + 1 { w.seen.insert("side-token", words[at + 1].clone()) }
                 else { w.errors.push("Say which token the ${words[at]} is. $shape") }
                 if words.len() > at + 2 { w.errors.push("\"${words[at + 2]}\" is one word too many. $shape") }
@@ -183,7 +196,7 @@ priv fn read_words(c: Command, args: [str], move seen: Map<str, str>, usage: str
                 if is_address_word(args[0]) { w.put("pool", args[0], "the pool") }
                 else {
                     let id = if args[0].starts_with("#") { cut(args[0], 1, args[0].len()) } else { args[0].clone() }
-                    if is_digits(id) { w.put("position", id, "the position") } else { w.errors.push("\"${args[0]}\" isn't a position number. See yours with: aero positions") }
+                    if is_digits(id) && js_number(id) > 0.0 { w.put("position", id, "the position") } else { w.errors.push("\"${args[0]}\" isn't a position number. See yours with: aero positions") }
                 }
             }
             if most == 2 && args.len() > 1 {
@@ -191,14 +204,17 @@ priv fn read_words(c: Command, args: [str], move seen: Map<str, str>, usage: str
                 if part == "all" || part == "everything" { part = "100%" }
                 if part == "half" { part = "50%" }
                 if percent_as_fraction(part) is .Some(x) { w.put("fraction", x, "how much to withdraw") }
-                else if is_decimal_text(part) && js_number(part) < 1.0 { w.put("fraction", part, "how much to withdraw") }
+                else if is_decimal_text(part) && js_number(part) < 1.0 { w.errors.push("\"${args[1]}\" is unclear. For $part percent write: aero withdraw ${args[0]} $part%. For ${fraction_words(part)} of it write: aero withdraw ${args[0]} ${fraction_words(part)}") }
                 else { w.errors.push("\"${args[1]}\" is unclear. Write a percentage: aero withdraw ${args[0]} ${if is_decimal_text(part) { "$part%" } else { "50%" }}") }
             }
         }
         .Lock => {
             if args.len() > 2 { w.errors.push("\"${args[2]}\" is one word too many. $shape") }
             for i in 0..std.num.min(args.len(), 2) {
-                if duration_seconds(args[i]) is .Some(s) { w.put("lock-duration-seconds", "$s", "the lock time") }
+                if duration_seconds(args[i]) is .Some(s) {
+                    if s < 604_800 { w.errors.push("The shortest lock is one week: aero lock 100 1w"); continue }
+                    w.put("lock-duration-seconds", "$s", "the lock time")
+                }
                 else if is_human_amount(args[i]) && !w.seen.contains("amount") { w.put_amount(args[i]) }
                 else { w.errors.push("\"${args[i]}\" isn't ${if i == 0 { "an amount" } else { "a lock time" }}. Write: aero lock 100 1y (or 6m, 2w, up to 4y)") }
             }

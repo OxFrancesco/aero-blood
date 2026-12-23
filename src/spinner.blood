@@ -1,30 +1,51 @@
 namespace aero
 
-// Shows that a chain read is still running. Only for a person: nothing is drawn when stderr is piped.
+// Shows that a chain read is still running. Only for a person: nothing is drawn when stderr is
+// piped or the terminal can't move its cursor.
 
 const WHEEL: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
-priv fn draw_wheel(label: str, done: std.sync.Channel<bool>) needs { std.sys.Stdio } {
+/// What showing the spinner takes, besides the work itself.
+pub bundle Waiting = { std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Signals, std.sys.Poll, std.sys.Process }
+
+/// Draws until told to stop. Ctrl+C ends the program, and leaves the line clean.
+priv fn draw_wheel(label: str, color: bool, done: std.sync.Channel<bool>, interrupts: i32) needs { std.sys.Stdio, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    if interrupts >= 0 { std.sys.Poll.register(mut poller, interrupts, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))? }
+    let events: Vec<std.sys.PollEvent> = []
     let turn: u64 = 0
-    // Quick answers never show it.
-    if done.recv_timeout(200_000_000) is .Ok(_) { return }
+    let gone = false
+    let wait: u64 = 200_000_000
     loop {
-        say_err_raw("\r\u{1b}[36m${WHEEL[turn % 10]}\u{1b}[0m $label")
+        // Quick answers never show it.
+        if done.recv_timeout(wait) is .Ok(_) { break }
+        if (std.sys.Poll.wait(mut poller, mut events, .Some(0)) ?? 0) > 0 { gone = true; break }
+        let mark = WHEEL[turn % 10]
+        say_err_raw("\r${if color { "\u{1b}[36m$mark\u{1b}[0m" } else { mark }} $label")
         turn += 1
-        if done.recv_timeout(80_000_000) is .Ok(_) { break }
+        wait = 80_000_000
     }
-    say_err_raw("\r\u{1b}[K")
+    if turn > 0 { say_err_raw("\r\u{1b}[K") }
+    if gone { std.sys.Process.exit(130) }
 }
 
 priv fn say_err_raw(text: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } }
 
 /// Runs `work` with a spinner beside `label`. The line is gone again before this returns.
-pub fn waiting_for<T>(label: str, work: () -> Result<T, Error>) -> T needs { std.sys.Stdio, std.tasks.Tasks } fails { Error } {
-    if !std.sys.Stdio.is_tty(2) { return (work())? }
+pub fn waiting_for<T>(label: str, work: () -> Result<T, Error>) -> T needs { Waiting } fails { Error } {
+    if !std.sys.Stdio.is_tty(2) || (std.sys.Env.var("TERM") ?? "") == "dumb" { return (work())? }
+    let color = (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    // Labels can hold a token's symbol, which anyone can choose.
+    let shown = terminal_text(label)
+    // This thread has to be the one that opens it, or Ctrl+C ends the program before it is seen.
+    let watcher = open_watcher()?
+    defer close_watcher(move watcher)
+    let interrupts: i32 = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1 }
     let done = std.sync.Channel.unbounded<bool>()
     defer done.release()
     scope {
-        let wheel = fork { draw_wheel(label, done) }
+        let wheel = fork { let _drawn: Option<()> = try { draw_wheel(shown, color, done, interrupts)? } }
         defer {
             let _ = done.send(true)
             let _ = std.tasks.Task.join(move wheel)

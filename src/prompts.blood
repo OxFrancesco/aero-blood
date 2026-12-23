@@ -49,8 +49,8 @@ pub fn short_command(c: Command, m: Matches) -> str {
 pub fn ask_amount(question: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
     loop {
         let text = prompt_line("$question ", false)?.trim().clone()
-        if is_human_amount(text) { return text }
-        say_line("  Enter a number, such as 0.1 or 250.")
+        if human_amount(text) is .Some(x) { return x }
+        ask_text("  Enter a number, such as 0.1 or 250.\n")
     }
 }
 
@@ -59,6 +59,11 @@ priv fn pick_from(label: str, titles: [str]) -> u64 needs { std.sys.Stdio, std.s
     for _ in titles { notes.push("") }
     let .Some(i) = choose(label, titles, notes)? else { fail bad("cancelled") }
     i
+}
+
+/// Answers are in whole tokens, so they can't be mixed with a request for the smallest units.
+priv fn refuse_raw(m: Matches) fails { Error } {
+    if wants_raw(m.values) { fail bad("--no-use-decimals needs the amount on the command line, because questions are answered in whole tokens.") }
 }
 
 /// Asks for the missing values that don't depend on the chain.
@@ -76,7 +81,7 @@ pub fn ask_missing(c: Command, mut m: Matches, names: [str]) needs { std.sys.Std
                 continue
             }
             .Lock => {
-                if name == "amount" { m.values.insert("amount", ask_amount("How much ${if (m.num("chain") ?? 8453.0) == 8453.0 { "AERO" } else { "VELO" }} do you want to lock?")?); m.values.insert("use-decimals", "true") }
+                if name == "amount" { refuse_raw(m)?; m.values.insert("amount", ask_amount("How much ${if (m.num("chain") ?? 8453.0) == 8453.0 { "AERO" } else { "VELO" }} do you want to lock?")?); m.values.insert("use-decimals", "true") }
                 else {
                     let times: [(str, u64); 5] = [("1 week", 604_800u64), ("1 month", 2_592_000u64), ("6 months", 15_552_000u64), ("1 year", 31_536_000u64), ("4 years, the most votes", 126_144_000u64)]
                     let titles = [t.0.clone() for t in times]
@@ -102,17 +107,21 @@ pub fn ask_missing(c: Command, mut m: Matches, names: [str]) needs { std.sys.Std
 priv struct Dialogue { interactive: bool, asked: bool = false }
 
 /// How a person would type this token.
-priv fn token_word(tokens: [Token], t: Token) -> str { if exact_token(tokens, t.symbol).is_some() { t.symbol.clone() } else { t.id_text() } }
+priv fn token_word(tokens: [Token], t: Token) -> str {
+    let clean = !t.symbol.is_empty() && !t.symbol.starts_with("-") && !(for c in t.symbol.chars() { if c <= 0x20 || c == '/' || is_hidden_char(c) { break true } } else { false })
+    if clean && exact_token(tokens, t.symbol).is_some() { t.symbol.clone() } else { t.id_text() }
+}
 
 /// Finds the token `raw` names. A person picks one when it isn't clear.
 priv fn find_listed(mut c: Client, raw: str, label: str, mut ask: Dialogue) -> Token
-    needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs } fails { Error }
+    needs { Rpc, Waiting, std.sys.Clock, std.sys.Tty, std.sys.Env, std.sys.Fs } fails { Error }
 {
     let listed: Vec<Token> = waiting_for("Reading the token list", { => try { c.get_all_tokens(true)? } })?
     let tokens = dedupe_tokens(listed)
     if exact_token(tokens, raw) is .Some(t) { return t }
     // The saved list may be older than the token.
-    if !raw.is_empty() && search_tokens(tokens, raw, 1).is_empty() && lists_age_ms() > 600_000 {
+    let named = (for t in tokens { if std.text.lower(t.symbol) == std.text.lower(raw.trim()) { break true } } else { false })
+    if !raw.is_empty() && !named && lists_age_ms() > LIST_DOUBT_MS {
         forget_lists()
         c.invalidate()
         let again: Vec<Token> = waiting_for("Looking for $raw", { => try { c.get_all_tokens(true)? } })?
@@ -121,7 +130,7 @@ priv fn find_listed(mut c: Client, raw: str, label: str, mut ask: Dialogue) -> T
     }
     if ask.interactive {
         let start = raw.clone()
-        if !raw.is_empty() && search_tokens(tokens, raw, 1).is_empty() { say_line("No listed token is called \"${terminal_text(raw)}\"."); start = "" }
+        if !raw.is_empty() && search_tokens(tokens, raw, 1).is_empty() { ask_text("No listed token is called \"${terminal_text(raw)}\".\n"); start = "" }
         ask.asked = true
         let .Some(t) = pick_token(label, tokens, start)? else { fail bad("cancelled") }
         return t
@@ -134,16 +143,26 @@ priv fn find_listed(mut c: Client, raw: str, label: str, mut ask: Dialogue) -> T
     fail bad(if same > 1 { "$same tokens are called \"$raw\": ${join(close, ", ")}. Give the 0x address of the one you mean." } else { "No listed token is called \"$raw\". Close matches: ${join(close, ", ")}." })
 }
 
+const LIST_DOUBT_MS: u64 = 600_000
+
+/// Reads the lists again when they're too old to know this address.
+priv fn find_address(mut c: Client, raw: str) needs { Rpc, Waiting, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let known: Option<Token> = waiting_for("Reading the token list", { => try { c.get_token(raw)? } })?
+    if known.is_some() || lists_age_ms() <= LIST_DOUBT_MS { return }
+    forget_lists()
+    c.invalidate()
+}
+
 /// Turns token symbols into addresses. Explicit addresses pass through, so an unlisted token can
 /// be used on purpose.
 pub fn settle_tokens(mut c: Client, action: Action, mut p: Params, mut m: Matches, mut ask: Dialogue)
-    needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs } fails { Error }
+    needs { Rpc, Waiting, std.sys.Clock, std.sys.Tty, std.sys.Env, std.sys.Fs } fails { Error }
 {
     for x in [("from_token", "Pay with"), ("to_token", "Receive"), ("token0", "First token"), ("token1", "Second token")] {
         let needed = action is .Swap | .Quote && (x.0 == "from_token" || x.0 == "to_token")
         if !p.has(x.0) && !needed { continue }
         let raw = p.text(x.0) ?? ""
-        if raw.starts_with("0x") { continue }
+        if raw.starts_with("0x") { find_address(mut c, raw)?; continue }
         let t = find_listed(mut c, raw, x.1, mut ask)?
         p.set(x.0, .Text(t.id_text()))
         m.values.insert(kebab(x.0), token_word(c.get_all_tokens(true)?, t))
@@ -152,9 +171,10 @@ pub fn settle_tokens(mut c: Client, action: Action, mut p: Params, mut m: Matche
 
 /// Asks how much to swap, showing what the wallet has.
 priv fn ask_swap_amount(mut c: Client, mut p: Params, mut m: Matches, account: Option<Address>, mut ask: Dialogue)
-    needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { Error }
+    needs { Rpc, Waiting, std.sys.Clock, std.sys.Tty } fails { Error }
 {
     if p.has("amount") || !ask.interactive { return }
+    refuse_raw(m)?
     let .Some(t) = c.get_token(p.text("from_token") ?? "")? else { return }
     let have = ""
     if account is .Some(_) {
@@ -170,7 +190,7 @@ priv fn ask_swap_amount(mut c: Client, mut p: Params, mut m: Matches, account: O
 }
 
 /// Says when the wallet can't pay for a swap, which the network would only report after signing.
-priv fn short_of(mut c: Client, p: Params, owner: Address) -> Option<str> needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+priv fn short_of(mut c: Client, p: Params, owner: Address) -> Option<str> needs { Rpc, Waiting, std.sys.Clock } {
     let found: Option<Option<str>> = try {
         let .Some(t) = c.get_token(p.text("from_token") ?? "")? else { return .None }
         let have: uint.U256 = waiting_for("Reading the balance", { => try { c.get_token_balance(t, .Some(owner))? } })?
@@ -182,7 +202,7 @@ priv fn short_of(mut c: Client, p: Params, owner: Address) -> Option<str> needs 
 
 /// Lets a person choose one of their positions that the action applies to.
 priv fn pick_position(mut c: Client, action: Action, mut p: Params, mut m: Matches, owner: Address, mut ask: Dialogue)
-    needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { Error }
+    needs { Rpc, Waiting, std.sys.Clock, std.sys.Tty } fails { Error }
 {
     let all = waiting_for("Reading your positions", { => try { c.get_positions(.Some(owner))? } })?
     let j = Json.new()
@@ -196,14 +216,14 @@ priv fn pick_position(mut c: Client, action: Action, mut p: Params, mut m: Match
     let fit_for: Vec<PositionLine> = []
     let filled: u64 = 0
     for l in lines {
-        if l.is_empty() || ((action is .Withdraw | .Stake) && l.holds == "-") { continue }
+        if l.is_empty() { continue }
         filled += 1
-        if l.staked == wants_staked { fit_for.push(l.clone()) }
+        if if wants_staked { l.staked } else if action is .ClaimFees { l.fees != "-" || l.free != "-" } else { l.free != "-" } { fit_for.push(l.clone()) }
     }
     if filled == 0 { fail bad("The positions of this wallet on ${chain_title(c.settings.chain_id)} are all empty.") }
     if fit_for.is_empty() { fail bad(if wants_staked { "None of your positions is staked. Stake one with: aero stake" } else { "All your positions are staked. Unstake one first with: aero unstake" }) }
     let titles: Vec<str> = []
-    for l in fit_for { titles.push("${if l.id == "0" { "" } else { "#${l.id}  " }}${l.pool}  ${l.holds}${if wants_staked && l.earned > 0.0 { "  earned ${amount_text(l.earned)}" } else { "" }}") }
+    for l in fit_for { titles.push("${if l.id == "0" { "" } else { "#${l.id}  " }}${l.pool}  ${if wants_staked || l.free == "-" { l.holds } else { l.free }}${if wants_staked && l.earned > 0.0 { "  earned ${amount_text(l.earned)}" } else { "" }}") }
     let chosen = fit_for[pick_from("Which position?", titles)?].clone()
     ask.asked = true
     p.set("pool", .Text(chosen.lp.clone()))
@@ -230,7 +250,7 @@ priv fn price_word(x: f64) -> str { trim_zeros(fixed(x, if x >= 100.0 { 2 } else
 
 /// Fills a deposit from `0xPOOL 100 USDC`, asking a person for the pool, amount and range it lacks.
 priv fn complete_deposit(mut c: Client, mut p: Params, mut m: Matches, mut ask: Dialogue)
-    needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs } fails { Error }
+    needs { Rpc, Waiting, std.sys.Clock, std.sys.Tty, std.sys.Env, std.sys.Fs } fails { Error }
 {
     if p.has("token0") || p.has("token1") { return }
     if !p.has("pool") {
@@ -239,14 +259,15 @@ priv fn complete_deposit(mut c: Client, mut p: Params, mut m: Matches, mut ask: 
         if !ask.interactive { fail bad("Say which $first/$second pool. Find its address with: aero pools $first $second") }
         let a = find_listed(mut c, first, "First token of the pool", mut ask)?
         let b = find_listed(mut c, second, "Second token of the pool", mut ask)?
-        let found: Option<Vec<Pool>> = waiting_for("Finding ${a.symbol}/${b.symbol} pools", { => try { few_pools(mut c, [a.address, b.address], .None)? } })?
+        let names = "${terminal_text(a.symbol)}/${terminal_text(b.symbol)}"
+        let found: Option<Vec<Pool>> = waiting_for("Finding $names pools", { => try { few_pools(mut c, [a.address, b.address], .None)? } })?
         let pools = found ?? []
         if found.is_none() {
-            for x in waiting_for("Finding ${a.symbol}/${b.symbol} pools", { => try { c.get_pools()? } })?.view_of() {
+            for x in waiting_for("Finding $names pools", { => try { c.get_pools()? } })?.view_of() {
                 if (x.token0.address == a.address && x.token1.address == b.address) || (x.token0.address == b.address && x.token1.address == a.address) { pools.push(x.clone()) }
             }
         }
-        if pools.is_empty() { fail bad("There is no ${a.symbol}/${b.symbol} pool yet. To create one, see: aero deposit --help") }
+        if pools.is_empty() { fail bad("There is no $names pool yet. To create one, see: aero deposit --help") }
         pools.sort_by { x, y => descending(x.tvl, y.tvl) }
         let titles: Vec<str> = []
         for x in pools { titles.push("${fit(x.symbol, 26)} ${fit(format_usd(x.tvl), 10)} ${short_address(x.lp)}") }
@@ -257,6 +278,7 @@ priv fn complete_deposit(mut c: Client, mut p: Params, mut m: Matches, mut ask: 
     }
     let given = p.has("amount0") || p.has("amount1")
     if given { return }
+    refuse_raw(m)?
     let address = Address.parse(p.text("pool") ?? "")?
     let .Some(pool) = waiting_for("Reading the pool", { => aim_request(mut c, p); try { c.get_pool_by_address(address)? } })? else { fail bad("There is no pool at ${address.text()} on ${chain_title(c.settings.chain_id)}. Find one with: aero pools ETH USDC") }
     let s0 = terminal_text(pool.token0.symbol)
@@ -265,7 +287,9 @@ priv fn complete_deposit(mut c: Client, mut p: Params, mut m: Matches, mut ask: 
         if !ask.interactive { fail bad("Say how much to add, in one of the pool's tokens: aero deposit ${address.text()} 100 $s1") }
         let which = pick_from("Give the amount in which token?", [s0.clone(), s1.clone()])?
         let name = if which == 0 { s0.clone() } else { s1.clone() }
-        m.values.insert("side-token", name.clone())
+        let id = if which == 0 { pool.token0.address.text() } else { pool.token1.address.text() }
+        // The address stays exact when the symbol has odd characters or both tokens share it.
+        m.values.insert("side-token", if name == (if which == 0 { pool.token0.symbol.clone() } else { pool.token1.symbol.clone() }) && s0 != s1 && !name.contains(" ") { name.clone() } else { id })
         m.values.insert("side-amount", ask_amount("How much $name?")?)
         ask.asked = true
     }
@@ -278,8 +302,8 @@ priv fn complete_deposit(mut c: Client, mut p: Params, mut m: Matches, mut ask: 
     if pool.is_cl() && !p.has("price_lower") && !p.has("price_upper") && !p.has("tick_lower") && !p.has("tick_upper") {
         let now = price_now(pool)
         let about = "1 $s0 = ${amount_text(now)} $s1 now"
-        if !ask.interactive { fail bad("${pool.symbol} is a concentrated pool, so it needs a price range ($about). For 10% either way, add: --price-lower ${price_word(now * 0.9)} --price-upper ${price_word(now * 1.1)}") }
-        say_line("This pool needs a price range. $about.")
+        if !ask.interactive { fail bad("${terminal_text(pool.symbol)} is a concentrated pool, so it needs a price range ($about). For 10% either way, add: --price-lower ${price_word(now * 0.9)} --price-upper ${price_word(now * 1.1)}") }
+        ask_text("This pool needs a price range. $about.\n")
         let i = pick_from("How wide?", ["5% either way", "10% either way", "20% either way", "50% either way", "Choose the prices"])?
         let lower = now
         let upper = now

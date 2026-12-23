@@ -34,6 +34,7 @@ pub fn amount_text(x: f64) -> str {
     let a = if x < 0.0 { 0.0 - x } else { x }
     if !x.is_finite() { return "-" }
     if a == 0.0 { return "0" }
+    if a >= 1.0e15 { return js_num(x) }
     if a >= 1000.0 { return grouped(fixed(x, 2)) }
     if a >= 1.0 { return trim_zeros(fixed(x, 4)) }
     let digits: u64 = 5
@@ -45,6 +46,7 @@ pub fn amount_text(x: f64) -> str {
 
 pub fn usd_text(x: f64) -> str {
     if x > 0.0 && x < 0.01 { return "under $$0.01" }
+    if x >= 1.0e15 { return "$$${js_num(x)}" }
     if x >= 1_000_000.0 { return format_usd(x) }
     "$$${grouped(fixed(x, 2))}"
 }
@@ -159,7 +161,7 @@ priv fn two_amounts(a: f64, sa: str, b: f64, sb: str) -> str {
 }
 
 /// One position as people talk about it.
-pub struct PositionLine { pub id: str, pub lp: str, pub pool: str, pub holds: str, pub staked: bool, pub earned: f64, pub fees: str }
+pub struct PositionLine { pub id: str, pub lp: str, pub pool: str, pub holds: str, pub staked: bool, pub earned: f64, pub fees: str, pub free: str }
 
 pub fn position_lines(json: str) -> Vec<PositionLine> fails { std.json.Bad } {
     let out: Vec<PositionLine> = []
@@ -176,6 +178,7 @@ pub fn position_lines(json: str) -> Vec<PositionLine> fails { std.json.Bad } {
             id: x.str_or("id", "0")?, lp: pool.str_or("lp", "")?, pool: pool.str_or("symbol", "?")?,
             holds: two_amounts(units_of(x.str_or("amount_token0", "0")?, d0) + units_of(x.str_or("staked_token0", "0")?, d0), s0, units_of(x.str_or("amount_token1", "0")?, d1) + units_of(x.str_or("staked_token1", "0")?, d1), s1),
             staked: x.str_or("staked", "0")? != "0", earned: units_of(x.str_or("emissions_earned", "0")?, 18),
+            free: two_amounts(units_of(x.str_or("amount_token0", "0")?, d0), s0, units_of(x.str_or("amount_token1", "0")?, d1), s1),
             fees: two_amounts(units_of(x.str_or("unstaked_earned0", "0")?, d0), s0, units_of(x.str_or("unstaked_earned1", "0")?, d1), s1),
         })
     }
@@ -194,7 +197,7 @@ priv fn positions_text(s: Style, json: str, chain: u64) -> str fails { std.json.
     let rows: Vec<Vec<Cell>> = []
     let reward = if chain == 8453 { "AERO" } else { "VELO" }
     let empty: u64 = 0
-    for p in list { if p.is_empty() { empty += 1; continue }; rows.push([c_in(CYAN, p.name()), c_of(p.pool), c_of(p.holds), if p.staked { c_in(GREEN, "staked") } else { c_in(DIM, "unstaked") }, c_of(if p.earned > 0.0 { "${amount_text(p.earned)} $reward" } else { p.fees })]) }
+    for p in list { if p.is_empty() { empty += 1; continue }; rows.push([c_in(CYAN, p.name()), c_of(p.pool), c_of(p.holds), if p.staked { c_in(GREEN, if p.free == "-" { "staked" } else { "partly staked" }) } else { c_in(DIM, "unstaked") }, c_of(if p.earned > 0.0 { "${amount_text(p.earned)} $reward" } else { p.fees })]) }
     let shown = table_text(s, [left("POSITION"), left("POOL"), left("HOLDS"), left("STATE"), left("TO CLAIM")], rows)
     let note = if empty == 0 { "" } else { "$empty empty position${if empty == 1 { "" } else { "s" }}${if rows.is_empty() { " and nothing else" } else { " left out" }}." }
     if rows.is_empty() { return note }
@@ -399,7 +402,11 @@ priv fn plan_facts(action: Action, json: str, summary: [str]) -> Vec<(str, Cell)
             if gap is .Some(k) { value = "${amount_text(js_number(cut(value, 0, k)))}${cut(value, k, value.len())}" }
         }
         if name == "slippage" { value = "${trim_zeros(fixed(js_number(value) * 100.0, 3))}%" }
-        if name == "duration" { value = "${trim_zeros(fixed(js_number(cut(value, 0, value.len() - 1)) / 604_800.0, 1))} weeks" }
+        if name == "duration" {
+            // The contract counts whole weeks.
+            let weeks = std.f64.floor(js_number(cut(value, 0, value.len() - 1)) / 604_800.0)
+            value = if weeks < 1.0 { "${cut(value, 0, value.len() - 1)} seconds, less than the one week a lock needs" } else { "${js_num(weeks)} week${if weeks == 1.0 { "" } else { "s" }}" }
+        }
         let label = match name {
             "pool" => "Pool", "position" => "Position", "token0 asset" => "First token", "token1 asset" => "Second token", "lock" => "You lock", "duration" => "For"
             "amount0" | "amount1" => if action is .Withdraw { "You receive" } else { "You add" }
