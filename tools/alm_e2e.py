@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Runs the ALM of both CLIs, with --execute, against local stub chains and compares everything.
 
-usage: alm_e2e.py [--only TEXT] [--shard I/N] [--verbose]
+usage: alm_e2e.py --sign [--only TEXT] [--shard I/N] [--verbose]
 
 Shards use separate ports, so they can run at the same time.
 Each CLI gets its own tools/alm_stub.ts, the same clock and the same throwaway wallet. Output, exit
-codes, sent transactions, saved state and journals must match. Random ids are numbered in order.
+codes, sent transactions, saved state and journals must match. The ALM only runs on real chains, so
+these transactions are signed for Base with a public test phrase and handed to a stub. `--sign` says
+you accept that; nothing reaches a network. Random ids are numbered in order.
 """
 import json, os, pty, re, select, shutil, subprocess, sys, tempfile, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -154,6 +156,7 @@ def report(case, ts, blood, clis, verbose):
 
 def main():
     args = sys.argv[1:]
+    if '--sign' not in args: sys.exit('This signs Base transactions with a public test phrase, for a local stub. Pass --sign to allow it.')
     only = args[args.index('--only') + 1] if '--only' in args else ''
     shard, shards = map(int, (args[args.index('--shard') + 1] if '--shard' in args else '0/1').split('/'))
     cases = [c for c in CASES if only in c['name']][shard::shards]

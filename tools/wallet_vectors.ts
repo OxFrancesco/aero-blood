@@ -60,8 +60,8 @@ test "signs the same transactions as viem" {
         let to = Address.parse("0xcaf22ce31298cf2bf1d152862f80216478ad7c67")?
 `
 for (const t of txs) {
-  const s = await a.signTransaction({ chainId: 8453, type: 'eip1559', nonce: t.nonce, maxPriorityFeePerGas: t.tip, maxFeePerGas: t.max, gas: t.gas, to: '0xcaf22ce31298cf2bf1d152862f80216478ad7c67', value: t.value, data: t.data })
-  o += `        let t${t.nonce} = sign_fee_tx(FeeTx { chain_id: 8453, nonce: n_u(${t.nonce}), max_priority_fee: n_u(${t.tip}), max_fee: n_u(${t.max}), gas: n_u(${t.gas}), to, value: n_u(${t.value}), data: unhex(std.bytes.of_str(${q(t.data)}))? }, key)?
+  const s = await a.signTransaction({ chainId: 31337, type: 'eip1559', nonce: t.nonce, maxPriorityFeePerGas: t.tip, maxFeePerGas: t.max, gas: t.gas, to: '0xcaf22ce31298cf2bf1d152862f80216478ad7c67', value: t.value, data: t.data })
+  o += `        let t${t.nonce} = sign_fee_tx(FeeTx { chain_id: 31337, nonce: n_u(${t.nonce}), max_priority_fee: n_u(${t.tip}), max_fee: n_u(${t.max}), gas: n_u(${t.gas}), to, value: n_u(${t.value}), data: unhex(std.bytes.of_str(${q(t.data)}))? }, key)?
         assert hex(t${t.nonce}.0) == ${q(s)}
         assert hex(t${t.nonce}.1) == ${q(keccak256(s))}\n`
 }

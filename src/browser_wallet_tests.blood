@@ -1,0 +1,323 @@
+namespace aero
+
+// A scripted client plays the page, and others play a hostile site, a second tab and a program
+// that guesses. No browser and no real wallet is involved.
+
+const PAGE_ACCOUNT: str = "0x1111111111111111111111111111111111111111"
+const OTHER_ACCOUNT: str = "0x2222222222222222222222222222222222222222"
+
+bundle TestIo = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, Stop.Never,
+    std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio,
+}
+bundle TestNet = { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+priv fn test_tx() -> Tx fails { Error } { Tx { from: Address.parse(PAGE_ACCOUNT)?, to: Address.parse(OTHER_ACCOUNT)?, data: [0x12, 0x34], value: u(15) } }
+priv fn soon() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + 3_000_000_000 }
+
+/// Serves `b` until `done` is set by the client on the other thread.
+priv fn serve_until(mut b: Bridge, done: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while !done.load(.Acquire) && std.sys.Clock.now() < until { let _ = b.pump(5) }
+}
+
+/// Sends raw bytes and returns everything the server answers.
+priv fn raw_request(port: u16, text: str) -> str needs { std.sys.Net } {
+    let reply = std.bytes.Bytes.new()
+    let _done: Option<()> = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, std.bytes.of_str(text))?
+        while std.sys.Net.recv_upto(fd, mut reply, 65_536)? > 0 {}
+    }
+    std.text.from_utf8_lossy(reply)
+}
+
+/// The status and code a refused or closed client sees, or the text it got.
+priv fn page_dial(port: u16, headers: [(str, str)]) -> Result<http.WsConn, str> needs { TestNet } {
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 3000 }
+    let got: Result<http.WsConn, http.WsConnError> = try http.WsConn.connect("ws://127.0.0.1:$port/bridge", headers, .None, config)
+    match move got {
+        .Ok(c) => .Ok(move c)
+        .Err(.Protocol(.BadUpgrade { status, .. })) => .Err("$status")
+        .Err(_) => .Err("failed")
+    }
+}
+
+priv fn page_read(mut c: http.WsConn) -> str needs { TestNet } {
+    loop {
+        let event: Option<http.WsEvent> = c.next_event(soon()) ?? return "failed"
+        match event {
+            .Some(.Message(.Text(text))) => return text.clone()
+            .Some(.Closed(.Clean(.Status { code, .. }))) => return "$code"
+            .Some(.Ping(_)) | .Some(.Pong(_)) => continue
+            _ => return "gone"
+        }
+    }
+}
+
+priv fn page_say(mut c: http.WsConn, text: str) needs { TestNet } { let _sent: Option<()> = try { c.send_text(text, soon())? } }
+
+/// What a client that says one thing gets back.
+priv fn say_once(port: u16, headers: [(str, str)], text: str) -> str needs { TestNet } {
+    match move page_dial(port, headers) {
+        .Err(why) => why
+        .Ok(c) => {
+            page_say(mut c, text)
+            let answer = page_read(mut c)
+            c.abort()
+            answer
+        }
+    }
+}
+
+priv fn login_text(token: str) -> str { "{\"kind\":\"authenticate\",\"token\":\"$token\"}" }
+priv fn connected_text(account: str) -> str { "{\"kind\":\"connected\",\"address\":\"$account\",\"peer\":\"Test wallet\"}" }
+
+/// A page that logged in and offered `account`.
+priv fn page_open(port: u16, token: str, account: str) -> Option<http.WsConn> needs { TestNet } {
+    match move page_dial(port, [("Origin", "http://127.0.0.1:$port")]) {
+        .Err(_) => .None
+        .Ok(c) => {
+            page_say(mut c, login_text(token))
+            let _ = page_read(mut c)
+            page_say(mut c, connected_text(account))
+            .Some(move c)
+        }
+    }
+}
+
+priv fn request_id(text: str) -> str { std.json.Cursor.new(std.bytes.of_str(text)).str_or("id", "") ?? "" }
+
+// Attacks from outside the page
+
+priv fn try_http(port: u16, token: str, done: std.sync.Atomic<bool>) -> Vec<str> needs { std.sys.Net } {
+    let host = "Host: 127.0.0.1:$port\r\n"
+    let out: Vec<str> = [
+        raw_request(port, "GET / HTTP/1.1\r\n$host\r\n"),
+        raw_request(port, "GET /wallet.js HTTP/1.1\r\n$host\r\n"),
+        raw_request(port, "POST / HTTP/1.1\r\n${host}Content-Length: 0\r\n\r\n"),
+        raw_request(port, "GET / HTTP/1.1\r\nHost: attacker.example\r\n\r\n"),
+        raw_request(port, "GET / HTTP/1.1\r\nHost: localhost:$port\r\n\r\n"),
+        raw_request(port, "GET http://attacker.example/ HTTP/1.1\r\n$host\r\n"),
+        raw_request(port, "GET / HTTP/1.1\r\n${host}Sec-Fetch-Site: cross-site\r\n\r\n"),
+        raw_request(port, "GET /secret HTTP/1.1\r\n$host\r\n"),
+        raw_request(port, "GET /bridge HTTP/1.1\r\n${host}Origin: http://127.0.0.1:$port\r\n\r\n"),
+        raw_request(port, "nonsense\r\n\r\n"),
+    ]
+    done.store(true, .Release)
+    out
+}
+
+test "serves the page with strict headers and refuses other hosts, methods and sites" {
+    provide { TestIo, std.tasks.PoolTasks } {
+        let b = Bridge.open(8453, .None)?
+        defer b.close("done")
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let port = b.port
+        let token = b.token.clone()
+        let got = scope {
+            let t = fork { try_http(port, token, done) }
+            serve_until(mut b, done)
+            std.tasks.Task.join_ok(move t)
+        }
+        assert got[0].starts_with("HTTP/1.1 200") && got[0].contains("Connect a browser wallet")
+        assert got[0].contains("Cache-Control: no-store\r\n") && got[0].contains("Referrer-Policy: no-referrer\r\n")
+        assert got[0].contains("default-src 'none'") && got[0].contains("frame-ancestors 'none'")
+        assert !got[0].contains(token) && !got[1].contains(token)
+        assert got[1].starts_with("HTTP/1.1 200") && got[1].contains("Content-Type: text/javascript") && got[1].contains("eip6963:requestProvider")
+        let statuses: Vec<str> = [cut(got[i], 9, 12) for i in 2..10]
+        assert statuses == ["405", "403", "403", "403", "403", "404", "400", "400"]
+    }
+}
+
+priv fn try_sockets(port: u16, token: str, done: std.sync.Atomic<bool>) -> Vec<str> needs { TestNet } {
+    let origin: [(str, str); 1] = [("Origin", "http://127.0.0.1:$port")]
+    let out: Vec<str> = [
+        say_once(port, [("Origin", "https://attacker.example")], login_text(token)),
+        say_once(port, [("Origin", "http://localhost:$port")], login_text(token)),
+        say_once(port, [], login_text(token)),
+        say_once(port, origin, login_text("wrong")),
+        say_once(port, origin, login_text(cut(token, 0, 63))),
+        say_once(port, origin, connected_text(PAGE_ACCOUNT)),
+        say_once(port, origin, "not json"),
+        say_once(port, origin, login_text(std.enc.hex_str([0u8; 5000]))),
+    ]
+    done.store(true, .Release)
+    out
+}
+
+test "refuses sockets with a wrong origin or token" {
+    provide { TestIo, std.tasks.PoolTasks } {
+        let b = Bridge.open(8453, .None)?
+        defer b.close("done")
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let port = b.port
+        let token = b.token.clone()
+        let got = scope {
+            let t = fork { try_sockets(port, token, done) }
+            serve_until(mut b, done)
+            std.tasks.Task.join_ok(move t)
+        }
+        assert got == ["403", "403", "403", "1008", "1008", "1008", "1008", "1009"]
+        assert b.account().is_none() && b.why_stopped().is_empty()
+    }
+}
+
+priv fn silent(port: u16, done: std.sync.Atomic<bool>) -> Vec<str> needs { TestNet } {
+    let origin: [(str, str); 1] = [("Origin", "http://127.0.0.1:$port")]
+    let out: Vec<str> = []
+    let kept: Vec<http.WsConn> = Vec.new_linear()
+    for _ in 0..4 { match move page_dial(port, origin) { .Ok(c) => kept.push_linear(move c), .Err(why) => out.push(why) } }
+    match move page_dial(port, origin) { .Ok(c) => { c.abort(); out.push("open") }, .Err(why) => out.push(why) }
+    kept.drain_with { move c =>
+        out.push(page_read(mut c))
+        c.abort()
+    }
+    done.store(true, .Release)
+    out
+}
+
+test "limits sockets that never log in, and drops them" {
+    provide { TestIo, std.tasks.PoolTasks } {
+        let b = Bridge.open(8453, .None)?
+        b.login_ns = 400_000_000
+        defer b.close("done")
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let port = b.port
+        let got = scope {
+            let t = fork { silent(port, done) }
+            serve_until(mut b, done)
+            std.tasks.Task.join_ok(move t)
+        }
+        assert got == ["403", "1008", "1008", "1008", "1008"]
+    }
+}
+
+// The page
+
+/// Answers requests as `script` says, one entry each: `send`, `reject`, `fail`, `twice`, `leave`, `switch` or `ignore`.
+/// Returns what the page was asked, and what a second tab got meanwhile.
+priv fn play_page(port: u16, token: str, account: str, script: [str]) -> Vec<str> needs { TestNet } {
+    let out: Vec<str> = []
+    let c = page_open(port, token, account) ?? return ["no page"]
+    out.push(say_once(port, [("Origin", "http://127.0.0.1:$port")], login_text(token)))
+    let hash = "0x${std.enc.hex_str([0xabu8; 32])}"
+    for step in script {
+        if step == "switch-first" { page_say(mut c, "{\"kind\":\"disconnect\"}"); break }
+        let text = page_read(mut c)
+        out.push(text.clone())
+        let id = request_id(text)
+        if id.is_empty() { break }
+        if step == "send" || step == "twice" {
+            page_say(mut c, "{\"kind\":\"result\",\"id\":\"unrelated\",\"hash\":\"0x${std.enc.hex_str([0xcdu8; 32])}\"}")
+            page_say(mut c, "{\"kind\":\"result\",\"id\":\"$id\",\"hash\":\"$hash\"}")
+            if step == "twice" { page_say(mut c, "{\"kind\":\"error\",\"id\":\"$id\",\"message\":\"late\",\"notSubmitted\":true}") }
+        } else if step == "reject" { page_say(mut c, "{\"kind\":\"error\",\"id\":\"$id\",\"message\":\"User rejected\\u001b[2J\",\"notSubmitted\":true}") }
+        else if step == "fail" { page_say(mut c, "{\"kind\":\"error\",\"id\":\"$id\",\"message\":\"Lost\"}") }
+        else if step == "leave" { break }
+        else if step == "switch" { page_say(mut c, "{\"kind\":\"disconnect\"}"); break }
+    }
+    out.push(page_read(mut c))
+    c.abort()
+    out
+}
+
+/// Runs `script` on the page while the bridge asks for one transaction per step.
+priv fn answers(script: Vec<str>, wait_ms: u64, account: str) -> (Vec<Answer>, Vec<str>, bool) needs { TestNet, Stop, WalletIo, std.tasks.Tasks } fails { Error } {
+    let b = Bridge.open(8453, .None)?
+    defer b.close("done")
+    let port = b.port
+    let token = b.token.clone()
+    let tx = test_tx()?
+    let got: Vec<Answer> = []
+    let seen = scope {
+        let t = fork { play_page(port, token, account, script) }
+        let _ready: Option<Address> = try { b.connected(3000)? }
+        for step in script { if step != "switch-first" { got.push(b.ask(tx, 8453, wait_ms)) } }
+        if script.contains("switch-first") { while b.why_stopped().is_empty() { let _ = b.pump(5) } }
+        bridge_stop(mut b, "done")
+        for _ in 0..20 { let _ = b.pump(5) }
+        std.tasks.Task.join_ok(move t)
+    }
+    (got, seen, b.ended)
+}
+
+test "hands over the exact transaction once and takes only its own answer" {
+    provide { TestIo, std.tasks.PoolTasks } {
+        let run = answers(["twice", "send"], 3000, PAGE_ACCOUNT)?
+        let hash = "0x${std.enc.hex_str([0xabu8; 32])}"
+        for a in run.0 { assert (if a is .Sent(h) { h.clone() } else { "" }) == hash }
+        assert run.0.len() == 2
+        // The second tab is refused while the page is connected.
+        assert run.1[0] == "403"
+        assert run.1[1].contains("\"chainId\":8453,\"transaction\":{\"from\":\"$PAGE_ACCOUNT\",\"to\":\"$OTHER_ACCOUNT\",\"data\":\"0x1234\",\"value\":\"0xf\"}")
+        assert request_id(run.1[1]) != request_id(run.1[2])
+    }
+}
+
+test "tells a refusal from an unknown outcome" {
+    provide { TestIo, std.tasks.PoolTasks } {
+        let run = answers(["reject", "fail"], 3000, PAGE_ACCOUNT)?
+        assert (if run.0[0] is .Refused(why) { why.clone() } else { "" }) == "User rejected\\u001b[2J"
+        assert run.0[1] is .Unknown(_)
+    }
+}
+
+test "a page that leaves or stays silent ends the connection without another request" {
+    provide { TestIo, std.tasks.PoolTasks } {
+        for step in ["leave", "ignore"] {
+            let run = answers([step.clone(), "send"], 300, PAGE_ACCOUNT)?
+            assert (if run.0[0] is .Unknown(why) { why.contains("may have been submitted") } else { false })
+            assert (if run.0[1] is .Refused(why) { why.contains("disconnected") } else { false })
+        }
+    }
+}
+
+test "an account change ends the connection before the next request" {
+    provide { TestIo, std.tasks.PoolTasks } {
+        let run = answers(["switch-first"], 300, PAGE_ACCOUNT)?
+        assert run.2
+        let middle = answers(["switch", "send"], 3000, PAGE_ACCOUNT)?
+        assert middle.2 && middle.0[0] is .Unknown(_) && middle.0[1] is .Refused(_)
+    }
+}
+
+priv fn offer(port: u16, token: str, account: str) -> str needs { TestNet } {
+    let c = page_open(port, token, account) ?? return "no page"
+    let answer = page_read(mut c)
+    c.abort()
+    answer
+}
+
+test "refuses another account, sender or chain without asking the wallet" {
+    provide { TestIo, std.tasks.PoolTasks } {
+        let b = Bridge.open(8453, .Some(Address.parse(OTHER_ACCOUNT)?))?
+        defer b.close("done")
+        let port = b.port
+        let token = b.token.clone()
+        let got = scope {
+            let t = fork { offer(port, token, PAGE_ACCOUNT) }
+            let connected: Result<Address, Error> = try b.connected(3000)
+            assert (if connected is .Err(e) { e.message.contains("reviewed sender") } else { false })
+            for _ in 0..20 { let _ = b.pump(5) }
+            std.tasks.Task.join_ok(move t)
+        }
+        assert got.contains("\"kind\":\"disconnect\"")
+        let c = Bridge.open(8453, .None)?
+        defer c.close("done")
+        c.address = .Some(Address.parse(PAGE_ACCOUNT)?)
+        let tx = test_tx()?
+        assert c.ask(Tx { from: tx.to, ..tx.clone() }, 8453, 100) is .Refused(_)
+        assert c.ask(tx, 1, 100) is .Refused(_)
+    }
+}
+
+test "gives up when nobody connects" {
+    provide { TestIo } {
+        let b = Bridge.open(8453, .None)?
+        defer b.close("done")
+        let connected: Result<Address, Error> = try b.connected(20)
+        assert (if connected is .Err(e) { e.message.contains("timed out") } else { false })
+    }
+}

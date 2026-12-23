@@ -195,6 +195,9 @@ pub struct App {
     pub passphrase: str = ""
     pub address: Address = ADDRESS_ZERO
     pub sealing: bool = false
+    /// The task that waits for an external wallet, and what it has said.
+    pub connecting: u64 = 0
+    pub connect_log: Vec<str> = []
 }
 
 pub fn App.top(a: App) -> u64 { a.screens.len() - 1 }
@@ -639,9 +642,8 @@ priv fn App.sign(mut a: App) {
         return
     }
     if a.now >= plan.expires_ms { a.toast(.Warning, "Plan expired", "Go back and build it again"); return }
-    if a.wallet is .Some(w) {
-        if !(w is .Local(_)) { a.toast(.Warning, "Wallet not supported here", "Use the CLI to sign with this wallet"); return }
-    }
+    // An external wallet asks for approval itself.
+    if a.wallet is .Some(w) { if !(w is .Local(_)) { a.send(""); return } }
     a.open(Dialog { kind: .Prompt, title: "Unlock wallet", message: "Passphrase to sign ${plan.steps.len()} transaction${if plan.steps.len() == 1 { "" } else { "s" }}", purpose: .Unlock, mask: true })
 }
 
@@ -868,6 +870,8 @@ priv fn App.press_editor(mut a: App, k: Press) needs { std.sys.Env, std.sys.Fs, 
 
 pub fn App.wallet_menu(a: App) -> Vec<Item> {
     let out: Vec<Item> = [
+        Item { label: "Connect browser wallet", detail: "Rabby or another browser extension", value: "browser" },
+        Item { label: "Connect WalletConnect", detail: "pair a phone wallet with a QR code", value: "phone" },
         Item { label: "Create local wallet", detail: "new recovery phrase, encrypted with a passphrase", value: "create" },
         Item { label: "Restore local wallet", detail: "import an existing recovery phrase", value: "restore" },
     ]
@@ -916,6 +920,10 @@ priv fn App.choose_passphrase(mut a: App) needs { std.sys.Env } {
 priv fn App.wallet_action(mut a: App, name: str) needs { Curve, std.sys.Random } {
     if a.sealing { a.toast(.Info, "Encrypting the wallet", "This takes a moment"); return }
     match name {
+        "browser" | "phone" => {
+            a.connect_log.clear()
+            a.connecting = a.ask(0, true, .Connect { browser: name == "browser" })
+        }
         "create" | "restore" => {
             let restore = name == "restore"
             if a.local.is_some() || !a.wallet_error.is_empty() {
@@ -972,14 +980,12 @@ priv fn App.confirmed(mut a: App, purpose: Purpose) needs { Curve, std.sys.Env, 
         }
         .Overwrite(restore) => a.start_wallet(restore)
         .UseAddress | .ShowWords => a.choose_passphrase()
-        .DropWallet | .Disconnect => {
-            let files = if purpose is .DropWallet { ["wallet.enc", "wallet.enc"] } else { ["browser-wallet.json", "walletconnect-session.json"] }
-            for f in files {
-                let done: Result<bool, Error> = try remove_wallet_file(f)
-                if done is .Err(e) { a.toast(.Error, "Can't remove the wallet", e.message); return }
-            }
+        .Disconnect => { let _ = a.ask(0, true, .Disconnect) }
+        .DropWallet => {
+            let done: Result<bool, Error> = try remove_wallet_file("wallet.enc")
+            if done is .Err(e) { a.toast(.Error, "Can't remove the wallet", e.message); return }
             let _ = a.refresh_wallet()
-            a.toast(.Info, if purpose is .DropWallet { "Wallet deleted" } else { "Disconnected" }, "")
+            a.toast(.Info, "Wallet deleted", "")
         }
         _ => {}
     }
@@ -1240,6 +1246,12 @@ pub fn App.press(mut a: App, k: Press) needs { Curve, std.sys.Env, std.sys.Fs, s
         .Analytics => a.press_analytics(k)
         .Form => a.press_form(k)
         .Wallet => {
+            if a.connecting > 0 {
+                if k is .Escape { a.stop = a.connecting; a.connecting = 0 }
+                if k is .Down { a.screens[at].scroll += 1 }
+                if k is .Up && a.screens[at].scroll > 0 { a.screens[at].scroll -= 1 }
+                return
+            }
             let items = a.wallet_menu()
             let i = std.num.min(a.screens[at].cursor, items.len() - 1)
             match k {
@@ -1297,7 +1309,14 @@ pub fn App.receive(mut a: App, m: Message) needs { std.sys.Env, std.sys.Fs } {
             a.toast(.Success, "Wallet saved", "${short_address(address)}, encrypted on this computer")
             return
         }
+        .Linked(peer) => {
+            if m.id == a.connecting { a.connecting = 0 }
+            let _ = a.refresh_wallet()
+            a.toast(.Success, if peer.is_empty() { "Disconnected" } else { "Wallet connected" }, peer)
+            return
+        }
         .Failed(message) => {
+            if m.id == a.connecting && m.id > 0 { a.connecting = 0; a.toast(.Error, "Connection failed", message); return }
             if name == "seal" { a.sealing = false; a.toast(.Error, "Can't save the wallet", message); return }
             if form is .Some(i) {
                 if a.screens[i].stage is .Sending { a.busy = false; a.screens[i].stage = .Plan; a.toast(.Error, "Broadcast failed", message) }

@@ -264,7 +264,9 @@ priv fn send_phase(mut e: AlmEngine, i: u64, symbol: str, phase: str, txs: [Tx])
     put_cycle(mut e, i, move cycle)?
     save_execution(plan)?
     alm_log("[$symbol] $phase: sending $count tx(s)")
-    let hashes = send_guarded_plan(mut plan, url, key, { => (try guarded_tick(mut e, i)).err() }, { line => alm_log("[$symbol] $line") })?
+    let hashes = provide { Stop.Never } {
+        send_guarded_plan(mut plan, url, "local wallet", .Some(key), { ask => if ask is .Wait(ms) { pause(ms) }; .Waited }, { => (try guarded_tick(mut e, i)).err() }, { line => alm_log("[$symbol] $line") })?
+    }
     // Everything read before this phase is out of date.
     e.client.invalidate()
     e.slots[i].snapshot = .None

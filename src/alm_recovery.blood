@@ -52,7 +52,7 @@ priv fn cycle_execution(c: AlmCycle, id: str) -> Execution needs { std.sys.Env, 
 }
 
 /// Records what the chain says about one phase's submitted steps.
-priv fn reconcile_phase(c: AlmCycle, id: str, url: str) -> Execution needs { Rpc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+priv fn reconcile_phase(c: AlmCycle, id: str, url: str) -> Execution needs { Rpc, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let _ = cycle_execution(c, id)?
     let lock = lock_wallet(c.chain, c.wallet)?
     defer unlock_wallet(lock)
@@ -71,7 +71,7 @@ priv fn reconcile_phase(c: AlmCycle, id: str, url: str) -> Execution needs { Rpc
 }
 
 /// Checks every phase of a cycle against its receipts. The cycle itself stays unfinished.
-pub fn reconcile_cycle(c: AlmCycle, url: str) -> Vec<Execution> needs { Rpc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+pub fn reconcile_cycle(c: AlmCycle, url: str) -> Vec<Execution> needs { std.sys.Process, Rpc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     if quantity(url, "eth_chainId", "[]")? != u(c.chain) { fail bad("Recovery RPC chain differs from the ALM cycle") }
     let out: Vec<Execution> = []
     for p in c.phases { out.push(reconcile_phase(c, p.text, url)?) }
@@ -79,7 +79,7 @@ pub fn reconcile_cycle(c: AlmCycle, url: str) -> Vec<Execution> needs { Rpc, std
 }
 
 /// Marks a cycle as repaired by hand and cancels the steps that were never sent.
-pub fn resolve_cycle(c: AlmCycle, note: str) -> AlmCycle needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+pub fn resolve_cycle(c: AlmCycle, note: str) -> AlmCycle needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     if !(c.status is .Active) { fail bad("ALM cycle is not active") }
     let reason = note.trim().clone()
     if reason.is_empty() { fail bad("A recovery note describing the manually verified outcome is required") }

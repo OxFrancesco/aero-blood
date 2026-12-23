@@ -38,10 +38,12 @@ priv fn require_tty() needs { std.sys.Stdio } fails { Error } {
     if !std.sys.Stdio.is_tty(0) { fail bad("this command needs an interactive terminal") }
 }
 
-/// Runs `step` for each key until it returns true. The terminal is always restored.
-priv fn read_keys(step: (Key) -> bool) needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
+/// Shows `question` and runs `step` for each key until it returns true. The terminal is always
+/// restored. Raw mode starts first: switching discards what was typed, and until then keys echo.
+priv fn read_keys(question: str, step: (Key) -> bool) needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
     let saved = enter_raw()?
     defer restore_tty(saved)
+    say(question)
     let pending = std.bytes.Bytes.new()
     loop {
         pending.clear()
@@ -58,7 +60,7 @@ priv fn read_keys(step: (Key) -> bool) needs { std.sys.Stdio, std.sys.Tty } fail
 }
 
 /// Reads the keys of one burst of input.
-pub fn read_one(step: (Key) -> ()) needs { std.sys.Stdio, std.sys.Tty } fails { Error } { read_keys({ key => step(key); true })? }
+pub fn read_one(step: (Key) -> ()) needs { std.sys.Stdio, std.sys.Tty } fails { Error } { read_keys("", { key => step(key); true })? }
 
 pub fn enter_raw() -> std.sys.TtyMode needs { std.sys.Tty } fails { Error } {
     let stdin: std.os.Fd = std.os.from_raw(0)
@@ -84,9 +86,8 @@ pub fn terminal_size() -> (u64, u64) needs { std.sys.Tty } {
 /// Reads a line. `hidden` input isn't echoed.
 pub fn prompt_line(label: str, hidden: bool) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
     require_tty()?
-    say(label)
     let value = ""
-    read_keys({ key =>
+    read_keys(label, { key =>
         match key {
             .Enter => { return true }
             .Char(text) => { value.push(text); if !hidden { say(text) } }
@@ -136,9 +137,8 @@ pub fn pick_token(label: str, tokens: [Token], initial: str) -> Option<Token> ne
     let width = terminal_size().0
     let draw_picker = 10u64
     let frame = picker_frame(label, query, shown, index, tokens.len(), width, draw_picker)
-    say(frame.0)
     drawn = frame.1
-    read_keys({ key =>
+    read_keys(frame.0, { key =>
         let done = false
         match key {
             .Enter => { if index < shown.len() { picked = .Some(shown[index].clone()); done = true } }

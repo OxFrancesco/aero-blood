@@ -18,7 +18,7 @@ priv fn owned_app() -> App {
     a
 }
 
-priv fn answer(id: u64, generation: u64, move x: Answer) -> Message { Message { worker: 0, id, generation, saved_ms: 0, last: true, answer: move x } }
+priv fn answer(id: u64, generation: u64, move x: Loaded) -> Message { Message { worker: 0, id, generation, saved_ms: 0, last: true, answer: move x } }
 
 /// A form that shows a swap plan of `count` transactions.
 priv fn plan_app(count: u64) -> App needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
@@ -143,7 +143,7 @@ test "secrets never show, and a mistyped passphrase saves nothing" {
     provide { Curve, std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let a = App { now: 1000 }
         a.go("wallet")
-        a.press(.Down)
+        for _ in 0..3 { a.press(.Down) }
         a.press(.Enter)
         a.press(.Paste("test test test test test test test test\ntest test test junk\n"))
         assert(!screen_text(mut a, 90, 26).contains("junk"))

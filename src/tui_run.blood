@@ -106,6 +106,8 @@ priv fn pump(mut h: terminal.Host, mut a: App, one: std.sync.Channel<Task>, two:
 
 /// Puts a broadcast's progress lines on the form that sent it.
 pub fn App.log_lines(mut a: App, lines: [str]) {
+    // The browser link and the pairing code have to be readable. Elsewhere an address could carry an RPC key.
+    if a.connecting > 0 { for l in lines { a.connect_log.push(l.clone()) }; return }
     for i in 0..a.screens.len() { if a.screens[i].stage is .Sending { for l in lines { a.screens[i].log.push(hide_urls(l)) } } }
 }
 
@@ -114,7 +116,7 @@ pub fn App.counting_down(a: App) -> bool { a.screens[a.top()].stage is .Plan }
 
 /// Runs the full-screen interface.
 pub fn run_tui() -> u8
-    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, Rpc, http.Client, Curve, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error }
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, Rpc, http.Client, Curve, WalletIo } fails { Error }
 {
     let h = terminal.Host.open_options(terminal.HostOptions { mouse: false })
     if !h.is_tty() {

@@ -20,6 +20,8 @@ pub enum Job {
     Run { action: Action, params: Params }
     Send { plan: Execution, passphrase: str }
     Seal { phrase: str, passphrase: str, address: Address }
+    Connect { browser: bool }
+    Disconnect
     Onchain { fresh: bool }
     Llama { fresh: bool }
     Dune { fresh: bool }
@@ -30,7 +32,7 @@ pub struct Task { pub id: u64, pub generation: u64, pub chain: u64, pub wallet: 
 /// A finished action: its JSON, readable lines and, for transactions, the plan to review.
 pub struct ActionView { pub json: str, pub lines: Vec<str>, pub header: bool, pub summary: Vec<str>, pub plan: Option<Execution> }
 
-pub enum Answer {
+pub enum Loaded {
     Pools(Vec<PoolRow>)
     Positions(Vec<PositionRow>)
     Epochs(Vec<EpochRow>)
@@ -39,6 +41,8 @@ pub enum Answer {
     Ran(ActionView)
     Sent(Vec<str>)
     Sealed(Address)
+    /// An external wallet was connected, by this name, or disconnected.
+    Linked(str)
     Onchain(Onchain)
     Llama(Option<Llama>)
     Dune(Option<Dune>)
@@ -47,7 +51,7 @@ pub enum Answer {
 }
 
 /// `saved_ms` is set when the answer came from disk. Every task ends with one `last` message.
-pub struct Message { pub worker: u64, pub id: u64, pub generation: u64, pub saved_ms: u64, pub last: bool, pub answer: Answer }
+pub struct Message { pub worker: u64, pub id: u64, pub generation: u64, pub saved_ms: u64, pub last: bool, pub answer: Loaded }
 
 /// State the drawing thread and the workers share.
 pub struct Meter {
@@ -78,10 +82,18 @@ pub layer Rpc.Metered(move meter: std.sync.Shared<std.sync.Mutex<Meter>>, id: u6
 /// Keeps the progress lines a broadcast prints, so they show on the screen instead of over it.
 pub layer std.sys.Stdio.ToMeter(move meter: std.sync.Shared<std.sync.Mutex<Meter>>): std.sys.Stdio {
     fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
-    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let text = std.text.from_utf8_lossy(bytes)
+        std.sync.Shared.with_mutex(meter) { mut m => for l in text.lines() { m.log.push(l.clone()) } }
+    }
     fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
     fn eprintln(s: str) { std.sync.Shared.with_mutex(meter) { mut m => for l in s.lines() { m.log.push(l.clone()) } } }
     fn is_tty(_fd: i32) -> bool { false }
+}
+
+/// Giving up on a task on the screen ends its wait for a wallet.
+pub layer Stop.FromMeter(move meter: std.sync.Shared<std.sync.Mutex<Meter>>, id: u64): Stop {
+    fn requested() -> bool { std.sync.Shared.with_mutex(meter) { mut m => m.stopped == id } }
 }
 
 /// Workers never prompt, and the real terminal belongs to the drawing thread.
@@ -101,7 +113,7 @@ pub fn list_key(list: List, chain: u64, wallet: str) -> str {
     }
 }
 
-priv fn list_answer(list: List, json: str) -> Answer fails { Error } {
+priv fn list_answer(list: List, json: str) -> Loaded fails { Error } {
     try {
         match list {
             .Pools => .Pools(pool_rows(json)?)
@@ -265,20 +277,31 @@ priv fn saved_answer(key: str, ttl_ms: u64) -> Option<(str, u64, bool)> needs { 
 }
 
 /// The passphrase opens the wallet here, off the drawing thread, because that takes a while on purpose.
-priv fn broadcast(mut c: Client, mut plan: Execution, passphrase: str) -> Vec<str>
-    needs { Rpc, Curve, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Error }
-{
-    let .Some(record) = local_wallet_json()? else { fail bad("no local wallet is stored") }
-    let key = derive_key(open_wallet(record, passphrase)?)?
-    let hashes = send_plan(mut plan, c.settings.rpc_url, key)?
+priv fn broadcast(mut c: Client, mut plan: Execution, passphrase: str) -> Vec<str> needs { Rpc, Curve, Stop, WalletIo } fails { Error } {
+    let active = active_wallet()? ?? fail bad("no wallet is connected")
+    if active.address() != plan.sender { fail bad("Signing wallet differs from plan sender") }
+    let key: Option<[u8; 32]> = if active is .Local(_) {
+        let .Some(record) = local_wallet_json()? else { fail bad("no local wallet is stored") }
+        .Some(derive_key(open_wallet(record, passphrase)?)?)
+    } else { .None }
+    let hashes = send_with_wallet(mut plan, c.settings.rpc_url, active, key)?
     c.invalidate()
     hashes
 }
 
-priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64) -> Answer
-    needs { Rpc, http.Client, Curve, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Error }
+priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64) -> Loaded
+    needs { Rpc, http.Client, Curve, Stop, WalletIo, std.sys.Tty } fails { Error }
 {
     match t.job {
+        .Connect { browser } => {
+            if browser { .Linked(connect_browser_wallet(t.chain)?.1) }
+            else { .Linked(connect_wallet_connect(t.chain, { link => show_pairing_link(link) })?.peer) }
+        }
+        .Disconnect => {
+            let _ = remove_wallet_file("browser-wallet.json")?
+            let _ = disconnect_wallet_connect()?
+            .Linked("")
+        }
         .Warm => {
             let _ = c.get_pools_for_swaps()?
             let anchors: Vec<Token> = []
@@ -379,16 +402,16 @@ priv fn work(mut c: Client, t: Task, out: std.sync.Channel<Message>, worker: u64
 
 /// Takes tasks until the channel closes. One client per worker keeps its reads between tasks.
 pub fn run_worker(worker: u64, tasks: std.sync.Channel<Task>, out: std.sync.Channel<Message>, meter: std.sync.Shared<std.sync.Mutex<Meter>>)
-    needs { Rpc, http.Client, Curve, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { Rpc, http.Client, Curve, WalletIo }
 {
     let kept: Option<Client> = .None
     loop {
         let t = try { tasks.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        let answer: Answer = try {
+        let answer: Loaded = try {
             let same = if kept is .Some(old) { old.settings.chain_id == t.chain } else { false }
             let c = if same { std.mem.take(mut kept) ?? tuned_client(t.chain)? } else { tuned_client(t.chain)? }
             c.account = if t.wallet.is_empty() { .None } else { .Some(Address.parse(t.wallet)?) }
-            let result: Result<Answer, Error> = provide { Rpc.Metered(meter.share(), t.id, t.generation), std.sys.Stdio.ToMeter(meter.share()), std.sys.Tty.Refused } { try work(mut c, t, out, worker) }
+            let result: Result<Loaded, Error> = provide { Rpc.Metered(meter.share(), t.id, t.generation), std.sys.Stdio.ToMeter(meter.share()), Stop.FromMeter(meter.share(), t.id), std.sys.Tty.Refused } { try work(mut c, t, out, worker) }
             kept = .Some(move c)
             match move result { .Ok(a) => a, .Err(e) => .Failed(hide_urls(e.message)) }
         } catch { Error { message, .. } => .Failed(message) }

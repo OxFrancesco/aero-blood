@@ -259,6 +259,13 @@ priv fn App.editor_page(a: App, _width: u64) -> Page {
 }
 
 priv fn App.wallet_page(a: App, width: u64) -> Page {
+    if a.connecting > 0 {
+        let p = Page { title: "Connect a wallet", keys: [("↑↓", "scroll"), ("esc", "cancel")] }
+        p.head.push(a.spinner("Waiting for the wallet's approval"))
+        p.head.push(Line.new())
+        for l in a.connect_log { p.body.push(row(l, C_TEXT)) }
+        return p
+    }
     let p = Page { title: "Wallet", keys: [("↑↓", "move"), ("enter", "select"), ("esc", "back")] }
     let card: Vec<Line> = []
     if a.wallet is .Some(w) {
