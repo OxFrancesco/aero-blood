@@ -6,15 +6,23 @@ namespace aero
 /// How long saved lists are used. A pool made since then is missing from routes until it ends.
 const SCAN_MAX_AGE_MS: u64 = 21_600_000
 /// Sugar's `forSwaps(uint256,uint256)` and `tokens(uint256,uint256,address,address[])`.
-const SCAN_SELECTORS: [str; 2] = ["b224fcb5", "295212be"]
+const SWAP_SCAN: str = "b224fcb5"
+const TOKEN_SCAN: str = "295212be"
 
-/// Which saved list a request belongs to.
+/// Which saved list a request belongs to. A read of a few named tokens has a longer argument list
+/// than a page of the full scan, and always goes to the chain.
 priv fn scan_of(body: str) -> Option<str> {
-    for s in SCAN_SELECTORS { if body.contains("\"data\":\"0x$s") { return .Some(s.clone()) } }
+    let start = "\"data\":\"0x"
+    let .Some(at) = (try body.find(start)).ok() else { return .None }
+    let data = cut(body, at + start.len(), body.len())
+    let end = (try data.find("\"")).ok() ?? 0
+    // A selector and two numbers, or a selector, four words and an empty list.
+    if end == 136 && data.starts_with(SWAP_SCAN) { return .Some(SWAP_SCAN.clone()) }
+    if end == 328 && data.starts_with(TOKEN_SCAN) { return .Some(TOKEN_SCAN.clone()) }
     .None
 }
 
-/// The calls of a batch if all of them read the same list.
+/// The list a batch reads, if all of its calls read the same one.
 priv fn whole_scan(bodies: [str]) -> Option<str> {
     if bodies.is_empty() { return .None }
     let .Some(first) = scan_of(bodies[0]) else { return .None }
@@ -27,18 +35,21 @@ pub fn lists_dir() -> str needs { std.sys.Env } {
     if (std.sys.Env.var("SUGAR_NO_CACHE") ?? "").is_empty() { std.path.join(cache_root(), "lists") } else { "" }
 }
 
-/// The file for one list on one endpoint. The request's text is part of the name, so a list whose
-/// page size changed is read again.
+/// The file for one list on one endpoint.
 priv fn scan_path(dir: str, url: str, selector: str) -> str {
     std.path.join(dir, "$selector-${cut(hex(std.crypto.sha256(std.bytes.of_str(url))), 2, 18)}.txt")
 }
 
+/// A page's name. The request's text is in it, so a list whose page size changed is read again.
 priv fn body_key(body: str) -> str { cut(hex(std.crypto.sha256(std.bytes.of_str(body))), 2, 34) }
+
+/// Makes the folder private to its owner. A link in its place could send the lists anywhere, so it's refused.
+priv fn own_lists(dir: str) -> bool needs { std.sys.Fs } { (try own_dir(dir)).is_ok() }
 
 /// Forgets the saved lists, so the next read is live.
 pub fn forget_lists() needs { std.sys.Env, std.sys.Fs } {
     let dir = lists_dir()
-    if dir.is_empty() { return }
+    if dir.is_empty() || !own_lists(dir) { return }
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
     for e in entries { if e.name.ends_with(".txt") { remove_quiet(std.path.join(dir, e.name)) } }
 }
@@ -46,79 +57,116 @@ pub fn forget_lists() needs { std.sys.Env, std.sys.Fs } {
 /// How old the oldest saved list is, or 0 when there is none.
 pub fn lists_age_ms() -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let dir = lists_dir()
-    if dir.is_empty() { return 0 }
+    if dir.is_empty() || !own_lists(dir) { return 0 }
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0 }
     let oldest: u64 = 0
+    let now = now_ms()
     for e in entries {
         if !e.name.ends_with(".txt") { continue }
-        let text: Option<str> = try { read_file(std.path.join(dir, e.name))? }
-        for l in (text ?? "").lines() {
-            let at: Option<u64> = try { std.num.parse_u64(l)? }
-            let now = now_ms()
-            if at is .Some(t) { if now > t { oldest = std.num.max(oldest, now - t) } }
-            break
-        }
+        let text = read_file(std.path.join(dir, e.name)) ?? ""
+        let saved = saved_at(text)
+        if saved > 0 && now > saved { oldest = std.num.max(oldest, now - saved) }
     }
     oldest
 }
 
-/// Lines of `key 0xresult` after the time they were saved.
-priv fn read_scan(path: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock } {
-    let out: Map<str, str> = Map.new()
-    let text: Option<str> = try { read_file(path)? }
-    let .Some(all) = text else { return out }
-    let first = true
-    for l in all.lines() {
-        if first {
-            first = false
-            let at: Option<u64> = try { std.num.parse_u64(l)? }
-            let saved = at ?? 0
-            let now = now_ms()
-            if saved > now || now > saved + SCAN_MAX_AGE_MS { return out }
-            continue
-        }
-        if l.len() > 35 && l.byte(32) == ' ' { out.insert(cut(l, 0, 32), cut(l, 33, l.len())) }
+/// The first line of a list file.
+priv fn first_line(text: str) -> str { cut(text, 0, (try text.find("\n")).ok() ?? text.len()) }
+
+priv fn saved_at(text: str) -> u64 {
+    let at: Option<u64> = try { std.num.parse_u64(first_line(text).split(" ")[0])? }
+    at ?? 0
+}
+
+priv fn checksum(text: str) -> str { "${std.hash.xxh64(std.bytes.of_str(text), 0)}" }
+
+/// Saved pages by name, and when the first of them was read.
+pub struct Scan { pub pages: Map<str, str> = Map.new(), pub saved_ms: u64 = 0 }
+
+/// Reads a list file: the time and a checksum, then lines of `name 0xresult`. A damaged or old
+/// file is deleted, and the list is read live once.
+pub fn read_scan(path: str) -> Scan needs { std.sys.Fs, std.sys.Clock } {
+    let text = read_file(path) ?? ""
+    if text.is_empty() { return Scan {} }
+    let head = first_line(text)
+    let rest = cut(text, std.num.min(head.len() + 1, text.len()), text.len())
+    let saved = saved_at(text)
+    let now = now_ms()
+    if head != "$saved ${checksum(rest)}" || saved > now || now > saved + SCAN_MAX_AGE_MS { remove_quiet(path); return Scan {} }
+    let pages: Map<str, str> = Map.new()
+    for l in rest.lines() { if l.len() > 35 && l.byte(32) == ' ' { pages.insert(cut(l, 0, 32), cut(l, 33, l.len())) } }
+    Scan { pages: move pages, saved_ms: saved }
+}
+
+/// Saves pages with the time the list was first read, so adding one doesn't make the others look new.
+pub fn write_scan(path: str, scan: Scan) needs { std.sys.Fs, std.sys.Random } {
+    let rest = std.bytes.Bytes.new()
+    for k in scan.pages.keys_view() {
+        rest.push_str(k)
+        rest.push_str(" ")
+        rest.push_str(scan.pages.get_view(k) ?? "")
+        rest.push_str("\n")
     }
-    out
+    let body = rest.to_str() ?? ""
+    // A failed write only means the next run reads the list again.
+    let _ = try { write_private(path, "${scan.saved_ms} ${checksum(body)}\n$body", true)? }
+}
+
+/// Whether a page is worth keeping: it can be read, and it isn't empty. A node that lags behind can
+/// answer with an empty page where there are pools.
+pub fn keeps_page(selector: str, result: str) -> bool {
+    let rows: Option<u64> = try {
+        let data = unhex(std.bytes.of_str(result))?
+        let n: u64 = 0
+        if selector == SWAP_SCAN {
+            for at in array_at(data, offset_at(data, 0, 0)?, 192)? {
+                let _ = int_at(data, at + 32, 24)?
+                for k in [0u64, 64u64, 96u64, 128u64] { let _ = address_at(data, at + k)? }
+                n += 1
+            }
+        } else {
+            for at in array_at(data, offset_at(data, 0, 0)?, 0)? {
+                let _ = address_at(data, at)?
+                let _ = text_at(data, offset_at(data, at, at + 32)?)?
+                let _ = decimals_at(data, at + 64)?
+                for k in [128u64, 160u64] { let _ = bool_at(data, at + k)? }
+                n += 1
+            }
+        }
+        n
+    }
+    (rows ?? 0) > 0
 }
 
 /// Answers list scans from files in `dir` and saves the ones it had to fetch. An empty `dir` turns it off.
 pub layer Rpc.Saved(move dir: str): Rpc needs { Rpc, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn send(url: str, bodies: [str], max_in_flight: u64, timeout_ms: u64) -> Vec<Reply> {
         let .Some(selector) = whole_scan(bodies) else { return Rpc.send(url, bodies, max_in_flight, timeout_ms) }
-        if dir.is_empty() { return Rpc.send(url, bodies, max_in_flight, timeout_ms) }
+        if dir.is_empty() || !own_lists(dir) { return Rpc.send(url, bodies, max_in_flight, timeout_ms) }
         let path = scan_path(dir, url, selector)
-        let saved = read_scan(path)
+        let scan = read_scan(path)
         let keys = [body_key(b) for b in bodies]
         let missing: Vec<str> = []
-        for i in 0..bodies.len() { if !saved.contains(keys[i]) { missing.push(bodies[i].clone()) } }
+        for i in 0..bodies.len() { if !scan.pages.contains(keys[i]) { missing.push(bodies[i].clone()) } }
         let fetched: Vec<Reply> = if missing.is_empty() { [] } else { Rpc.send(url, missing, max_in_flight, timeout_ms) }
         fetched.reverse()
         let out: Vec<Reply> = []
         let added = false
         for i in 0..bodies.len() {
-            if saved.get_view(keys[i]) is .Some(text) {
+            if scan.pages.get_view(keys[i]) is .Some(text) {
                 out.push(.Done { body: std.bytes.of_str(text), from: 0, to: text.len() })
                 continue
             }
             let reply = fetched.pop() ?? lost(.Unavailable, "missing reply")
-            if reply is .Done { .. } { saved.insert(keys[i].clone(), reply.text()); added = true }
+            if reply is .Done { .. } {
+                let text = reply.text()
+                if keeps_page(selector, text) { scan.pages.insert(keys[i].clone(), text); added = true }
+            }
             out.push(move reply)
         }
         if added {
-            let text = std.bytes.Bytes.new()
-            text.push_str("${now_ms()}\n")
-            for k in saved.keys_view() {
-                text.push_str(k)
-                text.push_str(" ")
-                text.push_str(saved.get_view(k) ?? "")
-                text.push_str("\n")
-            }
-            // A failed write only means the next run reads the list again.
-            let _ = try {
-                private_dir(dir)?
-                write_private(path, text.to_str() ?? "", true)?
-            }
+            if scan.saved_ms == 0 { scan.saved_ms = now_ms() }
+            write_scan(path, scan)
         }
         out
     }

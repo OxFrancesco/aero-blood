@@ -34,8 +34,15 @@ pub fn say(text: str) needs { std.sys.Stdio } {
 
 pub fn say_line(text: str) needs { std.sys.Stdio } { say("$text\n") }
 
+/// Writes a question or its answer. They go to stderr, so a piped or `--json` result stays clean,
+/// unless only stdout is a terminal.
+pub fn ask_text(text: str) needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(2) && std.sys.Stdio.is_tty(1) { say(text); return }
+    let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? }
+}
+
 priv fn require_tty() needs { std.sys.Stdio } fails { Error } {
-    if !std.sys.Stdio.is_tty(0) { fail bad("this command needs an interactive terminal") }
+    if !std.sys.Stdio.is_tty(0) || !(std.sys.Stdio.is_tty(1) || std.sys.Stdio.is_tty(2)) { fail bad("this command needs an interactive terminal") }
 }
 
 /// Shows `question` and runs `step` for each key until it returns true. The terminal is always
@@ -43,7 +50,7 @@ priv fn require_tty() needs { std.sys.Stdio } fails { Error } {
 priv fn read_keys(question: str, step: (Key) -> bool) needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
     let saved = enter_raw()?
     defer restore_tty(saved)
-    say(question)
+    ask_text(question)
     let pending = std.bytes.Bytes.new()
     loop {
         pending.clear()
@@ -53,7 +60,7 @@ priv fn read_keys(question: str, step: (Key) -> bool) needs { std.sys.Stdio, std
         while at < pending.len() {
             let key = decode_key(pending.view_of()[at..pending.len()])
             at += key.1
-            if key.0 is .Ctrl('c') { say("\r\n"); fail bad("cancelled") }
+            if key.0 is .Ctrl('c') { ask_text("\r\n"); fail bad("cancelled") }
             if step(key.0) { return }
         }
     }
@@ -90,21 +97,21 @@ pub fn prompt_line(label: str, hidden: bool) -> str needs { std.sys.Stdio, std.s
     read_keys(label, { key =>
         match key {
             .Enter => { return true }
-            .Char(text) => { value.push(text); if !hidden { say(text) } }
+            .Char(text) => { value.push(text); if !hidden { ask_text(text) } }
             .Backspace => {
                 let end = value.len()
                 if end > 0 {
                     end -= 1
                     while end > 0 && !value.is_char_boundary(end) { end -= 1 }
                     value = cut(value, 0, end)
-                    if !hidden { say("\u{8} \u{8}") }
+                    if !hidden { ask_text("\u{8} \u{8}") }
                 }
             }
             _ => {}
         }
         false
     })?
-    say("\n")
+    ask_text("\n")
     value
 }
 
@@ -161,16 +168,16 @@ pub fn pick_token(label: str, tokens: [Token], initial: str) -> Option<Token> ne
             .Char(text) => { query.push(text); index = 0; shown = search_tokens(tokens, query, 1000) }
             _ => {}
         }
-        if drawn > 1 { say("$ESC${drawn - 1}A") }
-        say("\r${ESC}J")
+        if drawn > 1 { ask_text("$ESC${drawn - 1}A") }
+        ask_text("\r${ESC}J")
         if done { return true }
         let again = picker_frame(label, query, shown, index, tokens.len(), width, draw_picker)
-        say(again.0)
+        ask_text(again.0)
         drawn = again.1
         false
     })?
     let answer = if picked is .Some(t) { "${terminal_text(t.symbol)} (${t.id_text()})" } else { "canceled" }
-    say_line("$label: $answer")
+    ask_text("$label: $answer\n")
     picked
 }
 

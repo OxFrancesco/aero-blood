@@ -42,12 +42,12 @@ priv fn choose(label: str, titles: [str], notes: [str]) -> Option<u64> needs { s
     let show = true
     while !done {
         if show {
-            if !first { say("\u{1b}[${page}A\r\u{1b}[J") } else { say("${fit("? $label (↑↓ move, enter select, esc cancel${if titles.len > page { ", ${titles.len} in all" } else { "" }})", width - 1).trim_end()}\n") }
+            if !first { ask_text("\u{1b}[${page}A\r\u{1b}[J") } else { ask_text("${fit("? $label (↑↓ move, enter select, esc cancel${if titles.len > page { ", ${titles.len} in all" } else { "" }})", width - 1).trim_end()}\n") }
             first = false
             let from = if at < page { 0 } else { at + 1 - page }
             for i in from..(from + page) {
                 let text = "${if i == at { "❯" } else { " " }} ${titles[i]}${if notes[i].is_empty() || i != at { "" } else { " - ${notes[i]}" }}"
-                say("${if i == at { "\u{1b}[36m" } else { "" }}${fit(text, width - 1).trim_end()}${if i == at { "\u{1b}[0m" } else { "" }}\n")
+                ask_text("${if i == at { "\u{1b}[36m" } else { "" }}${fit(text, width - 1).trim_end()}${if i == at { "\u{1b}[0m" } else { "" }}\n")
             }
         }
         read_one({ key =>
@@ -60,8 +60,8 @@ priv fn choose(label: str, titles: [str], notes: [str]) -> Option<u64> needs { s
             }
         })?
     }
-    say("\u{1b}[${page + 1}A\r\u{1b}[J")
-    say_line(fit("✔ $label ${if gone { "cancelled" } else { titles[at] }}", width - 1).trim_end())
+    ask_text("\u{1b}[${page + 1}A\r\u{1b}[J")
+    ask_text("${fit("✔ $label ${if gone { "cancelled" } else { titles[at] }}", width - 1).trim_end()}\n")
     if gone { .None } else { .Some(at) }
 }
 
@@ -82,7 +82,7 @@ priv fn ask_value(f: Flag, dashes: bool) -> str needs { std.sys.Stdio, std.sys.T
             _ => !text.is_empty()
         }
         if ok { return text }
-        say_line(if f.kind is .Int { "  Enter a whole number." } else if f.kind is .Finite { "  Enter a number." } else { "  Enter a value." })
+        ask_text("${if f.kind is .Int { "  Enter a whole number." } else if f.kind is .Finite { "  Enter a number." } else { "  Enter a value." }}\n")
     }
 }
 
@@ -90,12 +90,12 @@ priv fn ask_value(f: Flag, dashes: bool) -> str needs { std.sys.Stdio, std.sys.T
 pub fn run_wizard(tree: Command, path: [str], move typed: Vec<str>) -> Option<Vec<str>> needs { std.sys.Stdio, std.sys.Tty } fails { Error } {
     if !is_interactive() { fail bad("--wizard needs an interactive terminal") }
     let words = move typed
-    say_line("Answer the questions to build a command. Ctrl+C cancels.\n")
+    ask_text("Answer the questions to build a command. Ctrl+C cancels.\n\n")
     let at: Vec<str> = []
     for p in path { at.push(p.clone()) }
     loop {
         let c = find_command(tree, at)
-        say_line(command_block("Current command", words))
+        ask_text("${command_block("Current command", words)}\n")
         if c.commands.is_empty() {
             for f in c.flags {
                 if (for w in words { if w == "--${f.name}" || w == "--no-${f.name}" || w.starts_with("--${f.name}=") { break true } } else { false }) { continue }
@@ -121,8 +121,8 @@ pub fn run_wizard(tree: Command, path: [str], move typed: Vec<str>) -> Option<Ve
         at.push(titles[i].clone())
         words.push(titles[i].clone())
     }
-    say_line("\n${command_block("Command ready", words)}")
+    ask_text("${"\n${command_block("Command ready", words)}"}\n")
     if !confirm("Run this command?")? { return .None }
-    say("\n")
+    ask_text("\n")
     .Some(words.slice(1, words.len()))
 }

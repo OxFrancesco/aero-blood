@@ -78,3 +78,163 @@ test "a gain never reads as a loss" {
     assert impact_cell(.Some(2.0), 100.0).text == "2.00%, about $$2.00 below the market price"
     assert impact_cell(.None, 0.0).text.starts_with("unknown")
 }
+
+test "a switch never reads the word after it" {
+    assert typed("stake --dry-run 0 --pool 0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59 --yes").starts_with("error ")
+    assert typed("swap --dry-run 1 ETH USDC") == "amount=1 dry-run=true from-token=ETH to-token=USDC use-decimals=true"
+    assert typed("swap 1 ETH USDC --dry-run -y") == "amount=1 dry-run=true from-token=ETH to-token=USDC use-decimals=true yes=true"
+    assert typed("swap 1 ETH USDC --dry-run=false") == "amount=1 dry-run=false from-token=ETH to-token=USDC use-decimals=true"
+    assert typed("swap 1 ETH USDC --yes no").starts_with("error ")
+    assert typed("swap 1 ETH USDC --no-yes=true").starts_with("error Write --no-yes alone")
+}
+
+test "whole tokens and the smallest unit don't mix" {
+    let pool = "0xb2cc224c1c9feE385f8ad6a55b4d94E92359DC59"
+    assert typed("deposit $pool 100 USDC --no-use-decimals").starts_with("error \"100\" is read as whole tokens")
+    assert typed("deposit $pool 100 USDC --use-decimals=false").starts_with("error \"100\" is read as whole tokens")
+    assert typed("lock 100 1y --no-use-decimals").starts_with("error \"100\" is read as whole tokens")
+}
+
+test "a share needs a percent sign" {
+    assert typed("withdraw 123 0.5") == "error \"0.5\" is unclear. For 0.5 percent write: aero withdraw 123 0.5%. For 50% of it write: aero withdraw 123 50%"
+    assert typed("withdraw 123 0.5%") == "fraction=0.005 position=123"
+    assert typed("withdraw 123 --fraction 0.5") == "fraction=0.5 position=123"
+    assert typed("withdraw 123 all") == "fraction=1 position=123"
+    assert percent_as_fraction(".%").is_none() && percent_as_fraction("%").is_none()
+}
+
+test "a joining word is dropped only between two tokens" {
+    assert typed("swap 1 FOR USDC") == "amount=1 from-token=FOR to-token=USDC use-decimals=true"
+    assert typed("swap 1 FOR for TO") == "amount=1 from-token=FOR to-token=TO use-decimals=true"
+    assert typed("swap ETH to USDC --amount 5") == "amount=5 from-token=ETH to-token=USDC"
+    assert typed("swap 1 ETH USDC to").starts_with("error ")
+    assert typed("pools FOR USDC") == "token0=FOR token1=USDC"
+    assert typed("pools ETH and USDC") == "token0=ETH token1=USDC"
+    assert typed("stocks buy 100 of NVDAc") == "amount=100 stock=NVDAc"
+}
+
+test "amounts and times are read as people write them" {
+    assert typed("stocks buy .5 NVDAc") == "amount=0.5 stock=NVDAc"
+    assert typed("swap 1e2 ETH USDC").starts_with("error \"1e2\" isn't an amount")
+    assert duration_seconds("1day") == .Some(86_400) && duration_seconds("2 weeks") == .Some(1_209_600) && duration_seconds("1year") == .Some(31_536_000)
+    assert duration_seconds("y").is_none() && duration_seconds("1.5y").is_none()
+    assert typed("lock 100 3d") == "error The shortest lock is one week: aero lock 100 1w"
+    assert !amount_text(1.0e22).contains(",") && !usd_text(1.0e22).contains(",")
+}
+
+priv fn coin(symbol: str, address: str) -> Token fails { Error } {
+    Token { chain_id: 8453, chain_name: "Base", symbol: symbol.clone(), address: Address.parse(address)?, decimals: 18, listed: true, emerging: false }
+}
+
+test "a token's symbol can't write to the terminal or the command line" {
+    let good = coin("AERO", "0x940181a94A35A4569E4529A3CDfB74e38FD98631")?
+    let bad_name = coin("US\u{1b}[2JDC", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")?
+    let flag = coin("--yes", "0x50c5725949A6F0c72E6C4a641F24049A917DB0Cb")?
+    let all = [good.clone(), bad_name.clone(), flag.clone()]
+    assert token_word(all, good) == "AERO"
+    assert token_word(all, bad_name) == bad_name.address.text()
+    assert token_word(all, flag) == flag.address.text()
+    let s = Style { readable: true, color: false, width: 80 }
+    assert !table_text(s, [left("TOKEN")], [[c_of(bad_name.symbol)]]).contains("\u{1b}")
+    assert !facts_text(s, [("Token", c_of(bad_name.symbol))]).contains("\u{1b}")
+}
+
+// Saved lists
+
+/// One page of `forSwaps`, as the contract returns it.
+priv fn swap_page(pools: u64) -> str {
+    let rows: Vec<Val> = []
+    for i in 0..pools { rows.push(.Tuple([n(i + 1), int(100), n(2), n(3), n(4), n(5)])) }
+    let data = calldata("f((address,int24,address,address,address,uint24)[])", [.Array(move rows)])
+    let out = "0x"
+    out.push(cut(hex(data), 10, 2 + data.len() * 2))
+    out
+}
+
+priv struct Listed { calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64), page: str }
+
+priv layer Rpc.Pages(move listed: std.sync.Shared<Listed>): Rpc {
+    fn send(_url: str, bodies: [str], _max_in_flight: u64, _timeout_ms: u64) -> Vec<Reply> {
+        let out: Vec<Reply> = []
+        for _ in bodies {
+            out.push(listed.with({ l => let _ = l.calls.fetch_add(1, .SeqCst); parse_reply(std.bytes.of_str("{\"result\":\"${l.page}\"}"), false) }))
+        }
+        out
+    }
+}
+
+/// How many requests reach the node when `bodies` are read `times` times.
+priv fn reads(dir: str, page: str, bodies: [str], times: u64) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let listed = std.sync.Shared.new(Listed { page: page.clone() })
+    defer listed.release()
+    provide { Rpc.Pages(listed.share()), Rpc.Saved(dir.clone()) } { for _ in 0..times { let _ = Rpc.send("http://node", bodies, 1, 1000) } }
+    listed.with({ l => l.calls.load(.SeqCst) })
+}
+
+bundle ListTest = { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test }
+
+test "lists are saved, and only whole pages of them" {
+    provide { ListTest } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let sugar = Address.parse("0x69dD9db6d8f8E7d83887A704f447b1a584b599A1")?
+        let page = eth_call_body(sugar, calldata("forSwaps(uint256,uint256)", [n(400), n(0)]))
+        let full = eth_call_body(sugar, calldata("tokens(uint256,uint256,address,address[])", [n(400), n(0), .A(ADDRESS_ZERO), addresses([])]))
+        let named = eth_call_body(sugar, calldata("tokens(uint256,uint256,address,address[])", [n(1), n(0), .A(ADDRESS_ZERO), addresses([sugar])]))
+        assert (scan_of(page) ?? "") == SWAP_SCAN && (scan_of(full) ?? "") == TOKEN_SCAN && scan_of(named).is_none()
+        assert reads(std.path.join(temp.path(), "a"), swap_page(3), [page.clone()], 3) == 1
+        // A node that lags behind answers with nothing, which mustn't stay for hours.
+        assert reads(std.path.join(temp.path(), "b"), swap_page(0), [page.clone()], 3) == 3
+        assert reads(std.path.join(temp.path(), "c"), "0x1234", [page.clone()], 3) == 3
+        assert reads(std.path.join(temp.path(), "d"), swap_page(3), [named.clone()], 3) == 3
+        assert reads("", swap_page(3), [page.clone()], 3) == 3
+    }
+}
+
+test "a page added later doesn't make a list look new, and a damaged list is read again" {
+    provide { ListTest } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.path.join(temp.path(), "lists")
+        let sugar = Address.parse("0x69dD9db6d8f8E7d83887A704f447b1a584b599A1")?
+        let first = eth_call_body(sugar, calldata("forSwaps(uint256,uint256)", [n(400), n(0)]))
+        let second = eth_call_body(sugar, calldata("forSwaps(uint256,uint256)", [n(400), n(400)]))
+        assert reads(dir, swap_page(3), [first.clone()], 1) == 1
+        let path = scan_path(dir, "http://node", SWAP_SCAN)
+        let scan = read_scan(path)
+        let hour_ago = now_ms() - 3_600_000
+        scan.saved_ms = hour_ago
+        write_scan(path, scan)
+        assert reads(dir, swap_page(3), [first.clone(), second.clone()], 1) == 1
+        assert read_scan(path).saved_ms == hour_ago && read_scan(path).pages.len() == 2
+        // One changed character: the file goes, and the list is live again.
+        let text = read_file(path)?
+        remove_quiet(path)
+        write_private(path, "${cut(text, 0, text.len() - 3)}7${cut(text, text.len() - 2, text.len())}", false)?
+        assert reads(dir, swap_page(3), [first.clone(), second.clone()], 2) == 2
+        // Lists too old to use are read again as well.
+        let old = read_scan(path)
+        old.saved_ms = now_ms() - SCAN_MAX_AGE_MS - 1000
+        write_scan(path, old)
+        assert reads(dir, swap_page(3), [first.clone()], 1) == 1
+    }
+}
+
+test "the lists folder is private, and a link in its place isn't followed" {
+    provide { ListTest } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let sugar = Address.parse("0x69dD9db6d8f8E7d83887A704f447b1a584b599A1")?
+        let page = eth_call_body(sugar, calldata("forSwaps(uint256,uint256)", [n(400), n(0)]))
+        let open = std.path.join(temp.path(), "open")
+        std.sys.Fs.create_dir_mode(open, 0o755)?
+        assert reads(open, swap_page(3), [page.clone()], 2) == 1
+        assert std.sys.Fs.stat(open)?.mode & 0o777 == 0o700
+        let real = std.path.join(temp.path(), "real")
+        let link = std.path.join(temp.path(), "link")
+        std.sys.Fs.create_dir_mode(real, 0o755)?
+        std.sys.Fs.symlink(real, link)?
+        assert reads(link, swap_page(3), [page.clone()], 2) == 2
+        assert std.sys.Fs.list(real)?.is_empty()
+    }
+}

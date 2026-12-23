@@ -52,12 +52,13 @@ priv fn reading_label(a: Action) -> str {
 
 /// Runs an action. Without a matching wallet, or with `--dry-run`, a plan is only printed.
 priv fn run_action(action: Action, move p: Params, c: Command, move typed: Matches)
-    needs { Rpc, Curve, WalletIo, std.tasks.Tasks, std.sys.Signals, std.sys.Tty } fails { Error }
+    needs { Rpc, Curve, WalletIo, Waiting, std.sys.Signals, std.sys.Tty } fails { Error }
 {
     let request = move p
     let m = move typed
     let style = output_style(m.flag("json"))
-    let ask = Dialogue { interactive: is_interactive() }
+    // A script that asked for JSON can't answer questions.
+    let ask = Dialogue { interactive: is_interactive() && !m.flag("json") }
     let dry_run = m.flag("dry-run")
     let reads_wallet = action.accepts_wallet() && !request.has("wallet") && (action.is_tx() || !request.has("owner"))
     let active: Option<ActiveWallet> = if action.is_tx() || reads_wallet { active_wallet()? } else { .None }
@@ -111,10 +112,13 @@ priv fn run_action(action: Action, move p: Params, c: Command, move typed: Match
     if balanced { say_line("Already balanced. No transactions needed."); return }
     let plan = Execution.new(id, owner, result.transactions)?
     let count = result.transactions.len()
-    if !style.readable { say_err("Chain ${plan.chain_id}, sender ${owner.text()}\nPlan: ${kebab(action.name())} ($count transaction${if count == 1 { "" } else { "s" }}${if count > 1 { ", approvals first" } else { "" }})\n${join(result.summary, "\n")}") }
+    // With the result piped, the plan is still shown to the person who has to confirm it.
+    let beside = !style.readable && std.sys.Stdio.is_tty(2)
+    if beside { say_err(plan_text(Style { readable: true, color: false, width: 80 }, action, result.json, result.summary, result.transactions, id, owner, client.settings.native_symbol)) }
+    else if !style.readable { say_err("Chain ${plan.chain_id}, sender ${owner.text()}\nPlan: ${kebab(action.name())} ($count transaction${if count == 1 { "" } else { "s" }}${if count > 1 { ", approvals first" } else { "" }})\n${join(result.summary, "\n")}") }
     if !m.flag("yes") {
         if !std.sys.Stdio.is_tty(0) { fail bad("There is no terminal to confirm in. Add --yes to sign and send, or --dry-run to preview.") }
-        if !confirm(if style.readable { "\nSign and send?" } else { "Sign and broadcast?" })? { say_line("Cancelled. Nothing was sent."); return }
+        if !confirm(if style.readable || beside { "\nSign and send?" } else { "Sign and broadcast?" })? { ask_text("Cancelled. Nothing was sent.\n"); return }
     }
     let hashes = sign_and_send(mut plan, client.settings.rpc_url)?
     if style.readable { say_line(sent_text(style, id, hashes)); return }
@@ -146,7 +150,7 @@ priv fn pools_for_person(mut c: Client, request: Params) -> str needs { Rpc, std
 }
 
 /// Pools for a person: the largest first, with their liquidity.
-priv fn show_pools(mut c: Client, move p: Params, style: Style) needs { Rpc, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { Error } {
+priv fn show_pools(mut c: Client, move p: Params, style: Style) needs { Rpc, Waiting, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let request = move p
     validate_request(.Pools, request)?
     let limit = (request.num("limit") ?? 20.0).to_u64()
@@ -158,7 +162,7 @@ priv fn show_pools(mut c: Client, move p: Params, style: Style) needs { Rpc, std
 }
 
 /// Shows what a wallet holds.
-priv fn run_balances(m: Matches) needs { Rpc, WalletIo, std.tasks.Tasks, std.sys.Tty } fails { Error } {
+priv fn run_balances(m: Matches) needs { Rpc, WalletIo, Waiting, std.sys.Tty } fails { Error } {
     let style = output_style(m.flag("json"))
     let owner = if m.text("owner") is .Some(text) { Address.parse(text)? } else {
         let .Some(w) = active_wallet()? else { fail bad("No wallet is connected. Connect one with aero wallet connect --browser, or look up any address: aero balances 0xADDRESS") }
@@ -201,7 +205,7 @@ priv fn run_wallet(sub: str, m: Matches) needs { Curve, WalletIo, std.sys.Signal
     }
 }
 
-priv fn run_command(tree: Command, move typed: Matches) needs { AlmHost, WalletIo, std.tasks.Tasks, std.sys.Signals, std.sys.Tty } fails { Error } {
+priv fn run_command(tree: Command, move typed: Matches) needs { AlmHost, WalletIo, Waiting, std.sys.Signals, std.sys.Tty } fails { Error } {
     let m = move typed
     let c = find_command(tree, m.path)
     let style = output_style(m.flag("json"))
@@ -272,6 +276,10 @@ priv fn tell_error(e: Error, chain: u64) needs { std.sys.Stdio, std.sys.Env } {
     if e.message == "cancelled" { std.sys.Stdio.eprintln("Cancelled."); return }
     let text = e.explain(chain)
     for a in ACTIONS { for p in a.request_params() { if p.name.contains("_") { text = text.replace(p.name, "--${kebab(p.name)}") } } }
+    // Messages can quote symbols and node answers.
+    let lines: Vec<str> = []
+    for l in text.split("\n") { lines.push(terminal_text(l)) }
+    text = join(lines, "\n")
     let color = std.sys.Stdio.is_tty(2) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
     std.sys.Stdio.eprintln(if color { "\u{1b}[31mError:\u{1b}[0m $text" } else { text })
 }
@@ -290,7 +298,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             .Ok(words) => { let .Some(w) = words else { return 0 }; args = w.clone() }
             .Err(e) => {
                 let left = e.message.starts_with("Wizard cancelled") || e.message == "cancelled"
-                say_line(if left { "Cancelled." } else { e.message.clone() })
+                ask_text("${if left { "Cancelled." } else { terminal_text(e.message) }}\n")
                 return if left { 0 } else { 1 }
             }
         }
@@ -303,7 +311,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         .Wizard { .. } => return 1
         .Missing { matches, names } => {
-            if !is_interactive() { std.sys.Stdio.eprintln(missing_text(tree, matches.path, names)); return 1 }
+            if !is_interactive() || matches.flag("json") { std.sys.Stdio.eprintln(missing_text(tree, matches.path, names)); return 1 }
             // Nobody should answer questions for a plan that can't be built.
             if matches.text("wallet").is_none() && (for f in find_command(tree, matches.path).flags { if f.name == "dry-run" { break true } } else { false }) {
                 let active: Option<Option<ActiveWallet>> = try { active_wallet()? }
