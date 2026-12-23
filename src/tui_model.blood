@@ -89,7 +89,7 @@ pub fn plain(x: f64) -> str {
 pub fn held_text(x: f64) -> str { if x > 0.0 && x < 0.000001 { "under 0.000001" } else { plain(x) } }
 
 /// `1234567.89` as `1,234,567.89`.
-priv fn grouped(t: str) -> str {
+pub fn grouped(t: str) -> str {
     let minus = t.starts_with("-")
     let body = if minus { cut(t, 1, t.len()) } else { t.clone() }
     let at: u64 = (try body.find(".")).ok() ?? body.len()

@@ -52,12 +52,14 @@ pub fn usd_text(x: f64) -> str {
 }
 
 pub struct Cell { pub text: str, pub code: str = "" }
-pub struct Column { pub name: str, pub right: bool = false }
+/// A column with `spare` set is left out when the terminal is too narrow, the highest first.
+pub struct Column { pub name: str, pub right: bool = false, pub spare: u64 = 0 }
 
 priv fn c_of(text: str) -> Cell { Cell { text: text.clone() } }
 priv fn c_in(code: str, text: str) -> Cell { Cell { text: text.clone(), code: code.clone() } }
 priv fn left(name: str) -> Column { Column { name: name.clone() } }
 priv fn right(name: str) -> Column { Column { name: name.clone(), right: true } }
+priv fn spare(name: str, spare: u64) -> Column { Column { name: name.clone(), right: true, spare } }
 
 /// Aligned columns. The widest one gives way when the terminal is too narrow, addresses last.
 pub fn table_text(s: Style, columns: [Column], rows: [Vec<Cell>]) -> str {
@@ -68,6 +70,14 @@ pub fn table_text(s: Style, columns: [Column], rows: [Vec<Cell>]) -> str {
         let total: u64 = 2 * (columns.len - 1)
         for w in widths { total += w }
         if total <= s.width { break }
+        let out: u64 = 0
+        for i in 1..columns.len { if columns[i].spare > columns[out].spare { out = i } }
+        if columns[out].spare > 0 {
+            let kept: Vec<Column> = [columns[i].clone() for i in 0..columns.len if i != out]
+            let less: Vec<Vec<Cell>> = []
+            for r in rows { let cells: Vec<Cell> = [r[i].clone() for i in 0..columns.len if i != out]; less.push(move cells) }
+            return table_text(s, kept, less)
+        }
         let widest: u64 = 0
         for i in 0..widths.len() { if widths[i] != 42 && (widths[widest] == 42 || widths[i] > widths[widest]) { widest = i } }
         if widths[widest] <= 8 || widths[widest] == 42 { break }
@@ -219,7 +229,7 @@ priv fn pools_text(s: Style, json: str, limit: u64) -> str fails { std.json.Bad 
         let p: view PoolLine = list[i]
         rows.push([c_of(p.symbol), c_of(format_usd(p.tvl)), c_of(if p.volume > 0.0 { format_usd(p.volume) } else { "-" }), c_of(apr_text(p.fee_apr)), c_in(if p.apr > 0.0 { GREEN } else { DIM }, apr_text(p.apr)), c_in(CYAN, p.lp)])
     }
-    let columns: Vec<Column> = [left("POOL"), right("LIQUIDITY"), right("VOLUME 24H"), right("FEE APR"), right("AERO APR"), left("ADDRESS")]
+    let columns: Vec<Column> = [left("POOL"), right("LIQUIDITY"), spare("VOLUME 24H", 1), spare("FEE APR", 2), right("AERO APR"), left("ADDRESS")]
     let out = table_text(s, columns, rows)
     if list.len() > limit { out.push(s.ink(DIM, "\n${list.len() - limit} more. Add a token to narrow the list, or --limit 100.")) }
     out
@@ -240,7 +250,7 @@ priv fn rewards_text(s: Style, json: str) -> str fails { std.json.Bad } {
         rows.push([c_of(x.str_or("symbol", "?")?), c_of(format_usd(x.f64_or("tvl", 0.0)?)), c_of(format_number(x.f64_or("allocated", 0.0)?)), c_of(format_number(x.opt_f64("weekly_emissions")? ?? 0.0)), c_in(GREEN, apr_text(x.f64_or("apr", 0.0)?)), c_in(CYAN, x.str_or("lp", "")?)])
     }
     if rows.is_empty() { return "No pool pays AERO on this network now." }
-    let out = table_text(s, [left("POOL"), right("LIQUIDITY"), right("ALLOCATED"), right("AERO/WEEK"), right("AERO APR"), left("ADDRESS")], rows)
+    let out = table_text(s, [left("POOL"), spare("LIQUIDITY", 1), spare("ALLOCATED", 2), right("AERO/WEEK"), right("AERO APR"), left("ADDRESS")], rows)
     if total > rows.len() { out.push(s.ink(DIM, "\n${total - rows.len()} more pools. --json lists all of them.")) }
     out
 }
@@ -256,7 +266,7 @@ priv fn history_text(s: Style, json: str) -> str fails { std.json.Bad } {
     table_text(s, [left("DAY"), right("VOLUME"), right("FEES"), right("SWAPS")], rows)
 }
 
-priv fn whole_text(x: f64) -> str { plain(std.f64.floor(x)) }
+priv fn whole_text(x: f64) -> str { grouped(js_num(x)) }
 
 priv fn stakes_text(s: Style, json: str) -> str fails { std.json.Bad } {
     let out: Vec<str> = []

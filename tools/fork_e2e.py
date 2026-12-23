@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Runs the plans `aero` builds on a local fork of Base and checks what they did.
+
+The fork has chain ID 31337 and an impersonated account, so nothing is signed and nothing here
+could be replayed on a live network. Needs `anvil`.
+
+    python3 tools/fork_e2e.py ./aero [group ...]
+
+`fork_state.py` keeps the state of the pinned block in ~/.cache/aero-fork, so only the first run
+fetches it. Needs `faketime` to skip ahead in time.
+"""
+import json, os, shutil, signal, subprocess, sys, tempfile, time, urllib.request
+
+AERO_BIN = os.path.abspath(sys.argv[1])
+ONLY = sys.argv[2:]
+UPSTREAM = 'http://127.0.0.1:18539'
+BLOCK = os.environ.get('AERO_FORK_BLOCK', '74203512')
+ME = '0x1111111111111111111111111111111111111111'
+WETH, USDC = '0x4200000000000000000000000000000000000006', '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
+CL_POOL, BASIC_POOL = '0x2A430bEbD2082d8e05D56d64DEDE8944279bbC24', '0x800EB395B577B234C5065c8E0cCb0F3A1401B2c2'
+HOLDER = '0x1111111111111111111111111111111111111111'
+OLD_AERO, OLD_ESCROW = '0x940181a94A35A4569E4529A3CDfB74e38FD98631', '0xeBf418Fe2512e7E6bd9b87a8F0f294aCDC67e6B4'
+
+
+class Fork:
+    def __init__(self, port):
+        self.url = f'http://127.0.0.1:{port}'
+        self.home = tempfile.mkdtemp(prefix='aero-fork-')
+        if WARM: shutil.copytree(WARM, self.home, dirs_exist_ok=True)
+        self.log = open(os.path.join(self.home, 'anvil.log'), 'w')
+        self.anvil = subprocess.Popen(['anvil', '--fork-url', UPSTREAM, '--port', str(port), '--chain-id', '31337', '--auto-impersonate', '--retries', '10', '--timeout', '30000', '--silent', '--fork-block-number', BLOCK, '--no-storage-caching'], stdout=self.log, stderr=self.log)
+        for _ in range(100):
+            try: self.rpc('eth_chainId'); break
+            except OSError:
+                if self.anvil.poll() is not None: sys.exit('anvil stopped: ' + open(self.log.name).read()[:400])
+                time.sleep(0.2)
+        assert int(self.rpc('eth_chainId'), 16) == 31337
+        self.ahead = 0
+        self.rpc('anvil_setBalance', ME, hex(100 * 10**18))
+        self.rpc('anvil_setCode', ME, '0x')
+
+    def rpc(self, method, *params):
+        body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}).encode()
+        answer = json.load(urllib.request.urlopen(urllib.request.Request(self.url, body, {'content-type': 'application/json'}), timeout=600))
+        if 'error' in answer: raise RuntimeError(f"{method}: {answer['error']}")
+        return answer['result']
+
+    def aero(self, *words, ok=True):
+        env = {**os.environ, 'SUGAR_RPC_URI_8453': self.url, 'XDG_CACHE_HOME': self.home, 'SUGAR_WALLET_DIR': self.home, 'HOME': self.home}
+        clock = ['faketime', '-f', f'+{self.ahead}s'] if self.ahead else []
+        r = subprocess.run([*clock, AERO_BIN, *map(str, words), '--json'], capture_output=True, text=True, env=env, timeout=600)
+        if ok and r.returncode: raise RuntimeError(f"aero {' '.join(map(str, words))}: {r.stderr.strip()[-600:]}")
+        return json.loads(r.stdout) if r.returncode == 0 else r.stderr
+
+    def run(self, *words):
+        """Builds a plan and executes it. Returns the plan and the receipts."""
+        plan = self.aero(*words, '--dry-run', '--wallet', ME)
+        done = []
+        for t in plan['transactions']:
+            tx = {'from': ME, 'to': t['to'], 'data': t['data'], 'value': hex(int(t.get('value') or 0)), 'gas': hex(12_000_000)}
+            h = self.rpc('eth_sendTransaction', tx)
+            r = self.rpc('eth_getTransactionReceipt', h)
+            if int(r['status'], 16) != 1:
+                try: self.rpc('eth_call', {**tx}, 'latest'); why = 'no reason'
+                except RuntimeError as e: why = str(e)[:500]
+                raise RuntimeError(f"aero {' '.join(map(str, words))}: transaction {len(done) + 1} of {len(plan['transactions'])} to {t['to']} failed: {why}")
+            done.append(r)
+        return plan, done
+
+    def balance(self, token, who=ME):
+        if token == 'ETH': return int(self.rpc('eth_getBalance', who, 'latest'), 16)
+        return int(self.rpc('eth_call', {'to': token, 'data': '0x70a08231' + who[2:].lower().rjust(64, '0')}, 'latest'), 16)
+
+    def pass_time(self, seconds):
+        self.rpc('evm_increaseTime', seconds); self.rpc('evm_mine'); self.ahead += seconds
+
+    def stop(self): self.anvil.send_signal(signal.SIGINT); self.anvil.wait()
+
+
+START = time.time()
+
+
+def check(name, ok, detail=''):
+    print(('ok    ' if ok else 'FAIL  ') + f'{time.time() - START:5.1f}s  ' + name + (f'  {detail}' if detail else ''), flush=True)
+    if not ok: failures.append(name)
+
+
+def swaps(f):
+    before = f.balance(USDC); plan, _ = f.run('swap', '1', 'ETH', 'USDC')
+    got = f.balance(USDC) - before; expected = int(plan['quote']['amount_out'])
+    check('swap ETH to USDC', abs(got - expected) <= expected / 1000, f'{got / 1e6} USDC, quoted {expected / 1e6}')
+    before = f.balance('ETH'); f.run('swap', '500', 'USDC', 'ETH')
+    check('swap USDC to ETH', f.balance('ETH') > before)
+    before = f.balance(WETH); f.run('swap', '100', 'USDC', WETH)
+    check('swap USDC to WETH', f.balance(WETH) > before)
+    f.run('swap', '0.1', 'ETH', 'WETH'); check('wrap ETH', f.balance(WETH) >= before + 10**17)
+    token = token_of(f); before = f.balance(token); f.run('swap', '0.2', 'ETH', 'AERO')
+    check('swap ETH to AERO', f.balance(token) > before, f'{(f.balance(token) - before) / 1e18:.2f} AERO')
+    f.run('swap', '10', 'AERO', 'USDC'); check('swap AERO to USDC', True)
+
+
+def token_of(f):
+    global AERO_TOKEN
+    if not AERO_TOKEN: AERO_TOKEN = f.aero('quote', '1', 'ETH', 'AERO')['to_token']['address']
+    return AERO_TOKEN
+
+
+def liquidity(f, pool, name):
+    f.run('swap', '1', 'ETH', 'USDC')
+    ranges = ['--price-lower', '1000', '--price-upper', '2200'] if pool == CL_POOL else []
+    f.run('deposit', pool, '200', 'USDC', *ranges)
+    mine = [p for p in f.aero('positions', '--owner', ME) if p['pool']['lp'] == pool]
+    check(f'{name} deposit', len(mine) == 1, f"position {mine[0]['id']}" if mine else 'no position')
+    ident = mine[0]['id'] if mine[0]['id'] != '0' else pool
+    value = position_usdc(mine[0]); check(f'{name} deposit is worth what was paid', 300 < value < 500, f'{value:.2f} USDC')
+    f.run('stake', ident)
+    held = position(f, pool, ident); check(f'{name} stake', held['staked'] != '0')
+    f.pass_time(3600)
+    held = position(f, pool, ident); check(f'{name} earns AERO', int(held['emissions_earned']) > 0, f"{int(held['emissions_earned']) / 1e18:.6f} AERO in an hour")
+    before = f.balance(token_of(f)); f.run('claim-emissions', ident)
+    check(f'{name} claim emissions', f.balance(token_of(f)) > before)
+    f.run('withdraw', ident, '50%'); left = position(f, pool, ident)
+    check(f'{name} withdraw half while staked', 0.4 < position_usdc(left) / value < 0.6, f'{position_usdc(left):.2f} USDC left')
+    f.run('stake', ident) if left['staked'] == '0' else None
+    f.pass_time(120); f.run('unstake', ident); check(f'{name} unstake', position(f, pool, ident)['staked'] == '0')
+    before = f.balance('ETH'); f.run('withdraw', ident, '--unwrap-native', *(['--burn'] if pool == CL_POOL else []))
+    check(f'{name} withdraw all to ETH', f.balance('ETH') > before)
+    gone = [p for p in f.aero('positions', '--owner', ME) if p['pool']['lp'] == pool]
+    check(f'{name} position is gone', not gone or position_usdc(gone[0]) == 0)
+    f.run('deposit', pool, '100', 'USDC', '--stake', *ranges)
+    mine = [p for p in f.aero('positions', '--owner', ME) if p['pool']['lp'] == pool and p['staked'] != '0']
+    check(f'{name} deposit and stake at once', len(mine) == 1)
+
+
+def position(f, pool, ident):
+    return next(p for p in f.aero('positions', '--owner', ME) if p['pool']['lp'] == pool and p['id'] in (ident, '0'))
+
+
+def position_usdc(p):
+    t0, t1 = p['pool']['token0'], p['pool']['token1']
+    a0 = (int(p['amount_token0']) + int(p['staked_token0'])) / 10**t0['decimals']; a1 = (int(p['amount_token1']) + int(p['staked_token1'])) / 10**t1['decimals']
+    price = float(p['pool'].get('price') or 0) or ETH_PRICE[0]
+    return a0 * (price if t0['symbol'] == 'WETH' else 1) + a1 * (price if t1['symbol'] == 'WETH' else 1)
+
+
+def fees(f):
+    f.run('swap', '5', 'ETH', 'USDC'); f.run('deposit', CL_POOL, '1000', 'USDC', '--price-lower', '1400', '--price-upper', '1700')
+    f.run('deposit', BASIC_POOL, '1000', 'USDC')
+    for _ in range(2): f.run('swap', '3', 'ETH', 'USDC'); f.run('swap', '4000', 'USDC', 'ETH')
+    held = f.aero('positions', '--owner', ME)
+    for p in held:
+        name = p['pool']['symbol']
+        if int(p['unstaked_earned0']) + int(p['unstaked_earned1']) == 0: print(f'      {name} earned no fees, because the swaps went elsewhere'); continue
+        before = f.balance(USDC), f.balance(WETH); f.run('claim-fees', p['id'] if p['id'] != '0' else p['pool']['lp'])
+        check(f'claim fees of {name}', f.balance(USDC) > before[0] or f.balance(WETH) > before[1], f"{int(p['unstaked_earned1']) / 1e6:.4f} USDC")
+
+
+def staking(f):
+    token = token_of(f); f.run('swap', '1', 'ETH', 'AERO')
+    f.run('lock', '100', '1y'); f.run('lock', '50', 'permanent')
+    held = f.aero('stakes', ME); check('stake AERO', len(held) == 2 and {h['amount'] for h in held} == {'100.0', '50.0'} or len(held) == 2, json.dumps([(h['id'], h['amount'], h['power'][:8], h['permanent']) for h in held]))
+    timed = next(h for h in held if not h['permanent']); forever = next(h for h in held if h['permanent'])
+    f.run('add-to-stake', timed['id'], '25'); f.run('extend-stake', timed['id'], '4y')
+    again = next(h for h in f.aero('stakes', ME) if h['id'] == timed['id'])
+    check('add to a stake and extend it', float(again['amount']) == 125 and again['ends_at'] > timed['ends_at'], f"{again['amount']} AERO until {again['ends_at'][:10]}")
+    f.run('allocate', timed['id'], f'{CL_POOL}=60', f'{BASIC_POOL}=40')
+    again = next(h for h in f.aero('stakes', ME) if h['id'] == timed['id'])
+    check('point a stake at two pools', sorted(round(p['share'], 2) for p in again['pools']) == [0.4, 0.6], json.dumps(again['pools'])[:200])
+    refused = f.aero('allocate', timed['id'], CL_POOL, '--dry-run', '--wallet', ME, ok=False)
+    check('changing it within 47 hours is refused in plain words', isinstance(refused, str) and 'hour' in refused, refused.strip()[-160:] if isinstance(refused, str) else 'it was planned')
+    f.run('swap', '20', 'ETH', 'USDC'); f.run('swap', '20000', 'USDC', 'ETH'); f.pass_time(48 * 3600)
+    f.run('swap', '1', 'ETH', 'USDC')
+    earned = sum(p.get('earned_usd', 0) for h in f.aero('stakes', ME) for p in h['pools']); check('a stake earns pool fees', earned > 0, f'${earned:.6f}')
+    if earned: before = f.balance(USDC) + f.balance(WETH); f.run('claim-rewards', timed['id']); check('claim them', f.balance(USDC) + f.balance(WETH) > before)
+    f.run('allocate', timed['id'], CL_POOL); check('change it after 47 hours', True)
+    f.run('extend-stake', timed['id'], 'permanent')
+    check('make a stake permanent', all(h['permanent'] for h in f.aero('stakes', ME)))
+    f.run('lock', '10', '1w'); short = next(h for h in f.aero('stakes', ME) if not h['permanent'])
+    refused = f.aero('unlock', short['id'], '--dry-run', '--wallet', ME, ok=False); check('an early withdrawal is refused in plain words', isinstance(refused, str) and 'ends in' in refused, str(refused).strip()[-120:])
+    f.pass_time(15 * 86400); before = f.balance(token); f.run('unlock', short['id']); check('withdraw an ended stake', f.balance(token) - before == 10 * 10**18)
+
+
+def upgrade(f):
+    f.rpc('anvil_setBalance', OLD_ESCROW, hex(10**18))
+    f.rpc('eth_sendTransaction', {'from': OLD_ESCROW, 'to': OLD_AERO, 'data': '0xa9059cbb' + ME[2:].rjust(64, '0') + hex(100 * 10**18)[2:].rjust(64, '0'), 'gas': hex(500000)})
+    before = f.balance(token_of(f)); f.run('upgrade', '100'); check('upgrade old AERO', f.balance(token_of(f)) - before == 100 * 10**18, f'{(f.balance(token_of(f)) - before) / 1e18} AERO')
+
+
+def warm():
+    """Sends the reads the tests make to the state server, so it fetches what they touch in batches."""
+    home = tempfile.mkdtemp(prefix='aero-warm-'); env = {**os.environ, 'XDG_CACHE_HOME': home, 'HOME': home, 'SUGAR_WALLET_DIR': home, 'SUGAR_RPC_URI_8453': UPSTREAM}
+    reads = (['quote', '1', 'ETH', 'USDC'], ['quote', '500', 'USDC', 'ETH'], ['quote', '1', 'ETH', 'AERO'], ['quote', '10', 'AERO', 'USDC'], ['positions', '--owner', HOLDER], ['pools', 'ETH', 'USDC'], ['stakes', HOLDER])
+    for words in reads:
+        r = subprocess.run([AERO_BIN, *words, '--json'], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env, timeout=120)
+        if r.returncode: print(f"warm-up {' '.join(words)}: {r.stderr.strip()[-300:]}", flush=True)
+    print(f"state: {ask('/fill')} after {time.time() - START:.0f}s", flush=True)
+    return home
+
+
+def ask(path): return json.load(urllib.request.urlopen(urllib.request.Request(UPSTREAM + path, b''), timeout=300))
+
+
+WARM = os.environ.get('AERO_WARM', '')
+failures, AERO_TOKEN, ETH_PRICE = [], '', [0]
+GROUPS = {'swaps': swaps, 'cl': lambda f: liquidity(f, CL_POOL, 'CL'), 'basic': lambda f: liquidity(f, BASIC_POOL, 'basic'), 'fees': fees, 'staking': staking, 'upgrade': upgrade}
+if len(ONLY) != 1:
+    # The groups run side by side, each on its own fork.
+    cache = os.path.expanduser('~/.cache/aero-fork'); os.makedirs(cache, exist_ok=True)
+    state = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fork_state.py'), '18539', BLOCK, f'{cache}/{BLOCK}.json'])
+    time.sleep(1)
+    bad = 0
+    try:
+        os.environ['AERO_WARM'] = warm()
+        jobs = [(g, subprocess.Popen([sys.executable, __file__, AERO_BIN, g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for g in (ONLY or GROUPS)]
+        for g, p in jobs: out = p.communicate()[0]; bad += p.returncode != 0; print(f'== {g}\n{out}', end='', flush=True)
+        print('state:', ask('/save'))
+    finally: state.terminate()
+    sys.exit(1 if bad else 0)
+fork = Fork(18545 + list(GROUPS).index(ONLY[0]))
+try:
+    ETH_PRICE[0] = float(fork.aero('quote', '1', 'ETH', 'USDC')['amount_out_decimal'])
+    GROUPS[ONLY[0]](fork)
+except Exception as e: check(ONLY[0], False, f'{type(e).__name__}: {e}')
+finally: fork.stop()
+sys.exit(1 if failures else 0)

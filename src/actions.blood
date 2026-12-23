@@ -48,21 +48,6 @@ priv fn token_json(t: Token, mut j: Json) {
 
 priv fn f_decimal(mut j: Json, key: str, a: Option<Amount>) { j.f_opt(key, if a is .Some(x) { .Some(x.decimal) } else { .None }) }
 
-pub fn swap_pool_json(p: SwapPool, mut j: Json) {
-    j.obj()
-    j.f_int("chain_id", p.chain_id.to_i64())
-    j.f_str("chain_name", p.chain_name)
-    j.f_addr("lp", p.lp)
-    j.f_int("type", p.kind)
-    j.f_addr("token0_address", p.token0)
-    j.f_addr("token1_address", p.token1)
-    j.f_addr("factory", p.factory)
-    j.f_bool("is_cl", p.is_cl())
-    j.f_bool("is_stable", p.is_stable())
-    j.f_str("type_label", pool_type_label(p.kind))
-    j.end_obj()
-}
-
 pub fn pool_json(p: Pool, mut j: Json) {
     j.obj()
     j.f_int("chain_id", p.chain_id.to_i64())
@@ -318,23 +303,11 @@ priv fn run_pools(mut c: Client, p: Params, mut j: Json) needs { Rpc, std.sys.Cl
     }
     let kind = p.text("pool_type")
     let left: u64 = if p.num("limit") is .Some(x) { x.to_u64() } else { std.u64.MAX }
+    let found = if wanted.is_empty() { [x.clone() for x in c.get_pools()? if kind_matches(x.kind, kind)] } else { c.get_pools_of(wanted, kind)? }
+    let by = p.text("sort") ?? "tvl"
+    found.sort_by { a, b => descending(pool_rank(a, by), pool_rank(b, by)) }
     j.arr()
-    if p.flag("full", false) || p.has("sort") {
-        let found = if wanted.is_empty() { [x.clone() for x in c.get_pools()? if kind_matches(x.kind, kind)] } else { c.get_pools_of(wanted, kind)? }
-        let by = p.text("sort") ?? "tvl"
-        found.sort_by { a, b => descending(pool_rank(a, by), pool_rank(b, by)) }
-        for x in found { if left == 0 { break }; pool_json(x, mut j); left -= 1 }
-    } else {
-        load_swap_pools(mut c)?
-        if c.swap_pools is .Some(all) {
-            for x in all {
-                if left == 0 { break }
-                if !kind_matches(x.kind, kind) || (for w in wanted { if w != x.token0 && w != x.token1 { break true } } else { false }) { continue }
-                swap_pool_json(x, mut j)
-                left -= 1
-            }
-        }
-    }
+    for x in found { if left == 0 { break }; pool_json(x, mut j); left -= 1 }
     j.end_arr()
 }
 

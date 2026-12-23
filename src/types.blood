@@ -53,7 +53,7 @@ pub struct SwapPool {
 }
 
 pub fn SwapPool.is_cl(p: SwapPool) -> bool { p.kind > 0 }
-pub fn SwapPool.is_stable(p: SwapPool) -> bool { p.kind >= 0 && p.kind <= 50 }
+pub fn SwapPool.is_stable(p: SwapPool) -> bool { p.kind == 0 }
 pub fn SwapPool.is_basic(p: SwapPool) -> bool { p.kind == 0 || p.kind == -1 }
 
 pub struct Pool {

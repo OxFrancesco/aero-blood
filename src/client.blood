@@ -540,13 +540,11 @@ pub fn Client.read_pools(mut c: Client, list: [SwapPool]) -> Vec<Pool> needs { R
         let tick: i64 = if cl { int_at(first, 32, 24) ?? 0 } else { 0 }
         let p0 = prices.lookup(p.token0) ?? 0.0
         let p1 = prices.lookup(p.token1) ?? 0.0
-        // The value that shares the rewards, and the value that shares the fees.
+        // The value that shares the rewards, and the value that shares the fees. Staked or not, liquidity collects the same fees.
         let earning = if cl { band_value(staked, sqrt_ratio, tick, yield_band(p.kind), token0.decimals, token1.decimals, p0, p1) } else { part_of_value(tvl, staked, supply) }
-        let loose = if cl { band_value(if supply.gt(staked) { supply.wrapping_sub(staked) } else { U256_ZERO }, sqrt_ratio, tick, yield_band(p.kind), token0.decimals, token1.decimals, p0, p1) } else { tvl }
+        let whole_band = if cl { band_value(supply, sqrt_ratio, tick, yield_band(p.kind), token0.decimals, token1.decimals, p0, p1) } else { tvl }
         let yearly = if weekly is .Some(w) { w.in_stable / 604_800.0 * YEAR_SECONDS } else { 0.0 }
         let total_fees = fee0.in_stable + fee1.in_stable
-        // Fees of staked liquidity go to the stakers of AERO.
-        let share = if supply.is_zero() { 0.0 } else { 1.0 - std.num.min(1.0, u256_to_f64(staked) / u256_to_f64(supply)) }
         let symbol = pool_symbol(token0, token1, p.kind)
         out.push(Pool {
             chain_id: s.chain_id, chain_name: s.chain_name.clone(), lp: p.lp, factory: p.factory, symbol, kind: p.kind, tick, sqrt_ratio,
@@ -555,7 +553,7 @@ pub fn Client.read_pools(mut c: Client, list: [SwapPool]) -> Vec<Pool> needs { R
             allocated: units_to_f64(power, 18), emissions_rate: rate, emissions_token: paid, weekly_emissions: weekly, nfpm: if cl { s.nfpm } else { ADDRESS_ZERO }, tvl, total_fees,
             volume: volume0.in_stable + volume1.in_stable,
             apr: if active && earning > 1.0 { yearly / earning * 100.0 } else { 0.0 },
-            fee_apr: if loose > 1.0 { total_fees * share * 365.0 / loose * 100.0 } else { 0.0 },
+            fee_apr: if whole_band > 1.0 { total_fees * 365.0 / whole_band * 100.0 } else { 0.0 },
         })
     }
     out

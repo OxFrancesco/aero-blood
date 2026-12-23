@@ -123,7 +123,6 @@ pub fn Action.spec(a: Action) -> ActionSpec {
             examples: [Example { command: "aero positions", description: "Positions for the connected wallet on Base" }] }
         .Pools => ActionSpec { title: "Pools", description: "Browse liquidity pools, optionally filtered by tokens", params: [
             p_token("token0", "Token 0", "First pool token", false), p_token("token1", "Token 1", "Second pool token", false), p_pool_type(),
-            Param { form_on: true, ..p_flag("full", "Full details", "Include tokens, reserves, TVL, and emissions") },
             Param { name: "sort", kind: .Choice, label: "Sort", choices: ["tvl", "volume", "fees", "apr"], description: "Order of the pools (default tvl)" },
             p_num("limit", .Integer, "Limit", "20", "Return at most this many pools (1-100)", .Always)],
             examples: [Example { command: "aero pools --token0 ETH --token1 USDC --full --limit 5", description: "Top ETH/USDC pools with reserves and TVL" }] }

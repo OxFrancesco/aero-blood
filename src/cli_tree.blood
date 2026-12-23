@@ -42,7 +42,7 @@ priv fn flag_about(p: Param) -> str {
         "initial_price" => "First price of a pool nobody has used yet"
         "position" => "Position number, from aero positions", "fraction" => "How much to take out, such as 50% (default everything)"
         "burn" => "Also burn the emptied position's NFT", "unwrap_native" => "Receive ETH instead of WETH"
-        "lp" => "The pool's address", "full" => "Include tokens, reserves, liquidity and rewards", "limit" => if p.placeholder == "20" { "Show at most this many, up to 100" } else { "How many days (default 7, up to 90)" }
+        "lp" => "The pool's address", "limit" => if p.placeholder == "20" { "Show at most this many, up to 100" } else { "How many days (default 7, up to 90)" }
         "stake" => if p.kind is .Boolean { "Earn AERO right away instead of trading fees" } else { "Stake number, from aero stakes" }
         "owner" => "Another wallet's address"
         "stock" => "The stock: ${join(p.choices, ", ")}"

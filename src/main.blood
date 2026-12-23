@@ -136,7 +136,6 @@ priv fn show_pools(mut c: Client, move p: Params, style: Style) needs { Rpc, Wai
     let request = move p
     validate_request(.Pools, request)?
     let limit = (request.num("limit") ?? 20.0).to_u64()
-    request.set("full", .Flag(true))
     let _ = request.entries.remove("limit")
     let json: str = waiting_for(reading_label(.Pools), { => try { execute_action(mut c, .Pools, request)?.json } })?
     let shown: Option<str> = try { pools_text(style, json, limit)? }
