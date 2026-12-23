@@ -1,0 +1,335 @@
+{
+ "section": "live",
+ "date": "2026-12-23",
+ "versions": {
+  "node": "v22.23.5",
+  "bun": "1.4.4"
+ },
+ "cores": 4,
+ "data": {
+  "quote 0.1 ETH to USDC, https://mainnet.base.org": {
+   "official, Node": [
+    {
+     "seconds": 53.39,
+     "ok": true,
+     "out": "151518825",
+     "error": null
+    },
+    {
+     "seconds": 53.97,
+     "ok": true,
+     "out": "151402069",
+     "error": null
+    },
+    {
+     "seconds": 55.31,
+     "ok": true,
+     "out": "151455847",
+     "error": null
+    },
+    {
+     "seconds": 53.59,
+     "ok": true,
+     "out": "150856523",
+     "error": null
+    },
+    {
+     "seconds": 54.36,
+     "ok": true,
+     "out": "151392164",
+     "error": null
+    }
+   ],
+   "our TypeScript, Bun": [
+    {
+     "seconds": 7.62,
+     "ok": false,
+     "out": null,
+     "error": ":50:9)\n      at catch (/data/home/work/sugar/src/internal/rpc-executor.ts:216:30)\n      at ~effect/Utils/internal (/data/home/work/sugar/node_modules/effect/dist/Utils.js:86:16)\n      at failWithCatch (/data/home/work/sugar/node_modules/effect/dist/internal/effect.js:791:21)\n\nBun v1.4.4 (Linux x64)\n"
+    },
+    {
+     "seconds": 7.59,
+     "ok": false,
+     "out": null,
+     "error": ":50:9)\n      at catch (/data/home/work/sugar/src/internal/rpc-executor.ts:216:30)\n      at ~effect/Utils/internal (/data/home/work/sugar/node_modules/effect/dist/Utils.js:86:16)\n      at failWithCatch (/data/home/work/sugar/node_modules/effect/dist/internal/effect.js:791:21)\n\nBun v1.4.4 (Linux x64)\n"
+    },
+    {
+     "seconds": 2.24,
+     "ok": false,
+     "out": null,
+     "error": ":50:9)\n      at catch (/data/home/work/sugar/src/internal/rpc-executor.ts:216:30)\n      at ~effect/Utils/internal (/data/home/work/sugar/node_modules/effect/dist/Utils.js:86:16)\n      at failWithCatch (/data/home/work/sugar/node_modules/effect/dist/internal/effect.js:791:21)\n\nBun v1.4.4 (Linux x64)\n"
+    },
+    {
+     "seconds": 6.86,
+     "ok": false,
+     "out": null,
+     "error": ":50:9)\n      at catch (/data/home/work/sugar/src/internal/rpc-executor.ts:216:30)\n      at ~effect/Utils/internal (/data/home/work/sugar/node_modules/effect/dist/Utils.js:86:16)\n      at failWithCatch (/data/home/work/sugar/node_modules/effect/dist/internal/effect.js:791:21)\n\nBun v1.4.4 (Linux x64)\n"
+    },
+    {
+     "seconds": 6.97,
+     "ok": false,
+     "out": null,
+     "error": ":50:9)\n      at catch (/data/home/work/sugar/src/internal/rpc-executor.ts:216:30)\n      at ~effect/Utils/internal (/data/home/work/sugar/node_modules/effect/dist/Utils.js:86:16)\n      at failWithCatch (/data/home/work/sugar/node_modules/effect/dist/internal/effect.js:791:21)\n\nBun v1.4.4 (Linux x64)\n"
+    }
+   ],
+   "Blood": [
+    {
+     "seconds": 3.71,
+     "ok": false,
+     "out": null,
+     "error": "RPC read forSwaps was rate limited"
+    },
+    {
+     "seconds": 3.38,
+     "ok": false,
+     "out": null,
+     "error": "RPC read forSwaps was rate limited"
+    },
+    {
+     "seconds": 3.2,
+     "ok": false,
+     "out": null,
+     "error": "RPC read forSwaps was rate limited"
+    },
+    {
+     "seconds": 3.62,
+     "ok": false,
+     "out": null,
+     "error": "RPC read forSwaps was rate limited"
+    },
+    {
+     "seconds": 3.63,
+     "ok": false,
+     "out": null,
+     "error": "RPC read forSwaps was rate limited"
+    }
+   ],
+   "Blood, saved lists": [
+    {
+     "seconds": 4.0,
+     "ok": false,
+     "out": null,
+     "error": "RPC read forSwaps was rate limited"
+    },
+    {
+     "seconds": 2.8,
+     "ok": true,
+     "out": "151586075",
+     "error": null
+    },
+    {
+     "seconds": 2.56,
+     "ok": true,
+     "out": "151639147",
+     "error": null
+    },
+    {
+     "seconds": 2.56,
+     "ok": true,
+     "out": "151654510",
+     "error": null
+    },
+    {
+     "seconds": 2.38,
+     "ok": true,
+     "out": "151454905",
+     "error": null
+    }
+   ],
+   "Blood, its own endpoints": [
+    {
+     "seconds": 2.95,
+     "ok": true,
+     "out": "151583654",
+     "error": null
+    },
+    {
+     "seconds": 2.86,
+     "ok": true,
+     "out": "151612758",
+     "error": null
+    },
+    {
+     "seconds": 2.77,
+     "ok": true,
+     "out": "151664675",
+     "error": null
+    },
+    {
+     "seconds": 2.87,
+     "ok": true,
+     "out": "151676928",
+     "error": null
+    },
+    {
+     "seconds": 2.86,
+     "ok": true,
+     "out": "151526334",
+     "error": null
+    }
+   ]
+  },
+  "quote 0.1 ETH to USDC, https://base-mainnet.g.alchemy.com/public": {
+   "official, Node": [
+    {
+     "seconds": 10.5,
+     "ok": true,
+     "out": "150659004",
+     "error": null
+    },
+    {
+     "seconds": 10.79,
+     "ok": true,
+     "out": "150233663",
+     "error": null
+    },
+    {
+     "seconds": 10.57,
+     "ok": true,
+     "out": "150659004",
+     "error": null
+    },
+    {
+     "seconds": 11.3,
+     "ok": true,
+     "out": "148233794",
+     "error": null
+    },
+    {
+     "seconds": 1.73,
+     "ok": false,
+     "out": null,
+     "error": "er', type: 'address' },\n        { name: '_alm_factory', type: 'address' }\n      ],\n      stateMutability: 'nonpayable'\n    }\n  ],\n  args: [],\n  contractAddress: '0x9DE6Eab7a910A288dE83a04b6A43B52Fd1246f1E',\n  formattedArgs: undefined,\n  functionName: 'count',\n  sender: undefined\n}\n\nNode.js v22.23.5\n"
+    }
+   ],
+   "our TypeScript, Bun": [
+    {
+     "seconds": 5.43,
+     "ok": false,
+     "out": null,
+     "error": ":50:9)\n      at catch (/data/home/work/sugar/src/internal/rpc-executor.ts:216:30)\n      at ~effect/Utils/internal (/data/home/work/sugar/node_modules/effect/dist/Utils.js:86:16)\n      at failWithCatch (/data/home/work/sugar/node_modules/effect/dist/internal/effect.js:791:21)\n\nBun v1.4.4 (Linux x64)\n"
+    },
+    {
+     "seconds": 1.33,
+     "ok": false,
+     "out": null,
+     "error": ":50:9)\n      at catch (/data/home/work/sugar/src/internal/rpc-executor.ts:216:30)\n      at ~effect/Utils/internal (/data/home/work/sugar/node_modules/effect/dist/Utils.js:86:16)\n      at failWithCatch (/data/home/work/sugar/node_modules/effect/dist/internal/effect.js:791:21)\n\nBun v1.4.4 (Linux x64)\n"
+    },
+    {
+     "seconds": 5.2,
+     "ok": false,
+     "out": null,
+     "error": ":50:9)\n      at catch (/data/home/work/sugar/src/internal/rpc-executor.ts:216:30)\n      at ~effect/Utils/internal (/data/home/work/sugar/node_modules/effect/dist/Utils.js:86:16)\n      at failWithCatch (/data/home/work/sugar/node_modules/effect/dist/internal/effect.js:791:21)\n\nBun v1.4.4 (Linux x64)\n"
+    },
+    {
+     "seconds": 2.73,
+     "ok": false,
+     "out": null,
+     "error": ":50:9)\n      at catch (/data/home/work/sugar/src/internal/rpc-executor.ts:216:30)\n      at ~effect/Utils/internal (/data/home/work/sugar/node_modules/effect/dist/Utils.js:86:16)\n      at failWithCatch (/data/home/work/sugar/node_modules/effect/dist/internal/effect.js:791:21)\n\nBun v1.4.4 (Linux x64)\n"
+    },
+    {
+     "seconds": 7.53,
+     "ok": false,
+     "out": null,
+     "error": ":50:9)\n      at catch (/data/home/work/sugar/src/internal/rpc-executor.ts:216:30)\n      at ~effect/Utils/internal (/data/home/work/sugar/node_modules/effect/dist/Utils.js:86:16)\n      at failWithCatch (/data/home/work/sugar/node_modules/effect/dist/internal/effect.js:791:21)\n\nBun v1.4.4 (Linux x64)\n"
+    }
+   ],
+   "Blood": [
+    {
+     "seconds": 7.3,
+     "ok": true,
+     "out": "151503362",
+     "error": null
+    },
+    {
+     "seconds": 2.8,
+     "ok": true,
+     "out": "151348065",
+     "error": null
+    },
+    {
+     "seconds": 2.9,
+     "ok": true,
+     "out": "151231688",
+     "error": null
+    },
+    {
+     "seconds": 6.91,
+     "ok": true,
+     "out": "151404894",
+     "error": null
+    },
+    {
+     "seconds": 3.5,
+     "ok": true,
+     "out": "151499145",
+     "error": null
+    }
+   ],
+   "Blood, saved lists": [
+    {
+     "seconds": 9.36,
+     "ok": true,
+     "out": "151324815",
+     "error": null
+    },
+    {
+     "seconds": 1.75,
+     "ok": true,
+     "out": "151281949",
+     "error": null
+    },
+    {
+     "seconds": 1.76,
+     "ok": true,
+     "out": "151245878",
+     "error": null
+    },
+    {
+     "seconds": 1.7,
+     "ok": true,
+     "out": "151295065",
+     "error": null
+    },
+    {
+     "seconds": 3.1,
+     "ok": true,
+     "out": "151499145",
+     "error": null
+    }
+   ],
+   "Blood, its own endpoints": [
+    {
+     "seconds": 9.47,
+     "ok": true,
+     "out": "151326026",
+     "error": null
+    },
+    {
+     "seconds": 2.78,
+     "ok": true,
+     "out": "151283008",
+     "error": null
+    },
+    {
+     "seconds": 2.93,
+     "ok": true,
+     "out": "151247088",
+     "error": null
+    },
+    {
+     "seconds": 2.8,
+     "ok": true,
+     "out": "151302349",
+     "error": null
+    },
+    {
+     "seconds": 7.52,
+     "ok": true,
+     "out": "151434097",
+     "error": null
+    }
+   ]
+  }
+ }
+}

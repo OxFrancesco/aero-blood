@@ -18,6 +18,8 @@ const file = join(dir, 'rpc.jsonl')
 if (existsSync(file)) for (const line of readFileSync(file, 'utf8').split('\n')) if (line) { const { k, v } = JSON.parse(line); store.set(k, v) }
 const latency = Number(process.env.LATENCY_MS ?? 0)
 let log: string[] = []
+const fresh = () => ({ http: 0, calls: 0, misses: 0, bytesIn: 0, bytesOut: 0 })
+let stats = fresh()
 
 let turn = 0
 const pending = new Map<string, Promise<string>>()
@@ -49,6 +51,8 @@ async function answerOne(path: string, body: any): Promise<Response> {
   body.params ??= []
   const key = `${path}:${body.method}:${JSON.stringify(body.params.map((p: any) => (p && typeof p === 'object' ? { to: p.to, data: p.data } : p))).toLowerCase()}`
   let answer = store.get(key)
+  stats.calls++
+  if (!answer) stats.misses++
   log.push(`${answer ? 'hit' : 'miss'} ${key.slice(0, 160)} ${Bun.hash(key)}`)
   if (!answer) {
     if (mode === 'replay') return Response.json({ jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'not recorded' } })
@@ -64,12 +68,18 @@ Bun.serve({
   async fetch(request) {
     const path = new URL(request.url).pathname.slice(1)
     if (path === 'log') { const out = log; log = []; return Response.json(out) }
-    const body: any = await request.json()
+    // Requests, calls and body bytes since the last time this was read.
+    if (path === 'stats') { const out = stats; stats = fresh(); log = []; return Response.json(out) }
+    const text = await request.text()
+    stats.http++
+    stats.bytesIn += text.length
+    const sized = async (r: Response) => { const out = await r.text(); stats.bytesOut += out.length; return new Response(out, { status: r.status, headers: { 'content-type': 'application/json' } }) }
+    const body: any = JSON.parse(text)
     // web3.py sends lists of requests.
-    if (!Array.isArray(body)) return answerOne(path, body)
+    if (!Array.isArray(body)) return sized(await answerOne(path, body))
     const parts = await Promise.all(body.map((one) => answerOne(path, one)))
     if (parts.some((p) => !p.ok)) return new Response('upstream failed', { status: 503 })
-    return new Response(`[${(await Promise.all(parts.map((p) => p.text()))).join(',')}]`, { headers: { 'content-type': 'application/json' } })
+    return sized(new Response(`[${(await Promise.all(parts.map((p) => p.text()))).join(',')}]`))
   },
 })
 console.log(`${mode} on ${port}, ${store.size} answers`)
